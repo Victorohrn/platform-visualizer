@@ -61,12 +61,15 @@ describe('connectors', () => {
 
   test('a failed sync reports why and keeps the last known state', async () => {
     const { id } = await add({ url: 'https://x' });
+    outcome = async () => ({ entities: [{ id: 'a', kind: 'app', name: 'A', status: 'up' }], links: [] });
+    await settled(id);
     await settled(id);
     outcome = async () => { throw new Error('Token expired'); };
     const after = await settled(id);
     assert.equal(after.state, 'error');
     assert.equal(after.lastError, 'Token expired');
-    assert.equal(((await (await call('/api/topology')).json()) as Topology).entities.length, 1);
+    const { entities } = (await (await call('/api/topology')).json()) as Topology;
+    assert.deepEqual(entities.map((e) => [e.name, e.status]), [['A', 'unknown']], 'still drawn, but nobody knows whether it is up');
   });
 
   test('turning a connector off takes its entities off the map', async () => {

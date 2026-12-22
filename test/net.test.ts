@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { classify, hostsInEnvironment, ipv4Cidr, macKey, splitHostPort, uuidKey } from '../src/server/net.ts';
+import { classify, hostsInEnvironment, inRange, ipv4Cidr, macKey, splitHostPort, uuidKey } from '../src/server/net.ts';
 
 test('addresses are classified by where they can be reached from', () => {
   const expected = { '127.0.0.53': 'loopback', localhost: 'loopback', '10.1.2.3': 'private', '172.31.0.1': 'private', '172.32.0.1': 'public', '100.100.1.1': 'tailnet', '224.0.0.251': 'meaningless', 'fe80::1': 'meaningless', 'fd00::1': 'private', '2606:4700::1': 'public', 'db.internal': 'hostname' };
@@ -19,6 +19,10 @@ test('network ranges, MACs and byte-swapped UUIDs are normalized', () => {
   assert.equal(ipv4Cidr('100.64.0.1', 32), undefined);
   assert.deepEqual(macKey('00-0D-3A-01-02-03'), ['mac:00:0d:3a:01:02:03']);
   assert.deepEqual(macKey('00:00:00:00:00:00'), []);
+  for (const shared of ['00:00:5e:00:01:01', '00:00:0c:07:ac:0a', '12:34:56:78:9a:bc']) assert.deepEqual(macKey(shared), [], `${shared} is used by many machines`);
+  assert.ok(inRange('10.0.3.7', '10.0.0.0/22'));
+  assert.ok(!inRange('10.0.4.7', '10.0.0.0/22'));
+  assert.ok(!inRange('fd00::1', '10.0.0.0/8'));
   assert.deepEqual(uuidKey('564D1234-ABCD-EF01-2345-6789abcdef01'), uuidKey('34124d56-cdab-01ef-2345-6789ABCDEF01'));
 });
 

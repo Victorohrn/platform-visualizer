@@ -1,6 +1,7 @@
 import type { Kind } from '../../shared/model.ts';
 import { requestJson, run } from '../io.ts';
 import { macKey } from '../net.ts';
+import { parseJson } from '../parse.ts';
 import { facts, list, text, type ConnectorDefinition, type FoundEntity, type FoundLink, type Snapshot } from './contract.ts';
 
 export interface AzureResource { id: string; name: string; type: string; kind?: string; location: string; resourceGroup: string; sku?: { name?: string } | null; properties: any }
@@ -186,7 +187,7 @@ export const azure: ConnectorDefinition = {
           method: 'POST', signal,
           body: new URLSearchParams({ grant_type: 'client_credentials', client_id: clientId, client_secret: text(config, 'clientSecret'), scope: 'https://management.azure.com/.default' }),
         })).access_token
-      : (JSON.parse(await run('az', ['account', 'get-access-token', '--resource', 'https://management.azure.com', '--output', 'json'], { signal })) as { accessToken: string }).accessToken;
+      : parseJson<{ accessToken: string }>('The answer of "az"', await run('az', ['account', 'get-access-token', '--resource', 'https://management.azure.com', '--output', 'json'], { signal })).accessToken;
 
     const subscriptions = list(config, 'subscriptions');
     const resources: AzureResource[] = [];

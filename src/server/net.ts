@@ -53,9 +53,13 @@ export function normalizeMac(mac: string | undefined): string | undefined {
   return hex?.length === 12 && !/^0+$/.test(hex) ? hex.match(/../g)!.join(':') : undefined;
 }
 
+/** Addresses of router groups (VRRP, CARP, HSRP, GLBP) and the one Azure answers every ARP request with. */
+const SHARED_MAC = /^(00:00:5e:00:0[12]|00:00:0c:07:ac|00:00:0c:9f:f|00:07:b4|12:34:56:78:9a:bc)/;
+
+/** Empty for a MAC that does not identify one machine. */
 export const macKey = (mac: string | undefined): string[] => {
   const normalized = normalizeMac(mac);
-  return normalized ? [`mac:${normalized}`] : [];
+  return normalized && !SHARED_MAC.test(normalized) ? [`mac:${normalized}`] : [];
 };
 
 /**
@@ -78,6 +82,15 @@ export function ipv4Cidr(address: string, prefix: number): string | undefined {
   const octets = [24, 16, 8, 0].map((shift) => Math.floor(base / 2 ** shift) % 256);
   return `${octets.join('.')}/${prefix}`;
 }
+
+export function inRange(address: string, cidr: string): boolean {
+  const prefix = Number(cidr.split('/')[1]);
+  return ipv4Cidr(address, prefix) === cidr;
+}
+
+/** Names that containers use for the machine they run on. */
+const HOST_ALIASES = new Set(['host.docker.internal', 'gateway.docker.internal', 'host.containers.internal']);
+export const isHostAlias = (address: string) => HOST_ALIASES.has(address);
 
 /** Splits "10.0.0.1:443", "[::1]:443", "*:443" and "127.0.0.53%lo:53". */
 export function splitHostPort(value: string): { address: string; port: number } | undefined {

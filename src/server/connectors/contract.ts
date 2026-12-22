@@ -18,19 +18,25 @@ const foundEntity = z.strictObject({
   group: z.string().optional(),
   status: z.enum(['up', 'down', 'unknown']).optional(),
   /**
-   * Globally unique identities, such as "mac:…" or "machine-id:…". Entities in the same layer
-   * that share a key are the same thing, whichever connector they came from.
+   * Globally unique identities, such as "mac:…" or "machine-id:…". Entities that share a key are
+   * the same thing, whichever connector they came from.
    */
   keys: z.array(z.string()).optional(),
   addresses: z.array(z.string()).optional(),
   /** Id of the host or cluster that `addresses` are private to. Omit when they are routable. */
   addressScope: z.string().optional(),
-  /** Ports it answers on. `on` is the id of the entity whose addresses it uses, if not its own. */
-  listens: z.array(z.strictObject({ port: z.number().int(), on: z.string().optional() })).optional(),
+  /**
+   * Ports it answers on. `on` is the id of the entity whose addresses it uses, if not its own.
+   * `address` is the only one of those it answers at. Omit it for all of them.
+   */
+  listens: z.array(z.strictObject({ port: z.number().int(), on: z.string().optional(), address: z.string().optional() })).optional(),
   attributes: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
   /** Networks only. Two networks with the same range on one server are the same network. */
   cidr: z.string().optional(),
-  /** Known only as an open port. Gives way to any entity that claims the same port. */
+  /**
+   * Known only from the outside, as an open port or a neighbour. Gives way to the entity that
+   * claims the same port, or has the same address on the same network.
+   */
   placeholder: z.boolean().optional(),
 });
 
@@ -39,7 +45,8 @@ const foundLink = z.strictObject({
   to: target,
   relation: z.enum(RELATION_NAMES),
   evidence: z.enum(EVIDENCE).optional(),
-  redundant: z.boolean().optional(),
+  /** One of several interchangeable targets. Name the set when `from` has more than one. */
+  redundant: z.union([z.boolean(), z.string().min(1)]).optional(),
   detail: z.string().optional(),
 });
 

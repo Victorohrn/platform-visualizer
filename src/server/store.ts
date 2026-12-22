@@ -88,9 +88,10 @@ export class Store {
     this.db.prepare('UPDATE connectors SET last_error = ?, last_attempt_at = ? WHERE id = ?').run(error, new Date().toISOString(), id);
   }
 
-  snapshots(): { connectorId: string; snapshot: Snapshot }[] {
-    const rows = this.db.prepare('SELECT id, snapshot FROM connectors WHERE enabled = 1 AND snapshot IS NOT NULL ORDER BY position').all() as Row[];
-    return rows.map((row) => ({ connectorId: String(row.id), snapshot: JSON.parse(String(row.snapshot)) as Snapshot }));
+  /** `stale` marks what a source said before it stopped answering. */
+  snapshots(): { connectorId: string; snapshot: Snapshot; stale: boolean }[] {
+    const rows = this.db.prepare('SELECT id, snapshot, last_error FROM connectors WHERE enabled = 1 AND snapshot IS NOT NULL ORDER BY position').all() as Row[];
+    return rows.map((row) => ({ connectorId: String(row.id), snapshot: JSON.parse(String(row.snapshot)) as Snapshot, stale: row.last_error !== null }));
   }
 
   snapshotSize(id: string): { entities: number; links: number } {
