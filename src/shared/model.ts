@@ -86,8 +86,11 @@ export interface Link {
   to: string;
   relation: Relation;
   evidence: Evidence;
-  /** One of several interchangeable targets: losing one degrades, losing all breaks. */
-  redundant: boolean;
+  /**
+   * One of several interchangeable targets: losing one degrades, losing all breaks. Links with the
+   * same relation and the same value here back each other up. A name keeps several sets apart.
+   */
+  redundant: boolean | string;
   detail?: string;
   sources: string[];
 }

@@ -53,13 +53,14 @@ export function App() {
 
   const index = useMemo(() => indexLinks(topology?.links ?? []), [topology]);
   const byId = useMemo(() => new Map(topology?.entities.map((e) => [e.id, e])), [topology]);
+  const down = useMemo(() => new Set(topology?.entities.filter((e) => e.status === 'down').map((e) => e.id)), [topology]);
   const selected = route.page === 'map' && route.selected ? byId.get(route.selected) : undefined;
 
   const highlight = useMemo((): Highlight | undefined => {
     if (!selected) return undefined;
-    if (question === 'failure') return { question, selected: selected.id, impact: simulateFailure(index, selected.id) };
+    if (question === 'failure') return { question, selected: selected.id, impact: simulateFailure(index, selected.id, down) };
     return { question, selected: selected.id, needs: trace(index, selected.id, 'dependencies'), neededBy: trace(index, selected.id, 'dependents') };
-  }, [selected, question, index]);
+  }, [selected, question, index, down]);
 
   const related = useMemo(() => {
     if (!highlight) return undefined;

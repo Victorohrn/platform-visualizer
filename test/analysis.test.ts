@@ -4,7 +4,7 @@ import { indexLinks, simulateFailure, trace } from '../src/shared/analysis.ts';
 import type { Link } from '../src/shared/model.ts';
 
 const link = (from: string, to: string, extra: Partial<Link> = {}): Link => ({ id: `${from}>${to}`, from, to, relation: 'depends_on', evidence: 'declared', redundant: false, sources: [], ...extra });
-const fail = (links: Link[], id: string) => Object.fromEntries(simulateFailure(indexLinks(links), id));
+const fail = (links: Link[], id: string, alreadyDown: string[] = []) => Object.fromEntries(simulateFailure(indexLinks(links), id, new Set(alreadyDown)));
 
 test('trace follows links in one direction and counts hops, also around cycles', () => {
   const index = indexLinks([link('web', 'api'), link('api', 'db'), link('db', 'api'), link('other', 'db')]);
@@ -28,6 +28,19 @@ test('losing one of several replicas is a risk, losing what they all share is an
 test('redundancy is judged per relation, so replicas do not make up for a missing database', () => {
   const links = [link('api', 'n1', { relation: 'runs_on', redundant: true }), link('api', 'n2', { relation: 'runs_on', redundant: true }), link('api', 'db')];
   assert.deepEqual(fail(links, 'db'), { api: 'down' });
+});
+
+test('replicas of one thing do not make up for another', () => {
+  const links = [link('api', 'db-1', { redundant: 'db' }), link('api', 'db-2', { redundant: 'db' }), link('api', 'cache-1', { redundant: 'cache' }), link('api', 'cache-2', { redundant: 'cache' }), link('db-1', 'rack'), link('db-2', 'rack')];
+  assert.deepEqual(fail(links, 'rack'), { 'db-1': 'down', 'db-2': 'down', api: 'down' });
+  assert.deepEqual(fail(links, 'db-1'), { api: 'at_risk' });
+});
+
+test('a replica that is already down does not help', () => {
+  const links = [link('lb', 'a', { redundant: true }), link('lb', 'b', { redundant: true }), link('lb', 'dns')];
+  assert.deepEqual(fail(links, 'a', ['b']), { lb: 'down' });
+  assert.deepEqual(fail(links, 'dns', ['a']), { lb: 'down' });
+  assert.deepEqual(fail([...links, link('lb', 'metrics', { evidence: 'observed' })], 'metrics', ['a', 'b']), { lb: 'at_risk' }, 'what was broken before is not blamed on this failure');
 });
 
 test('an observed connection only ever puts its client at risk', () => {

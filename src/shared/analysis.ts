@@ -49,21 +49,22 @@ export type Impact = 'down' | 'at_risk';
  * What happens to everything else when `failed` goes away.
  *
  * - A required dependency that is down takes its dependent down.
- * - Redundant links of one relation form a group (replicas, load balancer targets, multiple
- *   network attachments): the dependent goes down only when the whole group is down.
+ * - Redundant links form groups (replicas, load balancer targets, multiple network
+ *   attachments): the dependent goes down only when the whole group is down. Members that were
+ *   down before the failure do not help.
  * - A connection that was only observed does not prove the dependent cannot live without it,
  *   so it never does more than put the dependent at risk.
  *
  * Impact only ever worsens, so revisiting dependents until nothing changes terminates.
  */
-export function simulateFailure(index: GraphIndex, failed: string): Map<string, Impact> {
+export function simulateFailure(index: GraphIndex, failed: string, alreadyDown: ReadonlySet<string> = new Set()): Map<string, Impact> {
   const impact = new Map<string, Impact>([[failed, 'down']]);
   const queue = [failed];
   while (queue.length > 0) {
     const current = queue.pop()!;
     for (const { from } of index.dependents.get(current) ?? []) {
       if (impact.get(from) === 'down') continue;
-      const next = assess(index.dependencies.get(from) ?? [], impact);
+      const next = assess(index.dependencies.get(from) ?? [], impact, alreadyDown);
       if (next && next !== impact.get(from)) {
         impact.set(from, next);
         queue.push(from);
@@ -74,21 +75,22 @@ export function simulateFailure(index: GraphIndex, failed: string): Map<string, 
   return impact;
 }
 
-function assess(dependencies: Link[], impact: Map<string, Impact>): Impact | undefined {
+function assess(dependencies: Link[], impact: Map<string, Impact>, alreadyDown: ReadonlySet<string>): Impact | undefined {
   let affected = false;
-  const groups = new Map<string, { total: number; down: number }>();
+  const groups = new Map<string, { hit: boolean; left: boolean }>();
   for (const link of dependencies) {
     const state = impact.get(link.to);
     if (state) affected = true;
     if (link.redundant) {
-      const group = groups.get(link.relation) ?? { total: 0, down: 0 };
-      group.total++;
-      if (state === 'down') group.down++;
-      groups.set(link.relation, group);
+      const key = `${link.relation} ${link.redundant}`;
+      const group = groups.get(key) ?? { hit: false, left: false };
+      if (state === 'down') group.hit = true;
+      else if (!alreadyDown.has(link.to)) group.left = true;
+      groups.set(key, group);
     } else if (state === 'down' && link.evidence !== 'observed') {
       return 'down';
     }
   }
-  for (const group of groups.values()) if (group.down === group.total) return 'down';
+  for (const group of groups.values()) if (group.hit && !group.left) return 'down';
   return affected ? 'at_risk' : undefined;
 }
