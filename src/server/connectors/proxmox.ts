@@ -1,9 +1,9 @@
 import { requestJson } from '../io.ts';
-import { ipv4Cidr, macKey, uuidKey } from '../net.ts';
+import { inRange, ipv4Cidr, macKey, uuidKey } from '../net.ts';
 import { facts, mapLimit, optional, text, type ConnectorDefinition, type FoundEntity, type FoundLink } from './contract.ts';
 
 interface Guest { vmid: number; name?: string; node: string; type: 'qemu' | 'lxc'; status: string; maxcpu?: number; maxmem?: number; template?: number; tags?: string }
-interface Bridge { iface: string; type: string; cidr?: string }
+interface Bridge { iface: string; type: string; cidr?: string; bridge_ports?: string; ovs_ports?: string }
 
 const gib = (bytes: number | undefined) => (bytes ? `${Math.round((bytes / 1024 ** 3) * 10) / 10} GiB` : undefined);
 
@@ -52,10 +52,11 @@ export const proxmox: ConnectorDefinition = {
       for (const bridge of await optional(context, `the networks of ${node.name}`, [], () => get<Bridge[]>(`/nodes/${node.name}/network?type=any_bridge`))) {
         const [address = '', prefix] = bridge.cidr?.split('/') ?? [];
         const cidr = ipv4Cidr(address, Number(prefix));
-        // Nodes of one cluster with the same range on a bridge share that network.
-        const networkId = cidr ? `network:${cidr}` : `bridge:${node.name}:${bridge.iface}`;
+        // A bridge without a physical port ends at its node, even when others use the same range.
+        const shared = cidr !== undefined && Boolean(bridge.bridge_ports || bridge.ovs_ports || (node.ip && inRange(node.ip, cidr)));
+        const networkId = shared ? `network:${cidr}` : `bridge:${node.name}:${bridge.iface}`;
         bridges.set(`${node.name} ${bridge.iface}`, { id: networkId, cidr });
-        network({ id: networkId, kind: 'network', name: cidr ?? `${bridge.iface} on ${node.name}`, cidr, status: 'up', attributes: facts({ Bridge: bridge.iface, Range: cidr }) });
+        network({ id: networkId, kind: 'network', name: shared ? cidr : `${cidr ?? bridge.iface} on ${node.name}`, cidr, status: 'up', attributes: facts({ Bridge: bridge.iface, Range: cidr }) });
         links.push({ from: id, to: networkId, relation: 'attached_to', detail: bridge.iface });
       }
     }

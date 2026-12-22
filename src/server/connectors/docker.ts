@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { request, requestJson, run, sshArgs, type RequestOptions } from '../io.ts';
-import { classify, hostsInEnvironment } from '../net.ts';
+import { classify, hostsInEnvironment, listenAddress } from '../net.ts';
 import { facts, mapLimit, optional, text, type CollectContext, type ConnectorDefinition, type FoundEntity, type FoundLink } from './contract.ts';
 
 const HOST = 'host';
@@ -13,6 +13,8 @@ const LOCAL_SOCKET = 'unix:///var/run/docker.sock';
 interface Info { ID: string; Name: string; OperatingSystem: string; ServerVersion: string; NCPU: number; MemTotal: number }
 interface Inspect {
   Id: string;
+  /** Digest of the image. */
+  Image: string;
   Name: string;
   State: { Status: string; Health?: { Status: string } };
   Config: { Image: string; Env?: string[]; Labels?: Record<string, string>; Hostname: string };
@@ -28,12 +30,15 @@ type Api = <T>(path: string, options?: RequestOptions) => Promise<T>;
 
 /** A container's published ports live on the host, the exposed ones on its own addresses. */
 function listens(container: Inspect): FoundEntity['listens'] {
-  const found = new Map<string, { port: number; on?: string }>();
+  const found = new Map<string, { port: number; on?: string; address?: string }>();
   for (const [spec, bindings] of Object.entries(container.NetworkSettings.Ports ?? {})) {
     if (!spec.endsWith('/tcp')) continue;
     const port = parseInt(spec, 10);
     found.set(`own ${port}`, { port });
-    for (const { HostPort } of bindings ?? []) found.set(`host ${HostPort}`, { port: Number(HostPort), on: HOST });
+    for (const { HostIp, HostPort } of bindings ?? []) {
+      const address = listenAddress(HostIp);
+      found.set(`host ${address} ${HostPort}`, { port: Number(HostPort), on: HOST, address });
+    }
   }
   return [...found.values()];
 }
@@ -103,6 +108,16 @@ async function collectDocker(context: CollectContext, call: (path: string, optio
     return [nameOf(c), ...(attachment?.Aliases ?? []), ...(attachment?.DNSNames ?? [])].map((n) => n.toLowerCase());
   };
 
+  // "docker compose run" leaves containers that look like a replica but answer nobody.
+  const serving = containers.filter((c) => c.Config.Labels?.['com.docker.compose.oneoff'] !== 'True');
+  const imageEnv = new Map<string, Set<string>>();
+  await mapLimit([...new Set(containers.map((c) => c.Image))], 8, async (image) => {
+    // An image that has been deleted since cannot tell. Its settings then count as the container's.
+    const { Config } = await api<{ Config?: { Env?: string[] | null } }>(`/images/${image}/json`).catch(() => ({ Config: undefined }));
+    context.signal.throwIfAborted();
+    imageEnv.set(image, new Set(Config?.Env));
+  });
+
   for (const container of containers) {
     const labels = container.Config.Labels ?? {};
     const project = labels['com.docker.compose.project'];
@@ -124,20 +139,19 @@ async function collectDocker(context: CollectContext, call: (path: string, optio
 
     for (const entry of (labels['com.docker.compose.depends_on'] ?? '').split(',').filter(Boolean)) {
       const service = entry.split(':')[0];
-      for (const other of containers) {
-        const theirs = other.Config.Labels ?? {};
-        if (theirs['com.docker.compose.project'] === project && theirs['com.docker.compose.service'] === service) {
-          links.push({ from: container.Id, to: other.Id, relation: 'depends_on', detail: 'compose depends_on' });
-        }
-      }
+      const replicas = serving.filter(({ Config: { Labels = {} } }) => Labels['com.docker.compose.project'] === project && Labels['com.docker.compose.service'] === service);
+      for (const { Id } of replicas) links.push({ from: container.Id, to: Id, relation: 'depends_on', redundant: replicas.length > 1 ? service : undefined, detail: 'compose depends_on' });
     }
 
-    const env = (container.Config.Env ?? []).map((e): [string, string] => [e.slice(0, e.indexOf('=')), e.slice(e.indexOf('=') + 1)]);
-    for (const { variable, address, port } of hostsInEnvironment(env)) {
-      const target = containers.find((other) => attachments.some(([network]) => other.NetworkSettings.Networks?.[network] && names(other, network).includes(address)));
+    // What the image brings along says how it was built, such as where Redis was downloaded from.
+    const env = (container.Config.Env ?? []).filter((e) => !imageEnv.get(container.Image)?.has(e)).map((e): [string, string] => [e.slice(0, e.indexOf('=')), e.slice(e.indexOf('=') + 1)]);
+    for (const { variable, address, port, redundant } of hostsInEnvironment(env)) {
+      const targets = serving.filter((other) => other !== container && attachments.some(([network]) => other.NetworkSettings.Networks?.[network] && names(other, network).includes(address)));
       // A bare word that no container answers to is a setting like SERVER=production, not a host.
-      if (!target && classify(address) === 'hostname' && !address.includes('.')) continue;
-      links.push({ from: container.Id, to: target?.Id ?? { address, port }, relation: 'connects_to', evidence: 'configured', detail: variable });
+      if (targets.length === 0 && classify(address) === 'hostname' && !address.includes('.')) continue;
+      for (const to of targets.length > 0 ? targets.map((t) => t.Id) : [{ address, port }]) {
+        links.push({ from: container.Id, to, relation: 'connects_to', evidence: 'configured', redundant: redundant ?? (targets.length > 1 ? address : undefined), detail: variable });
+      }
     }
   }
 

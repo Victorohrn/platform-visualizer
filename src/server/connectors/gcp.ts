@@ -1,7 +1,8 @@
 import { createSign } from 'node:crypto';
+import { isIPv4 } from 'node:net';
 import type { Kind } from '../../shared/model.ts';
 import { requestJson, run } from '../io.ts';
-import { hostsInEnvironment } from '../net.ts';
+import { hostsInEnvironment, macKey } from '../net.ts';
 import { parseJson } from '../parse.ts';
 import { facts, text, type ConnectorDefinition, type FoundEntity, type FoundLink, type Snapshot } from './contract.ts';
 
@@ -20,6 +21,9 @@ const TYPES: Record<string, { kind: Kind; label: string }> = {
 
 /** "https://www.googleapis.com/compute/v1/projects/p/…" and "//compute.googleapis.com/projects/p/…" to "projects/p/…" */
 const path = (reference: string) => reference.replace(/^.*?(?=projects\/)/, '');
+
+/** Google Cloud derives the MAC of a network card from its internal address, which is all the API tells. */
+const macOf = (ip: string | undefined) => (ip && isIPv4(ip) ? macKey(`4201${ip.split('.').map((n) => Number(n).toString(16).padStart(2, '0')).join('')}`) : []);
 
 export function gcpSnapshot(project: string, assets: GcpAsset[]): Snapshot {
   const entities: FoundEntity[] = [];
@@ -46,6 +50,7 @@ export function gcpSnapshot(project: string, assets: GcpAsset[]): Snapshot {
         Object.assign(entity.attributes!, facts({ 'Machine type': data.machineType?.split('/').at(-1) }));
         for (const nic of data.networkInterfaces ?? []) {
           entity.addresses!.push(...[nic.networkIP, ...(nic.accessConfigs ?? []).map((a: any) => a.natIP)].filter(Boolean));
+          entity.keys!.push(...macOf(nic.networkIP));
           attach(id, nic.subnetwork ?? nic.network);
         }
         break;
@@ -70,7 +75,7 @@ export function gcpSnapshot(project: string, assets: GcpAsset[]): Snapshot {
         const template = data.spec?.template ?? data.template;
         const containers: any[] = template?.spec?.containers ?? template?.containers ?? [];
         const env = containers.flatMap((c) => c.env ?? []).filter((e) => e.value).map((e): [string, string] => [e.name, e.value]);
-        for (const { variable, address, port } of hostsInEnvironment(env)) if (address.includes('.')) links.push({ from: id, to: { address, port }, relation: 'connects_to', evidence: 'configured', detail: variable });
+        for (const { variable, address, port, redundant } of hostsInEnvironment(env)) if (address.includes('.')) links.push({ from: id, to: { address, port }, relation: 'connects_to', evidence: 'configured', redundant, detail: variable });
         const sql: string = template?.metadata?.annotations?.['run.googleapis.com/cloudsql-instances'] ?? '';
         for (const instance of sql.split(',').filter(Boolean)) attach(id, `projects/${instance.split(':')[0]}/instances/${instance.split(':')[2]}`, 'depends_on');
         break;

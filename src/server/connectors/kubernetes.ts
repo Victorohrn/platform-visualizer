@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import type { Status } from '../../shared/model.ts';
 import { requestJson, run, type RequestOptions } from '../io.ts';
 import { parseJson, parseYaml } from '../parse.ts';
 import { classify, hostsInEnvironment, uuidKey } from '../net.ts';
@@ -142,9 +143,17 @@ export const kubernetes: ConnectorDefinition = {
       return service && included(service) ? `service:${service.metadata.uid}` : undefined;
     };
 
+    // Evicted pods are kept as a record after others have taken their place.
+    for (const workload of workloads.values()) {
+      const current = workload.pods.filter((p) => p.status.phase !== 'Failed');
+      if (current.length > 0) workload.pods = current;
+    }
+    const isReady = (pod: Pod) => pod.status.phase === 'Running' && pod.status.containerStatuses?.every((c) => c.ready) === true;
+
     for (const [uid, workload] of workloads) {
       const id = `workload:${uid}`;
-      const running = workload.pods.filter((p) => p.status.phase === 'Running' && p.status.containerStatuses?.every((c) => c.ready)).length;
+      const ready = workload.pods.filter(isReady);
+      const running = ready.length;
       const containers = workload.pods[0]!.spec.containers;
       entities.push({
         id, kind: 'workload', name: workload.name, group: workload.namespace, status: running > 0 ? 'up' : 'down',
@@ -155,26 +164,30 @@ export const kubernetes: ConnectorDefinition = {
         attributes: facts({ Type: workload.kind, 'Pods ready': `${running} of ${workload.pods.length}`, Image: [...new Set(containers.map((c) => c.image))].join(', ') }),
       });
       links.push({ from: id, to: CLUSTER, relation: 'part_of', evidence: 'observed' });
-      for (const node of new Set(workload.pods.flatMap((p) => p.spec.nodeName ?? []))) {
+      for (const node of new Set((running > 0 ? ready : workload.pods).flatMap((p) => p.spec.nodeName ?? []))) {
         links.push({ from: id, to: `node:${node}`, relation: 'runs_on', redundant: true });
       }
-      for (const { variable, address, port } of hostsInEnvironment(containers.flatMap((c) => c.env ?? []).flatMap((e): [string, string][] => (e.value ? [[e.name, e.value]] : [])))) {
+      for (const { variable, address, port, redundant } of hostsInEnvironment(containers.flatMap((c) => c.env ?? []).flatMap((e): [string, string][] => (e.value ? [[e.name, e.value]] : [])))) {
         const [name, namespace = workload.namespace, ...rest] = address.split('.');
         const isServiceName = rest.length === 0 || rest[0] === 'svc';
         const service = isServiceName ? serviceId(name!, namespace) : undefined;
         if (!service && classify(address) === 'hostname' && (isServiceName && !address.includes('.'))) continue;
-        links.push({ from: id, to: service ?? { address, port }, relation: 'connects_to', evidence: 'configured', detail: variable });
+        links.push({ from: id, to: service ?? { address, port }, relation: 'connects_to', evidence: 'configured', redundant, detail: variable });
       }
     }
 
+    const serviceStatus = new Map<string, Status>();
     for (const service of services.filter(included)) {
-      const { metadata, spec, status } = service;
+      const { metadata, spec } = service;
       const id = `service:${metadata.uid}`;
       if (metadata.namespace === 'default' && metadata.name === 'kubernetes') continue;
       const selector = Object.entries(spec.selector ?? {});
       const targets = selector.length === 0 ? [] : [...workloads].filter(([, w]) => w.namespace === metadata.namespace && w.pods.some((p) => selector.every(([k, v]) => p.metadata.labels?.[k] === v)));
+      const answers = targets.some(([, w]) => w.pods.some((p) => isReady(p) && selector.every(([k, v]) => p.metadata.labels?.[k] === v)));
+      const status: Status = selector.length === 0 ? 'unknown' : answers ? 'up' : 'down';
+      serviceStatus.set(id, status);
       entities.push({
-        id, kind: 'service', name: metadata.name, group: metadata.namespace, status: targets.length > 0 || spec.externalName ? 'up' : 'unknown',
+        id, kind: 'service', name: metadata.name, group: metadata.namespace, status,
         addresses: [spec.clusterIP, `${metadata.name}.${metadata.namespace}.svc.cluster.local`].filter((a) => a !== undefined && a !== '' && a !== 'None') as string[],
         addressScope: CLUSTER,
         listens: spec.ports?.map(({ port }) => ({ port })),
@@ -183,24 +196,26 @@ export const kubernetes: ConnectorDefinition = {
       links.push({ from: id, to: CLUSTER, relation: 'part_of', evidence: 'observed' });
       for (const [uid] of targets) links.push({ from: id, to: `workload:${uid}`, relation: 'routes_to', redundant: true });
       if (spec.externalName) links.push({ from: id, to: { address: spec.externalName }, relation: 'routes_to' });
-      const published = status.loadBalancer?.ingress?.flatMap((i) => i.ip ?? i.hostname ?? []) ?? [];
-      if (published.length > 0) entities.push(entryPoint(`${id}:lb`, `${metadata.name} load balancer`, metadata.namespace, published)), links.push({ from: `${id}:lb`, to: id, relation: 'routes_to' });
+      const published = service.status.loadBalancer?.ingress?.flatMap((i) => i.ip ?? i.hostname ?? []) ?? [];
+      if (published.length > 0) entities.push({ id: `${id}:lb`, kind: 'load_balancer', name: `${metadata.name} load balancer`, group: metadata.namespace, status, addresses: published }), links.push({ from: `${id}:lb`, to: id, relation: 'routes_to' });
     }
 
     for (const { metadata, spec, status } of ingresses.filter(included)) {
       const id = `ingress:${metadata.uid}`;
       const hosts = [...new Set(spec.rules?.flatMap((r) => r.host ?? []) ?? [])];
+      const backends = [{ backend: spec.defaultBackend, detail: 'default' }, ...(spec.rules ?? []).flatMap((r) => (r.http?.paths ?? []).map((p) => ({ backend: p.backend, detail: `${r.host ?? ''}${p.path ?? '/'}` })))]
+        .flatMap(({ backend, detail }) => (backend?.service ? [{ service: serviceId(backend.service.name, metadata.namespace!), detail }] : []));
+      const reached = backends.map(({ service }) => (service && serviceStatus.get(service)) ?? 'unknown');
       entities.push({
-        id, kind: 'ingress', name: hosts[0] ?? metadata.name, group: metadata.namespace, status: 'up',
+        id, kind: 'ingress', name: hosts[0] ?? metadata.name, group: metadata.namespace,
+        status: reached.includes('up') ? 'up' : reached.length > 0 && reached.every((s) => s === 'down') ? 'down' : 'unknown',
         // Several ingresses usually share the controller's IP, so only the host names identify this one.
         addresses: hosts.filter((h) => !h.includes('*')),
         listens: [{ port: 80 }, { port: 443 }],
         attributes: facts({ Name: metadata.name, Class: spec.ingressClassName, Hosts: hosts.join(', '), Address: status.loadBalancer?.ingress?.map((i) => i.ip ?? i.hostname).join(', ') }),
       });
       links.push({ from: id, to: CLUSTER, relation: 'part_of', evidence: 'observed' });
-      const backends = [{ backend: spec.defaultBackend, detail: 'default' }, ...(spec.rules ?? []).flatMap((r) => (r.http?.paths ?? []).map((p) => ({ backend: p.backend, detail: `${r.host ?? ''}${p.path ?? '/'}` })))];
-      for (const { backend, detail } of backends) {
-        const service = backend?.service && serviceId(backend.service.name, metadata.namespace!);
+      for (const { service, detail } of backends) {
         if (service) links.push({ from: id, to: service, relation: 'routes_to', detail });
       }
     }
@@ -212,5 +227,3 @@ export const kubernetes: ConnectorDefinition = {
     return current ? { name: current, reason: `Current context in ${DEFAULT_KUBECONFIG}`, config: { path: DEFAULT_KUBECONFIG, exclude: 'kube-system kube-public kube-node-lease' } } : undefined;
   },
 };
-
-const entryPoint = (id: string, name: string, group: string | undefined, addresses: string[]): FoundEntity => ({ id, kind: 'load_balancer', name, group, status: 'up', addresses });

@@ -33,7 +33,26 @@ test('hosts are found in connection strings and host settings, and secrets are n
   }));
   assert.deepEqual(found, [
     { variable: 'DATABASE_URL', address: 'db', port: 6543 }, { variable: 'REDIS_URL', address: 'cache.internal', port: 6379 }, { variable: 'SMTP_HOST', address: 'mail.example.com', port: 587 },
-    { variable: 'KAFKA_BROKERS', address: 'k1.internal', port: 9092 }, { variable: 'KAFKA_BROKERS', address: 'k2.internal', port: 9092 },
+    { variable: 'KAFKA_BROKERS', address: 'k1.internal', port: 9092, redundant: 'KAFKA_BROKERS' }, { variable: 'KAFKA_BROKERS', address: 'k2.internal', port: 9092, redundant: 'KAFKA_BROKERS' },
   ]);
   assert.doesNotMatch(JSON.stringify(found), /s3cr3t|p%40ss/);
+});
+
+const hosts = (variable: string, value: string) => hostsInEnvironment([[variable, value]]).map((h) => (h.port ? `${h.address}:${h.port}` : h.address));
+
+test('every host of a cluster address is found', () => {
+  assert.deepEqual(hosts('MONGO_URL', 'mongodb://app:x@mongo-1:27017,mongo-2:27018,mongo-3/shop?replicaSet=rs0'), ['mongo-1:27017', 'mongo-2:27018', 'mongo-3:27017']);
+  assert.deepEqual(hosts('ETCD_ENDPOINTS', 'https://e1:2379,https://e2:2379'), ['e1:2379', 'e2:2379']);
+  assert.deepEqual(hosts('MSSQL_URL', 'jdbc:sqlserver://sql.corp:1433;databaseName=x'), ['sql.corp:1433']);
+});
+
+test('a password with reserved characters is not mistaken for a host', () => {
+  for (const password of ['P@ss.w0rd/2024', '48213#x', '12/34', 'a?b', 'x@y.z']) assert.deepEqual(hosts('DATABASE_URL', `postgres://shop.user:${password}@db.corp:5432/app`), ['db.corp:5432'], password);
+  assert.deepEqual(hosts('DATABASE_URL', 'postgres://app:123456@/app?host=/var/run/postgresql'), []);
+  assert.deepEqual(hosts('MODULE_URL', 'https://cdn.example.com:8443/npm/lodash@4.17.21/lodash.js'), ['cdn.example.com:8443']);
+});
+
+test('the address a program has itself is not a dependency', () => {
+  for (const own of ['APP_URL', 'PUBLIC_URL', 'VIRTUAL_HOST', 'LETSENCRYPT_HOST', 'GF_SERVER_ROOT_URL', 'CORS_ORIGIN', 'NEXTAUTH_URL', 'BASE_URL']) assert.deepEqual(hosts(own, 'https://shop.example.com'), [], own);
+  for (const other of ['API_BASE_URL', 'BILLING_APP_URL', 'AUTH_URL']) assert.deepEqual(hosts(other, 'https://api.example.com'), ['api.example.com:443'], other);
 });

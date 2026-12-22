@@ -12,10 +12,12 @@ export function tailnetSnapshot(tailnet: string, devices: Device[]): Snapshot {
     if (device.addresses.length === 0) continue;
     const id = `device:${device.addresses[0]}`;
     entities.push({
-      id, kind: 'device', name: device.name, status: device.online === undefined ? 'unknown' : device.online ? 'up' : 'down',
+      id, kind: 'device', name: device.name, 
+      // A machine can be fine while its Tailscale client is not.
+      status: device.online ? 'up' : 'unknown',
       keys: device.addresses.map((a) => `tailnet:${a}`),
       addresses: [...device.addresses, device.dnsName].filter(Boolean),
-      attributes: facts({ 'Tailscale OS': device.os, 'Tailscale tags': device.tags.join(', '), 'Last seen': device.online ? undefined : device.lastSeen }),
+      attributes: facts({ 'Tailscale OS': device.os, 'Tailscale tags': device.tags.join(', '), 'Tailscale state': device.online === undefined ? undefined : device.online ? 'online' : 'offline', 'Last seen': device.online ? undefined : device.lastSeen }),
     });
     links.push({ from: id, to: 'tailnet', relation: 'attached_to', detail: 'tailscale' });
     for (const route of device.routes) {

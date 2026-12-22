@@ -57,7 +57,7 @@ export type Impact = 'down' | 'at_risk';
  *
  * Impact only ever worsens, so revisiting dependents until nothing changes terminates.
  */
-export function simulateFailure(index: GraphIndex, failed: string, alreadyDown: ReadonlySet<string> = new Set()): Map<string, Impact> {
+export function simulateFailure(index: GraphIndex, failed: string, alreadyDown: ReadonlySet<string>): Map<string, Impact> {
   const impact = new Map<string, Impact>([[failed, 'down']]);
   const queue = [failed];
   while (queue.length > 0) {

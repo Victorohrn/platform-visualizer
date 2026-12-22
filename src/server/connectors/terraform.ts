@@ -51,21 +51,62 @@ function cloudKeys(type: string, attributes: Record<string, any>): string[] {
   return type.startsWith('google_compute_') && typeof link === 'string' ? [`gcp://compute.googleapis.com/${link.replace(/^.*?(?=projects\/)/, '')}`] : [];
 }
 
+interface Instance { id: string; modules: { name: string; key?: string }[]; key?: string | number; attributes: Record<string, any>; dependencies: string[] }
+interface Definition { kind: Kind; type: string; name: string; instances: Instance[] }
+
+const MODULE = /module\.([^.[]+)(?:\[("(?:[^"\\]|\\.)*"|\d+)\])?/g;
+
+/** Inside a module that is repeated, a reference stays within the same copy of it. */
+function sameCopy(a: Instance, b: Instance): boolean {
+  for (let i = 0; i < Math.min(a.modules.length, b.modules.length) && a.modules[i]!.name === b.modules[i]!.name; i++) {
+    if (a.modules[i]!.key !== b.modules[i]!.key) return false;
+  }
+  return true;
+}
+
 export function terraformSnapshot(state: State, group: string, everything: boolean): Snapshot {
   if (state.version !== 4) throw new Error(`Terraform state version ${state.version} is not supported. Version 4 (Terraform 0.12 and later, OpenTofu) is.`);
-  const resources = new Map((state.resources ?? []).filter((r) => r.mode === 'managed').map((r) => [[r.module, r.type, r.name].filter(Boolean).join('.'), r]));
-  const drawn = (address: string) => {
-    const resource = resources.get(address);
-    return resource !== undefined && (everything || kindOf(resource.type) !== 'resource');
+
+  /** By the address dependencies use, which leaves out the keys of modules made with count or for_each. */
+  const definitions = new Map<string, Definition>();
+  for (const { mode, module = '', type, name, instances } of state.resources ?? []) {
+    if (mode !== 'managed') continue;
+    const modules = [...module.matchAll(MODULE)].map((m) => ({ name: m[1]!, key: m[2] }));
+    const address = [...modules.map((m) => `module.${m.name}`), type, name].join('.');
+    const definition = definitions.get(address) ?? { kind: kindOf(type), type, name, instances: [] };
+    definitions.set(address, definition);
+    const full = [module, type, name].filter(Boolean).join('.');
+    instances.forEach((i, index) => definition.instances.push({ id: `${full}#${index}`, modules, key: i.index_key, attributes: i.attributes ?? {}, dependencies: i.dependencies ?? [] }));
+  }
+  const drawn = (address: string) => everything || definitions.get(address)!.kind !== 'resource';
+
+  const direct = new Map([...definitions].map(([address, { instances }]) => [address, [...new Set(instances.flatMap((i) => i.dependencies))].filter((d) => d !== address && definitions.has(d))]));
+  // State lists indirect dependencies too, so the longest list covers most of the others.
+  for (const list of direct.values()) list.sort((a, b) => direct.get(b)!.length - direct.get(a)!.length);
+  const covered = new Map<string, Set<string>>();
+  /** Everything `addresses` depend on, directly or not. */
+  const beneath = (addresses: Iterable<string>) => {
+    const result = new Set<string>();
+    for (const address of addresses) if (!result.has(address)) for (const below of all(address)) result.add(below);
+    return result;
   };
-  const direct = (address: string): string[] => [...new Set((resources.get(address)?.instances ?? []).flatMap((i) => i.dependencies ?? []))].filter((d) => d !== address && resources.has(d));
+  const all = (address: string): Set<string> => {
+    const known = covered.get(address);
+    if (known) return known;
+    covered.set(address, new Set());
+    const own = direct.get(address)!;
+    const result = beneath(own);
+    for (const next of own) result.add(next);
+    covered.set(address, result);
+    return result;
+  };
 
   /** Nearest drawn dependencies, looking through the ones that are left out. */
   const nearest = (address: string) => {
     const result = new Set<string>();
     const seen = new Set([address]);
     const visit = (current: string) => {
-      for (const next of direct(current)) {
+      for (const next of direct.get(current)!) {
         if (seen.has(next)) continue;
         seen.add(next);
         if (drawn(next)) result.add(next);
@@ -75,36 +116,41 @@ export function terraformSnapshot(state: State, group: string, everything: boole
     visit(address);
     return result;
   };
-  const reaches = (from: string, to: string, seen = new Set<string>()): boolean =>
-    direct(from).some((next) => next === to || (!seen.has(next) && (seen.add(next), reaches(next, to, seen))));
 
   const entities: FoundEntity[] = [];
   const links: FoundLink[] = [];
-  for (const [address, resource] of resources) {
+  for (const [address, { kind, type, name, instances }] of definitions) {
     if (!drawn(address)) continue;
-    const instances = resource.instances.map((i) => i.attributes ?? {});
-    const first = instances[0] ?? {};
-    const name = first.tags?.Name ?? first.name ?? first.identifier ?? first.function_name ?? first.bucket;
-    // Instances made with count or for_each share one definition and one set of dependencies.
-    resource.instances.forEach((instance, index) => {
-      const attributes = instances[index]!;
-      const own = attributes.tags?.Name ?? attributes.name ?? name;
+    for (const { id, key, attributes } of instances) {
+      const own = attributes.tags?.Name ?? attributes.name ?? attributes.identifier ?? attributes.function_name ?? attributes.bucket;
       entities.push({
-        id: `${address}#${index}`, kind: kindOf(resource.type), group, status: 'unknown',
-        name: typeof own === 'string' && own ? own : instance.index_key === undefined ? resource.name : `${resource.name}[${instance.index_key}]`,
-        keys: cloudKeys(resource.type, attributes),
+        id, kind, group, status: 'unknown',
+        name: typeof own === 'string' && own ? own : key === undefined ? name : `${name}[${key}]`,
+        keys: cloudKeys(type, attributes),
         addresses: ['private_ip', 'public_ip', 'ipv4_address', 'dns_name', 'address', 'fqdn'].flatMap((k) => (typeof attributes[k] === 'string' && attributes[k] ? [attributes[k]] : [])),
-        attributes: facts({ 'Terraform resource': address }),
+        attributes: facts({ 'Terraform resource': id.replace(/#\d+$/, '') }),
       });
-    });
+    }
     const dependencies = nearest(address);
+    // Keep only the ones no other dependency explains.
+    const explained = beneath(dependencies);
     for (const dependency of dependencies) {
-      // State lists indirect dependencies too. Keep only the ones no other dependency explains.
-      if ([...dependencies].some((other) => other !== dependency && reaches(other, dependency) && !reaches(dependency, other))) continue;
-      const target = resources.get(dependency)!;
-      const targets = target.instances;
-      const relation = relationBetween(kindOf(resource.type), kindOf(target.type));
-      resource.instances.forEach((_, i) => targets.forEach((__, j) => links.push({ from: `${address}#${i}`, to: `${dependency}#${j}`, relation, evidence: 'configured', redundant: targets.length > 1 || undefined, detail: 'Terraform' })));
+      if (explained.has(dependency)) continue;
+      const target = definitions.get(dependency)!;
+      const relation = relationBetween(kind, target.kind);
+      for (const instance of instances) {
+        const keysOf = (all: Instance[]) => all.map((i) => i.key).sort().join('\n');
+        const candidates = target.instances.filter((t) => sameCopy(instance, t));
+        // State does not say which instance uses which, but a setting may hold the id of the other.
+        const settings = candidates.length > 1 ? JSON.stringify(instance.attributes) : '';
+        const named = candidates.filter(({ attributes: { id } }) => typeof id === 'string' && id.length > 3 && settings.includes(JSON.stringify(id)));
+        // The same set of keys means one each.
+        const paired = instance.key !== undefined && keysOf(candidates) === keysOf(instances.filter((i) => sameCopy(instance, i)));
+        const targets = named.length > 0 ? named : paired ? candidates.filter((t) => t.key === instance.key) : candidates;
+        // count makes copies of one thing, for_each makes different things.
+        const copies = relation === 'depends_on' && targets.length > 1 && targets.every((t) => typeof t.key === 'number');
+        for (const { id } of targets) links.push({ from: instance.id, to: id, relation, evidence: 'configured', redundant: copies ? dependency : undefined, detail: 'Terraform' });
+      }
     }
   }
   return { entities, links };

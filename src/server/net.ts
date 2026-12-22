@@ -92,6 +92,12 @@ export function inRange(address: string, cidr: string): boolean {
 const HOST_ALIASES = new Set(['host.docker.internal', 'gateway.docker.internal', 'host.containers.internal']);
 export const isHostAlias = (address: string) => HOST_ALIASES.has(address);
 
+/** The address a program listens on, or `undefined` for all of them. */
+export function listenAddress(address: string): string | undefined {
+  const normalized = normalizeAddress(address);
+  return ['', '*', '0.0.0.0', '::'].includes(normalized) ? undefined : normalized;
+}
+
 /** Splits "10.0.0.1:443", "[::1]:443", "*:443" and "127.0.0.53%lo:53". */
 export function splitHostPort(value: string): { address: string; port: number } | undefined {
   const at = value.lastIndexOf(':');
@@ -107,38 +113,67 @@ const DEFAULT_PORTS: Record<string, number> = {
 };
 
 const SETTING_NAME = /(^|_)(host|hostname|addr|address|server|servers|endpoint|url|uri|dsn|broker|brokers)$/i;
+/** Settings that tell a program where it is reached itself, or who may call it. */
+const OWN_ADDRESS = /^((app|site|public|external|base|root|canonical|nextauth|virtual|letsencrypt)_(url|uri|host|hostname|domain|address)|host|hostname)$|_root_url$|(^|_)(origins?|allowed_hosts|server_name)$/i;
 const HOST_VALUE = /^([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::(\d{1,5}))?$/i;
+const URL_START = /\b([a-z][a-z0-9]*)(?:\+[a-z0-9]+)?:\/\//gi;
+
+/**
+ * The "host:port,host:port" part of what follows "scheme://". People paste passwords with "/", "#"
+ * or "@" in them unescaped, so for anything but a web address the last "@" ends the credentials.
+ */
+function authorityOf(scheme: string, rest: string): string {
+  const address = rest.replace(/\?[\w.-]+=.*$/s, '');
+  const upTo = (value: string) => value.split(/[/?#;]/, 1)[0]!;
+  const at = address.lastIndexOf('@');
+  if (/^(https?|wss?)$/i.test(scheme) && at >= 0) {
+    const start = upTo(address);
+    // "@" further on is part of a path, unless the first part is not a host either.
+    if (at >= start.length) return /^[^:@]+(:\d+)?$/.test(start) ? start : '';
+  }
+  return upTo(address.slice(at + 1));
+}
+
+function* hostsInUrls(value: string): Generator<{ address: string; port?: number }> {
+  const starts = [...value.matchAll(URL_START)];
+  for (const [i, start] of starts.entries()) {
+    const rest = value.slice(start.index + start[0].length, starts[i + 1]?.index).split(/[\s"'<>`]/, 1)[0]!;
+    for (const host of authorityOf(start[1]!, rest).split(',')) {
+      const [, address, port] = /^(\[[0-9a-f:]+\]|[a-z0-9._-]+)(?::(\d{1,5}))?$/i.exec(host) ?? [];
+      if (address) yield { address, port: port ? Number(port) : DEFAULT_PORTS[start[1]!.toLowerCase()] };
+    }
+  }
+}
+
+export interface ConfiguredHost {
+  variable: string;
+  address: string;
+  port?: number;
+  /** Names the set when one setting lists several hosts, which are then members of one cluster. */
+  redundant?: string;
+}
 
 /**
  * Finds the hosts an environment points at. Only the host and port leave this function, so
  * credentials inside connection strings never reach a snapshot.
  */
-export function hostsInEnvironment(
-  env: Iterable<[name: string, value: string]>,
-): { variable: string; address: string; port?: number }[] {
-  const found: { variable: string; address: string; port?: number }[] = [];
-  const add = (variable: string, address: string, port?: number) => {
-    const normalized = normalizeAddress(address);
-    const kind = classify(normalized);
-    if (kind !== 'loopback' && kind !== 'meaningless') found.push({ variable, address: normalized, port });
-  };
+export function hostsInEnvironment(env: Iterable<[name: string, value: string]>): ConfiguredHost[] {
   const settings = new Map(env);
-  for (const [variable, value] of settings) {
-    const urls = [...value.matchAll(/\b(?:jdbc:)?([a-z][a-z0-9]*)(?:\+[a-z0-9]+)?:\/\/(?:[^\s/?#]*@)?(\[[0-9a-f:]+\]|[a-z0-9._-]+)(?::(\d{1,5}))?/gi)];
-    if (urls.length > 0) {
-      for (const [, scheme, host, port] of urls) {
-        add(variable, host!, port ? Number(port) : DEFAULT_PORTS[scheme!.toLowerCase()]);
-      }
-      continue;
+  return [...settings].flatMap(([variable, value]) => {
+    if (OWN_ADDRESS.test(variable)) return [];
+    let hosts = [...hostsInUrls(value)];
+    if (!value.includes('://') && SETTING_NAME.test(variable)) {
+      hosts = value.split(',').flatMap((part) => {
+        const match = HOST_VALUE.exec(part.trim());
+        if (!match || /^\d+$/.test(match[1]!) || /^(true|false)$/i.test(match[1]!)) return [];
+        const sibling = settings.get(variable.replace(/(host|hostname|addr|address|server)$/i, (word) => (word === word.toUpperCase() ? 'PORT' : 'port')));
+        const port = Number(match[2] ?? (sibling && /^\d+$/.test(sibling) ? sibling : NaN));
+        return [{ address: match[1]!, port: Number.isNaN(port) ? undefined : port }];
+      });
     }
-    if (!SETTING_NAME.test(variable)) continue;
-    for (const part of value.split(',')) {
-      const match = HOST_VALUE.exec(part.trim());
-      if (!match || /^\d+$/.test(match[1]!) || /^(true|false)$/i.test(match[1]!)) continue;
-      const sibling = settings.get(variable.replace(/(host|hostname|addr|address|server)$/i, (word) => (word === word.toUpperCase() ? 'PORT' : 'port')));
-      const port = Number(match[2] ?? (sibling && /^\d+$/.test(sibling) ? sibling : NaN));
-      add(variable, match[1]!, Number.isNaN(port) ? undefined : port);
-    }
-  }
-  return found;
+    const found = hosts
+      .map(({ address, port }) => ({ variable, address: normalizeAddress(address), port }))
+      .filter(({ address }) => !['loopback', 'meaningless'].includes(classify(address)));
+    return found.length > 1 ? found.map((host) => ({ ...host, redundant: variable })) : found;
+  });
 }

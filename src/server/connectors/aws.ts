@@ -90,8 +90,8 @@ async function collectRegion(context: CollectContext, region: string, provider: 
       const id = fn.FunctionArn!;
       entities.push({ id, kind: 'function', name: fn.FunctionName!, group: region, status: 'up', keys: [`aws:${id}`], attributes: facts({ Runtime: fn.Runtime, Memory: fn.MemorySize && `${fn.MemorySize} MB` }) });
       for (const subnet of fn.VpcConfig?.SubnetIds ?? []) links.push({ from: id, to: subnet, relation: 'attached_to' });
-      for (const { variable, address, port } of hostsInEnvironment(Object.entries(fn.Environment?.Variables ?? {}))) {
-        if (address.includes('.') || address.includes(':')) links.push({ from: id, to: { address, port }, relation: 'connects_to', evidence: 'configured', detail: variable });
+      for (const { variable, address, port, redundant } of hostsInEnvironment(Object.entries(fn.Environment?.Variables ?? {}))) {
+        if (address.includes('.') || address.includes(':')) links.push({ from: id, to: { address, port }, relation: 'connects_to', evidence: 'configured', redundant, detail: variable });
       }
     }
   });

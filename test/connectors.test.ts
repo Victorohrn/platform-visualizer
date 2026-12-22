@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { before, describe, test } from 'node:test';
 import { azureSnapshot } from '../src/server/connectors/azure.ts';
 import { cloudflare } from '../src/server/connectors/cloudflare.ts';
-import { parseProcNetTcp } from '../src/server/connectors/docker.ts';
+import { docker, parseProcNetTcp } from '../src/server/connectors/docker.ts';
 import { gcp, gcpSnapshot } from '../src/server/connectors/gcp.ts';
 import { EXAMPLE_INVENTORY, inventory, inventorySnapshot } from '../src/server/connectors/inventory.ts';
 import { kubernetes, readKubeconfig } from '../src/server/connectors/kubernetes.ts';
@@ -93,7 +93,7 @@ LISTEN 0 4096 0.0.0.0:5432 0.0.0.0:*
     const machine = snapshot.entities.find((e) => e.id === 'host')!;
     assert.equal(machine.kind, 'vm');
     assert.deepEqual(machine.keys, ['machine-id:0123', 'mac:52:54:00:aa:bb:cc', 'tailnet:100.101.1.2']);
-    assert.deepEqual(snapshot.entities.filter((e) => e.kind === 'network').map((e) => [e.name, e.keys]), [['192.168.1.0/24', ['lan:192.168.1.0/24@aa:aa:aa:aa:aa:01']]]);
+    assert.deepEqual(snapshot.entities.filter((e) => e.kind === 'network').map((e) => [e.name, e.keys]), [['192.168.1.0/24', ['lan:192.168.1.0/24@mac:aa:aa:aa:aa:aa:01', ...['52:54:00:aa:bb:cc', 'aa:aa:aa:aa:aa:01', 'aa:aa:aa:aa:aa:30'].map((mac) => `lan-member:192.168.1.0/24@mac:${mac}`)]]]);
     assert.deepEqual(snapshot.entities.find((e) => e.name === 'python3')!.keys, [`container:${container}`]);
     assert.equal(entity(topology, 'PostgreSQL').ports[0], '5432');
   });
@@ -101,6 +101,77 @@ LISTEN 0 4096 0.0.0.0:5432 0.0.0.0:*
     assert.match(warnings.join(), /1 connections belong to programs of other users/);
     assert.throws(() => parseLinux('\n@@hostname\nweb-1\n', { neighbours: true, internetClients: false }, () => {}), /closed the connection/);
   });
+});
+
+/** The answer of one machine to the collection script. */
+const linuxHost = (name: string, sections: { mac: string; ip: string; prefix?: number; gateway?: [ip: string, mac: string]; neighbours?: [ip: string, mac: string][]; listen?: string[]; established?: string[]; ps?: string[] }) =>
+  parseLinux(`
+@@hostname
+${name}
+@@machine-id
+${name}
+@@virt
+kvm
+@@addr
+${JSON.stringify([{ ifname: 'eth0', address: sections.mac, addr_info: [{ family: 'inet', local: sections.ip, prefixlen: sections.prefix ?? 24 }] }])}
+@@route
+${JSON.stringify(sections.gateway ? [{ dst: 'default', gateway: sections.gateway[0], dev: 'eth0' }] : [])}
+@@neigh
+${JSON.stringify([...(sections.gateway ? [sections.gateway] : []), ...(sections.neighbours ?? [])].map(([dst, lladdr]) => ({ dst, dev: 'eth0', lladdr, state: ['STALE'] })))}
+@@listen
+${(sections.listen ?? []).join('\n')}
+@@established
+${(sections.established ?? []).join('\n')}
+@@ps
+${(sections.ps ?? []).join('\n')}
+@@end
+`, { neighbours: false, internetClients: false }, () => {});
+const listens = (address: string, comm: string, pid: number) => `LISTEN 0 1 ${address} 0.0.0.0:* users:(("${comm}",pid=${pid},fd=1))`;
+const talks = (from: string, to: string, comm: string, pid: number) => `0 0 ${from} ${to} users:(("${comm}",pid=${pid},fd=2))`;
+
+test('Linux: versions of one service and listeners on different addresses are different programs', () => {
+  const db = linuxHost('db', {
+    mac: '52:54:00:00:00:01', ip: '10.0.0.5',
+    listen: [listens('0.0.0.0:5433', 'postgres', 1), listens('127.0.0.1:5432', 'postgres', 2), listens('10.0.0.5:5432', 'pgbouncer', 3)],
+    established: [talks('10.0.0.5:5432', '10.0.0.99:50000', 'pgbouncer', 3)],
+    ps: ['1 0::/system.slice/postgresql@17-main.service postgres', '2 0::/system.slice/postgresql@14-main.service postgres', '3 0::/system.slice/pgbouncer.service pgbouncer'],
+  });
+  const app = linuxHost('app', { mac: '52:54:00:00:00:02', ip: '10.0.0.6', listen: [listens('*:80', 'shop', 1)], established: [talks('10.0.0.6:40000', '10.0.0.5:5433', 'shop', 1), talks('10.0.0.6:40001', '10.0.0.5:5432', 'shop', 1)], neighbours: [['10.0.0.5', '52:54:00:00:00:01']] });
+  assert.deepEqual(sentences(resolveAll(db, app)).filter((l) => l.includes('connects_to')), ['10.0.0.99 connects_to pgbouncer', 'shop connects_to pgbouncer', 'shop connects_to postgresql@17-main']);
+});
+
+test('Linux: two servers that talk to each other share their network, also without a known gateway', () => {
+  const [a, b] = [linuxHost('a', { mac: '52:54:00:00:00:01', ip: '10.0.0.5', neighbours: [['10.0.0.6', '52:54:00:00:00:02']] }), linuxHost('b', { mac: '52:54:00:00:00:02', ip: '10.0.0.6' })];
+  assert.deepEqual(resolveAll(a, b).entities.map((e) => e.name), ['a', '10.0.0.0/24', 'b']);
+});
+
+test('Linux: a server that is the gateway of another is that gateway', () => {
+  const router = linuxHost('edge', { mac: '3c:ec:ef:00:00:02', ip: '10.0.0.1' });
+  const topology = resolveAll(router, linuxHost('app', { mac: '52:54:00:00:00:02', ip: '10.0.0.6', gateway: ['10.0.0.1', '3c:ec:ef:00:00:02'] }));
+  assert.deepEqual(sentences(topology), ['10.0.0.0/24 routes_to edge', 'app attached_to 10.0.0.0/24', 'edge attached_to 10.0.0.0/24']);
+});
+
+test('Docker: every replica behind a name is an alternative, and what an image brings along is not a dependency', async () => {
+  const container = (id: string, service: string, env: string[] = [], labels: Record<string, string> = {}) => ({
+    Id: id, Image: `sha256:${service}`, Name: `/${id}`, State: { Status: 'running' }, HostConfig: { NetworkMode: 'shop' },
+    Config: { Image: service, Hostname: id, Env: env, Labels: { 'com.docker.compose.project': 'shop', 'com.docker.compose.service': service, ...labels } },
+    NetworkSettings: { Ports: {}, Networks: { shop: { NetworkID: 'net', IPAddress: '', Aliases: [service] } } },
+  });
+  const baked = 'REDIS_DOWNLOAD_URL=http://download.redis.io/redis.tar.gz';
+  const containers = [
+    container('api-1', 'api'), container('api-2', 'api'), container('api-run-1', 'api', [], { 'com.docker.compose.oneoff': 'True' }),
+    container('web', 'web', ['API_URL=http://api:8080'], { 'com.docker.compose.depends_on': 'cache:service_started:false' }),
+    container('worker', 'worker', [], { 'com.docker.compose.depends_on': 'api:service_started:false' }),
+    container('cache', 'cache', [baked]),
+  ];
+  const answers: Record<string, unknown> = {
+    '/info': { ID: 'e', Name: 'docker-01', NCPU: 1, MemTotal: 1 }, '/containers/json': containers.map(({ Id }) => ({ Id })), '/networks': [{ Id: 'net', Name: 'shop', Driver: 'bridge' }],
+    '/images/sha256:cache/json': { Config: { Env: [baked] } }, ...Object.fromEntries(containers.map((c) => [`/containers/${c.Id}/json`, c])),
+  };
+  const { topology, warnings } = await collect(docker, { endpoint: 'https://docker:2376' }, ({ url }) => answers[url.split('?')[0]!]);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(sentences(topology).filter((l) => /connects_to|depends_on/.test(l)), ['web connects_to api-1', 'web connects_to api-2', 'web depends_on cache', 'worker depends_on api-1', 'worker depends_on api-2']);
+  assert.deepEqual(new Set(topology.links.filter((l) => /api-[12]$/.test(l.to) && /connects_to|depends_on/.test(l.relation)).map((l) => l.redundant)), new Set(['api']));
 });
 
 test('Docker: /proc/net/tcp yields outgoing connections only', () => {
@@ -123,6 +194,37 @@ users:
   assert.deepEqual(await readKubeconfig(config, '', '/'), { name: 'a', server: 'https://k8s:6443', tls: { ca: 'CA', cert: undefined, key: undefined, insecure: false }, headers: { authorization: 'Bearer t1' } });
   assert.deepEqual((await readKubeconfig(config, 'b', '/')).headers, { authorization: 'Bearer from-exec' });
   await assert.rejects(readKubeconfig(config, 'nope', '/'), /no context named "nope"/);
+});
+
+test('Kubernetes: a service is as healthy as its pods, and evicted pods are not replicas', async () => {
+  const pod = (name: string, app: string, node: string, status: object) => ({ metadata: { name, namespace: 'shop', uid: name, labels: { app }, ownerReferences: [{ kind: 'StatefulSet', name: app, uid: app, controller: true }] }, spec: { nodeName: node, containers: [{ name: app, image: app }] }, status });
+  const running = (ready: boolean) => ({ phase: 'Running', containerStatuses: [{ ready }] });
+  const service = (name: string) => ({ metadata: { name, namespace: 'shop', uid: `svc-${name}` }, spec: { type: 'ClusterIP', selector: { app: name }, ports: [{ port: 80 }] }, status: {} });
+  const ingress = (host: string, backend: string) => ({ metadata: { name: host, namespace: 'shop', uid: host }, spec: { rules: [{ host, http: { paths: [{ path: '/', backend: { service: { name: backend } } }] } }] }, status: {} });
+  const answers: Record<string, unknown[]> = {
+    '/api/v1/pods': [pod('api-0', 'api', 'node-1', running(true)), pod('api-1', 'api', 'node-2', { phase: 'Failed', reason: 'Evicted' }), pod('api-2', 'api', 'node-3', running(false)), pod('checkout-0', 'checkout', 'node-1', running(false))],
+    '/api/v1/nodes': ['node-1', 'node-2', 'node-3'].map((name) => ({ metadata: { name, uid: name }, spec: {}, status: { conditions: [{ type: 'Ready', status: 'True' }], nodeInfo: {} } })),
+    '/api/v1/services': [service('api'), service('checkout'), service('gone')],
+    '/apis/networking.k8s.io/v1/ingresses': [ingress('api.example.com', 'api'), ingress('shop.example.com', 'checkout')],
+    '/apis/apps/v1/replicasets': [], '/apis/batch/v1/jobs': [],
+  };
+  const kubeconfig = '{ current-context: a, contexts: [{ name: a, context: { cluster: c, user: u } }], clusters: [{ name: c, cluster: { server: "https://k8s:6443" } }] }';
+  const { topology } = await collect(kubernetes, { kubeconfig }, ({ url }) => { const items = answers[url.split('?')[0]!]; return items && { items, metadata: {} }; });
+  assert.deepEqual(Object.fromEntries(topology.entities.filter((e) => ['service', 'ingress', 'workload'].includes(e.kind)).map((e) => [`${e.kind} ${e.name}`, e.status])), {
+    'workload api': 'up', 'workload checkout': 'down', 'service api': 'up', 'service checkout': 'down', 'service gone': 'down', 'ingress api.example.com': 'up', 'ingress shop.example.com': 'down',
+  });
+  assert.deepEqual(sentences(topology).filter((l) => l.startsWith('api runs_on')), ['api runs_on node-1'], 'only ready pods keep it running');
+  assert.equal(topology.entities.find((e) => e.kind === 'workload' && e.name === 'api')!.attributes['Pods ready'], '1 of 2');
+});
+
+test('Proxmox: bridges without a physical port are separate networks on every node', async () => {
+  const bridges = (ip: string) => [{ iface: 'vmbr0', type: 'bridge', cidr: `${ip}/24`, bridge_ports: 'eno1' }, { iface: 'vmbr1', type: 'bridge', cidr: '10.10.10.1/24', bridge_ports: '' }];
+  const answers: Record<string, unknown> = {
+    '/cluster/status': [{ type: 'node', name: 'pve1', ip: '192.168.1.11', online: 1 }, { type: 'node', name: 'pve2', ip: '192.168.1.12', online: 1 }], '/cluster/resources?type=vm': [],
+    '/nodes/pve1/network?type=any_bridge': bridges('192.168.1.11'), '/nodes/pve2/network?type=any_bridge': bridges('192.168.1.12'),
+  };
+  const { topology } = await collect(proxmox, { url: 'https://pve', tokenId: 'a', tokenSecret: 's' }, ({ url }) => { const data = answers[url.replace('/api2/json', '')]; return data && { data }; });
+  assert.deepEqual(topology.entities.filter((e) => e.kind === 'network').map((e) => e.name).sort(), ['10.10.10.0/24 on pve1', '10.10.10.0/24 on pve2', '192.168.1.0/24']);
 });
 
 test('Proxmox: guests, bridges and VLANs', async () => {
@@ -194,7 +296,7 @@ test('Cloudflare: names lead to servers directly or through a tunnel', async () 
     return result && { result, result_info: { total_pages: 1 } };
   });
   const topology = resolveAll(snapshot, { entities: [{ id: 's', kind: 'server', name: 'web', addresses: ['203.0.113.9'] }, { id: 'h', kind: 'server', name: 'home-server', addresses: ['10.0.0.8'] }, { id: 'a', kind: 'app', name: 'dashboard', listens: [{ port: 3000, on: 'h' }] }], links: [] });
-  assert.deepEqual(sentences(topology), ['app.example.com routes_to home', 'home routes_to dashboard', 'www.example.com routes_to web']);
+  assert.deepEqual(sentences(topology), ['app.example.com routes_to dashboard', 'app.example.com routes_to home', 'www.example.com routes_to web', 'x.example.com routes_to home']);
 });
 
 test('Tailscale: a subnet router joins the network it routes to', () => {
@@ -231,6 +333,11 @@ test('Google Cloud: references in either notation find their target', () => {
     asset('//run.googleapis.com/projects/p/locations/r/services/api', 'run.googleapis.com/Service', { metadata: { name: 'api' }, spec: { template: { metadata: { annotations: { 'run.googleapis.com/cloudsql-instances': 'p:r:pg' } }, spec: { containers: [{ env: [{ name: 'DB_HOST', value: '10.8.9.9' }] }] } } } }),
   ]));
   assert.deepEqual(sentences(topology), ['api depends_on pg', 'apps part_of main', 'vm attached_to apps']);
+
+  const instance = (network: string) => asset(`//compute.googleapis.com/projects/p/zones/${network}/instances/vm`, 'compute.googleapis.com/Instance', { name: `vm in ${network}`, status: 'RUNNING', networkInterfaces: [{ networkIP: '10.8.0.2' }] });
+  const overSsh = linuxHost('vm', { mac: '42:01:0a:08:00:02', ip: '10.8.0.2', prefix: 32 });
+  assert.equal(resolveAll(gcpSnapshot('p', [instance('a')]), overSsh).entities.length, 1, 'the network card gives the instance away');
+  assert.equal(resolveAll(gcpSnapshot('p', [instance('a'), instance('b')]), overSsh).entities.length, 3, 'unless two networks use the same address');
 });
 
 test('Terraform: indirect dependencies are left out, and supporting resources are looked through', () => {
@@ -249,6 +356,45 @@ test('Terraform: indirect dependencies are left out, and supporting resources ar
   assert.deepEqual(sentences(resolveAll(snapshot)), ['a part_of main', 'api depends_on orders', 'orders attached_to a']);
   assert.doesNotMatch(JSON.stringify(snapshot), /hunter2/);
   assert.throws(() => terraformSnapshot({ version: 3 }, 'x', false), /version 3 is not supported/);
+});
+
+describe('Terraform instances', () => {
+  const instances = (type: string, name: string, keys: (string | number)[], dependencies: string[] = [], module?: string) => ({ mode: 'managed', module, type, name, instances: keys.map((key) => ({ index_key: key, attributes: { identifier: `${name}-${key}`, tags: {} }, dependencies })) });
+  const links = (...resources: object[]) => {
+    const topology = resolveAll(terraformSnapshot({ version: 4, resources } as any, 'infra', false));
+    const names = new Map(topology.entities.map((e) => [e.id, e.name]));
+    return topology.links.map((l) => `${names.get(l.from)} > ${names.get(l.to)}${l.redundant ? ' or' : ''}`).sort();
+  };
+  test('with the same keys belong together', () => {
+    assert.deepEqual(links(instances('aws_db_instance', 'db', ['acme', 'globex']), instances('aws_instance', 'app', ['acme', 'globex'], ['aws_db_instance.db'])), ['app-acme > db-acme', 'app-globex > db-globex']);
+    assert.deepEqual(links(instances('aws_db_instance', 'db', [0, 1]), instances('aws_instance', 'app', [0, 1], ['aws_db_instance.db'])), ['app-0 > db-0', 'app-1 > db-1']);
+  });
+  test('made with count are alternatives, made with for_each are each needed', () => {
+    const api = { mode: 'managed', type: 'aws_ecs_service', name: 'api', instances: [{ attributes: { name: 'api' }, dependencies: ['aws_db_instance.db'] }] };
+    assert.deepEqual(links(instances('aws_db_instance', 'db', [0, 1]), api), ['api > db-0 or', 'api > db-1 or']);
+    assert.deepEqual(links(instances('aws_db_instance', 'db', ['orders', 'users']), api), ['api > db-orders', 'api > db-users']);
+  });
+  test('that name the one they use are linked to that one', () => {
+    const subnets = { mode: 'managed', type: 'aws_subnet', name: 'net', instances: [0, 1].map((n) => ({ index_key: n, attributes: { id: `subnet-${n}`, tags: { Name: `net-${n}` } } })) };
+    const web = { mode: 'managed', type: 'aws_instance', name: 'web', instances: [{ attributes: { subnet_id: 'subnet-1', tags: { Name: 'web' } }, dependencies: ['aws_subnet.net'] }] };
+    assert.deepEqual(links(subnets, web), ['web > net-1 or']);
+  });
+  test('of a repeated module stay within their copy of it', () => {
+    const copy = (key: string) => [instances('aws_db_instance', `db`, [key], [], `module.tenant["${key}"]`), instances('aws_instance', 'app', [key], ['module.tenant.aws_db_instance.db'], `module.tenant["${key}"]`)].map((r) => ({ ...r, instances: r.instances.map(({ index_key: _, ...i }) => i) }));
+    assert.deepEqual(links(...copy('acme'), ...copy('globex')), ['app-acme > db-acme', 'app-globex > db-globex']);
+  });
+  test('of a large state are linked quickly', () => {
+    const layers = Array.from({ length: 12 }, (_, layer) => Array.from({ length: 25 }, (_, n) => `aws_instance.r${layer}_${n}`));
+    const resources = layers.flatMap((names, layer) => names.map((name) => ({ mode: 'managed', type: 'aws_instance', name: name.split('.')[1], instances: [{ attributes: {}, dependencies: layers.slice(0, layer).flat() }] })));
+    const started = performance.now();
+    assert.equal(links(...resources).length, 11 * 25 * 25);
+    assert.ok(performance.now() - started < 5000);
+  });
+});
+
+test('Tailscale: being offline there does not make a machine down', () => {
+  const device = { name: 'gw', dnsName: '', os: 'linux', addresses: ['100.64.0.7'], online: false, routes: [], tags: [] };
+  assert.equal(entity(resolveAll(tailnetSnapshot('t', [device])), 'gw').status, 'unknown');
 });
 
 test('Inventory: the example in the form is valid, names reach other connectors, mistakes are explained', async () => {

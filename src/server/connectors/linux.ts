@@ -1,5 +1,5 @@
 import { hostname } from 'node:os';
-import { classify, ipv4Cidr, macKey, normalizeAddress, splitHostPort, uuidKey } from '../net.ts';
+import { classify, ipv4Cidr, listenAddress, macKey, normalizeAddress, splitHostPort, uuidKey } from '../net.ts';
 import { run, sshArgs } from '../io.ts';
 import { facts, text, type ConnectorDefinition, type FoundEntity, type FoundLink, type Snapshot } from './contract.ts';
 
@@ -100,7 +100,7 @@ export function parseLinux(output: string, options: { neighbours: boolean; inter
     }),
   });
 
-  for (const { ifname, addr_info } of interfaces) {
+  for (const { ifname, address: ownMac, addr_info } of interfaces) {
     for (const { local, prefixlen } of addr_info ?? []) {
       const cidr = ipv4Cidr(local, prefixlen);
       if (!cidr) continue;
@@ -109,22 +109,29 @@ export function parseLinux(output: string, options: { neighbours: boolean; inter
       if (!entities.some((e) => e.id === id)) {
         entities.push({
           id, kind: 'network', name: cidr, cidr, status: 'up',
-          // The gateway's MAC tells one site's 192.168.1.0/24 from another's.
-          keys: routed && gatewayMac ? [`lan:${cidr}@${gatewayMac}`] : [],
+          // Its gateway tells one site's 192.168.1.0/24 from another's. Any machine seen on it can match
+          // up two reports of it.
+          keys: [
+            ...(routed ? macKey(gatewayMac).map((mac) => `lan:${cidr}@${mac}`) : []),
+            ...[ownMac, ...neighbours.filter((n) => n.dev === ifname && ipv4Cidr(n.dst, prefixlen) === cidr).map((n) => n.lladdr)].flatMap(macKey).map((mac) => `lan-member:${cidr}@${mac}`),
+          ],
           attributes: { Range: cidr },
         });
       }
       links.push({ from: HOST, to: id, relation: 'attached_to', detail: ifname });
       if (routed) {
         entities.push({
-          id: 'gateway', kind: 'router', name: `Gateway ${defaultRoute.gateway}`, status: gatewayMac ? 'up' : 'unknown',
+          id: 'gateway', kind: 'router', placeholder: true, name: `Gateway ${defaultRoute.gateway}`, status: gatewayMac ? 'up' : 'unknown',
           keys: macKey(gatewayMac), addresses: [defaultRoute.gateway!], attributes: facts({ MAC: gatewayMac }),
         });
         links.push({ from: id, to: 'gateway', relation: 'routes_to', evidence: 'observed', detail: 'default gateway' });
         if (options.neighbours) {
           for (const { dst, dev, lladdr } of neighbours) {
             if (dev !== ifname || dst === defaultRoute.gateway || ipv4Cidr(dst, prefixlen) !== cidr) continue;
-            entities.push({ id: `neighbour:${dst}`, kind: 'device', name: dst, keys: macKey(lladdr), addresses: [dst], attributes: { MAC: lladdr! } });
+            entities.push({ id: `neighbour:${dst}`, kind: 'device', placeholder: true, name: dst,
+              // A router that answers for other machines gives them its own MAC.
+              keys: lladdr === gatewayMac ? [] : macKey(lladdr),
+              addresses: [dst], attributes: { MAC: lladdr! } });
             links.push({ from: `neighbour:${dst}`, to: id, relation: 'attached_to', evidence: 'observed' });
           }
         }
@@ -140,7 +147,10 @@ export function parseLinux(output: string, options: { neighbours: boolean; inter
     if (!pid) continue;
     const container = /(?:docker|libpod|cri-containerd|crio)[-/]([0-9a-f]{64})/.exec(cgroup)?.[1] ?? /kubepods.*\/([0-9a-f]{64})/.exec(cgroup)?.[1];
     const unit = [...cgroup.matchAll(/([^/:]+)\.service/g)].map((m) => m[1]!).filter((u) => !u.startsWith('user@')).at(-1);
-    const name = unit?.replace(/^app-|@.*$/g, '').replaceAll('\\x2d', '-') || comm;
+    // "postgresql@14-main" is a program of its own. The part after "@" of a desktop app or of a unit
+    // that is started for each connection is different every time.
+    const lasting = unit && (unit.startsWith('app-') || unit.includes(':') ? unit.replace(/^app-|@.*$/g, '') : unit);
+    const name = lasting?.replaceAll('\\x2d', '-') || comm;
     programs.set(Number(pid), { id: container ? `container:${container}` : `program:${name}`, name: container ? comm : name, container, unit });
   }
 
@@ -163,7 +173,11 @@ export function parseLinux(output: string, options: { neighbours: boolean; inter
     return comm !== undefined && comm !== 'docker-proxy' ? program(Number(pid), comm) : undefined;
   };
 
-  const listening = new Map<number, string>();
+  const listening = new Map<number, { address?: string; id: string }[]>();
+  const listenerAt = ({ address, port }: { address: string; port: number }) => {
+    const listeners = listening.get(port);
+    return (listeners?.find((l) => l.address === address) ?? listeners?.find((l) => !l.address) ?? listeners?.[0])?.id;
+  };
   const used = new Set<string>();
   for (const line of read('listen').split('\n')) {
     const local = splitHostPort(line.split(/\s+/)[3] ?? '');
@@ -174,8 +188,9 @@ export function parseLinux(output: string, options: { neighbours: boolean; inter
       entity = known.get(id) ?? { id, kind: 'process', name: WELL_KNOWN[local.port] ?? `Port ${local.port}`, status: 'up', placeholder: true, listens: [] };
       known.set(id, entity);
     }
-    if (!entity.listens!.some((l) => l.port === local.port)) entity.listens!.push({ port: local.port, on: HOST });
-    listening.set(local.port, entity.id);
+    const address = listenAddress(local.address);
+    if (!entity.listens!.some((l) => l.port === local.port && l.address === address)) entity.listens!.push({ port: local.port, on: HOST, address });
+    listening.set(local.port, [...(listening.get(local.port) ?? []), { address, id: entity.id }]);
     used.add(entity.id);
   }
 
@@ -187,7 +202,7 @@ export function parseLinux(output: string, options: { neighbours: boolean; inter
     const local = splitHostPort(columns[2] ?? '');
     const peer = splitHostPort(columns[3] ?? '');
     if (!local || !peer) continue;
-    const server = listening.get(local.port);
+    const server = listenerAt(local);
     if (server) {
       // For traffic within the host the calling side has its own line.
       if (classify(peer.address) !== 'loopback') {

@@ -125,6 +125,12 @@ test('a private address in the range of the own network is never looked for at a
   assert.ok(sentences(resolveAll(site('oslo-db', '192.168.7.10', '192.168.7.0/24'), site('rome', '192.168.1.20', '192.168.1.0/24', [shop], [shopOn, observed('shop', { address: '192.168.7.10', port: 5432 })]))).includes('shop connects_to oslo-db'), 'a routed address with one owner is');
 });
 
+test('two reports of one range that nobody could match up do not hide an address', () => {
+  const [shop, shopOn] = listener('shop', 'web', 80);
+  const plain = (s: Snapshot): Snapshot => ({ ...s, entities: s.entities.map((e) => (e.cidr ? { ...e, keys: [] } : e)) });
+  assert.ok(sentences(resolveAll(plain(site('nas', '192.168.1.10')), plain(site('web', '192.168.1.20', '192.168.1.0/24', [shop], [shopOn, observed('shop', { address: '192.168.1.10', port: 5432 })])))).includes('shop connects_to nas'));
+});
+
 test('an unknown private address is one host per network', () => {
   const at = (name: string) => site(name, '192.168.1.20', '192.168.1.0/24', [{ id: 'app', kind: 'process', name: `app of ${name}` }], [{ from: 'app', to: name, relation: 'runs_on' }, observed('app', { address: '192.168.1.10', port: 5432 })]);
   assert.equal(resolveAll(at('rome'), at('bern')).entities.filter((e) => e.name === '192.168.1.10').length, 2);
