@@ -1,5 +1,75 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# Platform-visualizer
+# Platform Visualizer
 
-Created in [T3 Code](https://t3.codes).
+One map of your applications, servers and networks, and what depends on what. Connectors read the systems you already run, so nothing has to be drawn by hand.
+
+- **Dependencies:** select anything to see what it needs and what needs it, all the way down.
+- **If this fails:** see what goes down with it and what is only at risk because a replica or a second network remains.
+- **One entity per real thing:** a VM that Proxmox, Tailscale and SSH all report is drawn once, with everything they know about it.
+
+## Start
+
+Needs Node.js 24 or later and pnpm.
+
+```sh
+pnpm install
+pnpm build
+pnpm start
+```
+
+Open http://127.0.0.1:4680. The first page offers whatever it finds on this machine, and a made-up company to explore with.
+
+## Connectors
+
+| Connector | What it finds | How it connects |
+| --- | --- | --- |
+| Linux server | Networks, listening programs, live connections, neighbours | Local, or your own SSH setup |
+| Docker | Containers, networks, compose dependencies, hosts in settings | Socket, SSH or TLS |
+| Kubernetes | Nodes, workloads, services, ingresses | Kubeconfig, including EKS, AKS and GKE sign-in helpers |
+| Proxmox VE | Nodes, VMs, LXC containers, bridges, VLANs | API token |
+| VMware vSphere | Clusters, hosts, VMs, port groups | Read-only account |
+| Tailscale | Devices, subnet routers | Local client or API |
+| UniFi Network | Gateways, switches, access points, clients | Local view-only account |
+| Cloudflare | DNS records, tunnels | API token |
+| AWS | VPCs, EC2, RDS, load balancers, Lambda | Access key, profile or role |
+| Azure | VNets, VMs, App Service, Container Apps, AKS, databases, storage | App registration or `az login` |
+| Google Cloud | VPCs, Compute Engine, GKE, Cloud Run, Cloud SQL | Service account or `gcloud` |
+| Terraform, OpenTofu | Resources and dependencies of any provider | State file |
+| Inventory file | Whatever you write down | YAML or JSON |
+| Push API | Whatever your scripts send | HTTP with a token |
+
+Every form says which access the connector needs. Read access is always enough.
+
+For anything else, use an [inventory file or the push API](docs/inventory.md), or [write a connector](docs/writing-connectors.md).
+
+## Where dependencies come from
+
+Each link says how it is known:
+
+- **Declared:** the platform states it. A VM is on this host, compose says `depends_on`.
+- **Found in configuration:** a setting such as `DATABASE_URL` points at it.
+- **Seen at the last sync:** a live connection, drawn dashed. Short-lived connections are easy to miss, and one that was seen does not prove the program cannot do without it. In a failure these only count as a risk.
+
+## Security
+
+- It listens on `127.0.0.1` only. To open it to others, set `HOST` and `PLATFORM_PASSWORD`, and put it behind HTTPS. Anyone with that password can add connectors, which can read files and use the SSH keys of the account it runs as.
+- Settings, secrets included, are stored unencrypted in `data/platform-visualizer.db`, readable by the owner only. To keep a secret out of it, enter `env:NAME` and set that environment variable.
+- Environment variables of containers and Terraform state often hold passwords. Only host names, ports and variable names are kept from them.
+
+| Variable | Default | |
+| --- | --- | --- |
+| `PORT` | `4680` | |
+| `HOST` | `127.0.0.1` | Another address requires `PLATFORM_PASSWORD` |
+| `PLATFORM_PASSWORD` | | Sign in with any user name and this password |
+| `DATA_DIR` | `data` | Settings, last results and your own connectors |
+
+## Development
+
+```sh
+pnpm dev        # server on 4680, web app with live reload on http://127.0.0.1:4690
+pnpm test
+pnpm typecheck
+```
+
+`src/server/connectors` holds one file per connector. `src/server/resolve.ts` merges what they report. `src/shared/analysis.ts` answers the dependency and failure questions. `src/web` is the interface.
