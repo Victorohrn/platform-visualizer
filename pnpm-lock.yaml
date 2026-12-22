@@ -14,6 +14,9 @@ importers:
       '@aws-sdk/client-elastic-load-balancing-v2':
         specifier: ^3.1195.0
         version: 3.1195.0
+      '@aws-sdk/client-iam':
+        specifier: ^3.1195.0
+        version: 3.1195.0
       '@aws-sdk/client-lambda':
         specifier: ^3.1195.0
         version: 3.1195.0
@@ -87,6 +90,10 @@ packages:
 
   '@aws-sdk/client-elastic-load-balancing-v2@3.1195.0':
     resolution: {integrity: sha512-/aSi0sQG+tYr/XOxSsz0WKFgYYGSbuDiQT9/IH018vssOPxYT/DQrUPuEY50a+inWhMhiVC3EFy8TBpj2EnXzg==}
+    engines: {node: '>=20.0.0'}
+
+  '@aws-sdk/client-iam@3.1195.0':
+    resolution: {integrity: sha512-kQ7U2UWKu/GG7IswYvezyxlNEqi81EM9i/XDHLxIpoGLxugDJlVR0oKWBpXxytNCjRnisXKHBSF0Hlxm2Uyoig==}
     engines: {node: '>=20.0.0'}
 
   '@aws-sdk/client-lambda@3.1195.0':
@@ -886,6 +893,17 @@ snapshots:
       tslib: 2.9.1
 
   '@aws-sdk/client-elastic-load-balancing-v2@3.1195.0':
+    dependencies:
+      '@aws-sdk/core': 3.982.2
+      '@aws-sdk/credential-provider-node': 3.973.2
+      '@aws-sdk/types': 3.975.2
+      '@smithy/core': 3.43.3
+      '@smithy/fetch-http-handler': 5.8.1
+      '@smithy/node-http-handler': 4.14.2
+      '@smithy/types': 4.21.0
+      tslib: 2.9.1
+
+  '@aws-sdk/client-iam@3.1195.0':
     dependencies:
       '@aws-sdk/core': 3.982.2
       '@aws-sdk/credential-provider-node': 3.973.2
