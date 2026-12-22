@@ -1,6 +1,6 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { X } from 'lucide-react';
-import type { GraphIndex } from '../shared/analysis.ts';
+import type { GraphIndex, Impact } from '../shared/analysis.ts';
 import { KINDS, RELATIONS, type ConnectorInfo, type Entity, type Evidence, type Link, type Relation } from '../shared/model.ts';
 import { KIND_ICONS } from './icons.tsx';
 import type { Highlight } from './Map.tsx';
@@ -126,8 +126,11 @@ function Row({ entity, note, onSelect }: { entity: Entity; note: string; onSelec
 }
 
 function Failure({ highlight, entities, onSelect }: { highlight: Highlight & { question: 'failure' }; entities: Map<string, Entity>; onSelect(id: string): void }) {
-  const affected = (wanted: 'down' | 'at_risk') =>
-    [...highlight.impact].filter(([, impact]) => impact === wanted).flatMap(([id]) => entities.get(id) ?? []).toSorted((a, b) => KINDS[a.kind].label.localeCompare(KINDS[b.kind].label) || a.name.localeCompare(b.name, undefined, { numeric: true }));
+  const affected = (wanted: Impact) =>
+    [...highlight.impact]
+      .filter(([, impact]) => impact === wanted)
+      .flatMap(([id]) => entities.get(id) ?? [])
+      .toSorted((a, b) => KINDS[a.kind].label.localeCompare(KINDS[b.kind].label) || a.name.localeCompare(b.name, undefined, { numeric: true }));
   const groups = [
     { tone: 'down', title: 'Goes down', note: 'Needs this and has nothing to fall back on.', members: affected('down') },
     { tone: 'at-risk', title: 'At risk', note: 'Loses a replica or a network, or was seen talking to something affected.', members: affected('at_risk') },

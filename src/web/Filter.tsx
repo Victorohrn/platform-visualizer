@@ -1,8 +1,6 @@
 import { useMemo } from 'react';
 import { ListFilter } from 'lucide-react';
-import { KIND_NAMES, KINDS, LAYERS, type Entity, type Kind, type Layer } from '../shared/model.ts';
-
-const HEADINGS: Record<Layer, string> = { application: 'Applications', server: 'Servers', network: 'Networks', external: 'Outside' };
+import { KIND_NAMES, KINDS, LAYER_NAMES, LAYERS, type Entity, type Kind } from '../shared/model.ts';
 
 export function Filter({ entities, hidden, onChange }: { entities: Entity[]; hidden: Set<Kind>; onChange(hidden: Set<Kind>): void }) {
   const counts = useMemo(() => {
@@ -13,7 +11,10 @@ export function Filter({ entities, hidden, onChange }: { entities: Entity[]; hid
   const active = [...hidden].filter((k) => counts.has(k)).length;
   const set = (kinds: Kind[], visible: boolean) => {
     const next = new Set(hidden);
-    for (const kind of kinds) visible ? next.delete(kind) : next.add(kind);
+    for (const kind of kinds) {
+      if (visible) next.delete(kind);
+      else next.add(kind);
+    }
     onChange(next);
   };
   return (
@@ -33,7 +34,7 @@ export function Filter({ entities, hidden, onChange }: { entities: Entity[]; hid
               <legend>
                 <label className="check">
                   <input type="checkbox" checked={shown > 0} ref={(el) => { if (el) el.indeterminate = shown > 0 && shown < kinds.length; }} onChange={() => set(kinds, shown < kinds.length)} />
-                  {HEADINGS[layer]}
+                  {LAYER_NAMES[layer]}
                 </label>
               </legend>
               {kinds.map((kind) => (

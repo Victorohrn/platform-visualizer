@@ -117,9 +117,15 @@ export function createApp(platform: Platform, { password, webRoot }: AppOptions)
     streamSSE(c, async (stream) => {
       let wake = () => {};
       let changed = true;
-      const onChange = () => ((changed = true), wake());
+      const onChange = () => {
+        changed = true;
+        wake();
+      };
       platform.events.on('change', onChange);
-      stream.onAbort(() => (platform.events.off('change', onChange), wake()));
+      stream.onAbort(() => {
+        platform.events.off('change', onChange);
+        wake();
+      });
       while (!stream.aborted) {
         await stream.writeSSE({ event: changed ? 'change' : 'ping', data: '' });
         changed = false;

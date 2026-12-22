@@ -4,7 +4,7 @@ import {
   type Edge, type EdgeProps, type Node, type NodeProps,
 } from '@xyflow/react';
 import type { Impact } from '../shared/analysis.ts';
-import { KINDS, type Entity, type Layer, type Link } from '../shared/model.ts';
+import { KINDS, LAYER_NAMES, type Entity, type Link } from '../shared/model.ts';
 import { KIND_ICONS } from './icons.tsx';
 import { GUTTER, layOut, NODE_HEIGHT, NODE_WIDTH, routeLink, ROW_GAP } from './layout.ts';
 
@@ -16,8 +16,6 @@ type Tone = 'plain' | 'faded' | 'selected' | 'needs' | 'needed-by' | 'both' | 'd
 
 type EntityNode = Node<{ entity: Entity; tone: Tone }, 'entity'>;
 type LinkEdge = Edge<{ link: Link; tone: Tone }, 'link'>;
-
-const LAYER_NAMES: Record<Layer, string> = { application: 'Applications', server: 'Servers', network: 'Networks', external: 'Outside' };
 
 const READABLE_ZOOM = 0.6;
 const HEADING = 64;

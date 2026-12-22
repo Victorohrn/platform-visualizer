@@ -8,7 +8,7 @@ interface Bridge { iface: string; type: string; cidr?: string; bridge_ports?: st
 const gib = (bytes: number | undefined) => (bytes ? `${Math.round((bytes / 1024 ** 3) * 10) / 10} GiB` : undefined);
 
 /** "virtio=BC:24:11:00:00:01,bridge=vmbr0,tag=20" to its parts. */
-export function parseNic(value: string): { mac?: string; bridge?: string; tag?: string; ip?: string } {
+function parseNic(value: string): { mac?: string; bridge?: string; tag?: string; ip?: string } {
   const parts = Object.fromEntries(value.split(',').map((p) => [p.slice(0, p.indexOf('=')), p.slice(p.indexOf('=') + 1)]));
   const mac = parts.hwaddr ?? Object.values(parts).find((v) => /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(v));
   return { mac, bridge: parts.bridge, tag: parts.tag, ip: parts.ip };

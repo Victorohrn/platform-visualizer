@@ -35,7 +35,7 @@ export function inventorySnapshot(input: unknown): Snapshot {
   if (!parsed.success) {
     const issue = parsed.error.issues[0]!;
     const [, index] = issue.path;
-    const id = typeof index === 'number' ? (input as any)?.entities?.[index]?.id : undefined;
+    const id = typeof index === 'number' ? (input as { entities: ({ id?: unknown } | null)[] }).entities[index]?.id : undefined;
     throw new Error(`${id ? `Entity "${id}"` : 'Inventory'}: ${issue.message}${issue.path.length > 0 ? ` (at ${issue.path.join('.')})` : ''}`);
   }
   const { entities } = parsed.data;

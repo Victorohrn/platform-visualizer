@@ -62,13 +62,19 @@ export function Search({ entities, onSelect }: { entities: Entity[]; onSelect(id
         placeholder="Name, address or port"
         value={query}
         onFocus={() => setOpen(true)}
-        onChange={(e) => (setQuery(e.target.value), setActive(0), setOpen(true))}
+        onChange={(e) => {
+          setQuery(e.target.value);
+          setActive(0);
+          setOpen(true);
+        }}
         onKeyDown={(e) => {
           if (e.key === 'ArrowDown') setActive((i) => Math.min(i + 1, listed.length - 1));
           else if (e.key === 'ArrowUp') setActive((i) => Math.max(i - 1, 0));
           else if (e.key === 'Enter') choose(listed[active]);
-          else if (e.key === 'Escape') (setQuery(''), input.current?.blur());
-          else return;
+          else if (e.key === 'Escape') {
+            setQuery('');
+            input.current?.blur();
+          } else return;
           e.preventDefault();
         }}
       />
@@ -78,7 +84,10 @@ export function Search({ entities, onSelect }: { entities: Entity[]; onSelect(id
             {listed.map((entity, i) => {
               const Icon = KIND_ICONS[entity.kind];
               return (
-                <li key={entity.id} id={`result-${i}`} role="option" aria-selected={i === active} onPointerMove={() => setActive(i)} onPointerDown={(e) => (e.preventDefault(), choose(entity))}>
+                <li key={entity.id} id={`result-${i}`} role="option" aria-selected={i === active} onPointerMove={() => setActive(i)} onPointerDown={(e) => {
+                  e.preventDefault();
+                  choose(entity);
+                }}>
                   <Icon size={16} strokeWidth={1.75} aria-hidden />
                   <span><strong>{entity.name}</strong><small>{[KINDS[entity.kind].label, entity.group, entity.addresses[0]].filter(Boolean).join(' · ')}</small></span>
                 </li>

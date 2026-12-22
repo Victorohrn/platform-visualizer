@@ -5,7 +5,12 @@ import { api } from './api.ts';
 type Values = Record<string, string | boolean>;
 
 const INTERVALS = [5, 15, 60, 360, 1440];
-const intervalLabel = (minutes: number) => (minutes < 60 ? `Every ${minutes} minutes` : minutes === 60 ? 'Every hour' : minutes === 1440 ? 'Once a day' : minutes % 60 === 0 ? `Every ${minutes / 60} hours` : `Every ${minutes} minutes`);
+
+function intervalLabel(minutes: number): string {
+  if (minutes === 60) return 'Every hour';
+  if (minutes === 1440) return 'Once a day';
+  return minutes % 60 === 0 ? `Every ${minutes / 60} hours` : `Every ${minutes} minutes`;
+}
 
 const randomToken = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => b.toString(16).padStart(2, '0')).join('');
 

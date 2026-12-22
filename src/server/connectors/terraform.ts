@@ -5,7 +5,7 @@ import { request } from '../io.ts';
 import { parseJson } from '../parse.ts';
 import { facts, text, type ConnectorDefinition, type FoundEntity, type FoundLink, type Snapshot } from './contract.ts';
 
-interface State {
+export interface State {
   version: number;
   resources?: { mode: string; module?: string; type: string; name: string; instances: { index_key?: string | number; attributes?: Record<string, any>; dependencies?: string[] }[] }[];
 }

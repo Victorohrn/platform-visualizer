@@ -17,7 +17,7 @@ interface Inspect {
   Image: string;
   Name: string;
   State: { Status: string; Health?: { Status: string } };
-  Config: { Image: string; Env?: string[]; Labels?: Record<string, string>; Hostname: string };
+  Config: { Image: string; Env?: string[] | null; Labels?: Record<string, string> | null; Hostname: string };
   HostConfig: { NetworkMode: string };
   NetworkSettings: {
     Ports?: Record<string, { HostIp: string; HostPort: string }[] | null>;
@@ -42,6 +42,7 @@ function listens(container: Inspect): FoundEntity['listens'] {
   return [...found.values()];
 }
 
+const labelsOf = (container: Inspect) => container.Config.Labels ?? {};
 const nameOf = (container: Inspect) => container.Name.replace(/^\//, '');
 
 /** Decodes /proc/net/tcp and tcp6. State 01 is ESTABLISHED, 0A is LISTEN. */
@@ -107,7 +108,7 @@ async function collectDocker(context: CollectContext, call: (path: string, optio
   };
 
   // "docker compose run" leaves containers that look like a replica but answer nobody.
-  const serving = containers.filter((c) => c.Config.Labels?.['com.docker.compose.oneoff'] !== 'True');
+  const serving = containers.filter((c) => labelsOf(c)['com.docker.compose.oneoff'] !== 'True');
   const imageEnv = new Map<string, Set<string>>();
   await mapLimit([...new Set(containers.map((c) => c.Image))], 8, async (image) => {
     // An image that has been deleted since cannot tell. Its settings then count as the container's.
@@ -117,7 +118,7 @@ async function collectDocker(context: CollectContext, call: (path: string, optio
   });
 
   for (const container of containers) {
-    const labels = container.Config.Labels ?? {};
+    const labels = labelsOf(container);
     const project = labels['com.docker.compose.project'];
     const health = container.State.Health?.Status;
     const attachments = Object.entries(container.NetworkSettings.Networks ?? {});
@@ -137,7 +138,7 @@ async function collectDocker(context: CollectContext, call: (path: string, optio
 
     for (const entry of (labels['com.docker.compose.depends_on'] ?? '').split(',').filter(Boolean)) {
       const service = entry.split(':')[0];
-      const replicas = serving.filter(({ Config: { Labels = {} } }) => Labels['com.docker.compose.project'] === project && Labels['com.docker.compose.service'] === service);
+      const replicas = serving.filter((c) => labelsOf(c)['com.docker.compose.project'] === project && labelsOf(c)['com.docker.compose.service'] === service);
       for (const { Id } of replicas) links.push({ from: container.Id, to: Id, relation: 'depends_on', redundant: replicas.length > 1 ? service : undefined, detail: 'compose depends_on' });
     }
 
@@ -158,8 +159,7 @@ async function collectDocker(context: CollectContext, call: (path: string, optio
       try {
         for (const peer of await connectionsOf(call, container.Id)) {
           if (classify(peer.address) === 'loopback') continue;
-          const isPublic = classify(peer.address) === 'public';
-          links.push({ from: container.Id, to: peer, relation: 'connects_to', evidence: 'observed', detail: isPublic ? undefined : `port ${peer.port}` });
+          links.push({ from: container.Id, to: peer, relation: 'connects_to', evidence: 'observed', detail: classify(peer.address) === 'public' ? undefined : `port ${peer.port}` });
         }
       } catch {
         context.signal.throwIfAborted();
@@ -179,7 +179,10 @@ async function throughSsh<T>(destination: string, signal: AbortSignal, use: (soc
   let stderr = '';
   let ended = false;
   tunnel.stderr.setEncoding('utf8').on('data', (chunk) => (stderr += chunk));
-  tunnel.on('error', (error) => ((stderr ||= error.message), (ended = true)));
+  tunnel.on('error', (error) => {
+    stderr ||= error.message;
+    ended = true;
+  });
   tunnel.on('exit', () => (ended = true));
   try {
     for (const deadline = Date.now() + 15_000; !existsSync(socketPath); ) {

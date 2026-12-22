@@ -12,7 +12,7 @@ import { kubernetes, readKubeconfig } from '../src/server/connectors/kubernetes.
 import { parseLinux } from '../src/server/connectors/linux.ts';
 import { proxmox } from '../src/server/connectors/proxmox.ts';
 import { tailnetSnapshot } from '../src/server/connectors/tailscale.ts';
-import { terraform, terraformSnapshot } from '../src/server/connectors/terraform.ts';
+import { terraform, terraformSnapshot, type State } from '../src/server/connectors/terraform.ts';
 import { unifi } from '../src/server/connectors/unifi.ts';
 import { vsphere } from '../src/server/connectors/vsphere.ts';
 import type { Config, ConnectorDefinition } from '../src/server/connectors/contract.ts';
@@ -162,6 +162,7 @@ test('Docker: every replica behind a name is an alternative, and what an image b
     container('web', 'web', ['API_URL=http://api:8080'], { 'com.docker.compose.depends_on': 'cache:service_started:false' }),
     container('worker', 'worker', [], { 'com.docker.compose.depends_on': 'api:service_started:false' }),
     container('cache', 'cache', [baked]),
+    { ...container('plain', 'plain'), Config: { Image: 'plain', Hostname: 'plain', Env: null, Labels: null } },
   ];
   const answers: Record<string, unknown> = {
     '/info': { ID: 'e', Name: 'docker-01', NCPU: 1, MemTotal: 1 }, '/containers/json': containers.map(({ Id }) => ({ Id })), '/networks': [{ Id: 'net', Name: 'shop', Driver: 'bridge' }],
@@ -359,8 +360,8 @@ test('Terraform: indirect dependencies are left out, and supporting resources ar
 
 describe('Terraform instances', () => {
   const instances = (type: string, name: string, keys: (string | number)[], dependencies: string[] = [], module?: string) => ({ mode: 'managed', module, type, name, instances: keys.map((key) => ({ index_key: key, attributes: { identifier: `${name}-${key}`, tags: {} }, dependencies })) });
-  const links = (...resources: object[]) => {
-    const topology = resolveAll(terraformSnapshot({ version: 4, resources } as any, 'infra', false));
+  const links = (...resources: State['resources'] & {}) => {
+    const topology = resolveAll(terraformSnapshot({ version: 4, resources }, 'infra', false));
     const names = new Map(topology.entities.map((e) => [e.id, e.name]));
     return topology.links.map((l) => `${names.get(l.from)} > ${names.get(l.to)}${l.redundant ? ' or' : ''}`).sort();
   };
@@ -384,7 +385,7 @@ describe('Terraform instances', () => {
   });
   test('of a large state are linked quickly', () => {
     const layers = Array.from({ length: 12 }, (_, layer) => Array.from({ length: 25 }, (_, n) => `aws_instance.r${layer}_${n}`));
-    const resources = layers.flatMap((names, layer) => names.map((name) => ({ mode: 'managed', type: 'aws_instance', name: name.split('.')[1], instances: [{ attributes: {}, dependencies: layers.slice(0, layer).flat() }] })));
+    const resources = layers.flatMap((names, layer) => names.map((name) => ({ mode: 'managed', type: 'aws_instance', name: name.split('.')[1]!, instances: [{ attributes: {}, dependencies: layers.slice(0, layer).flat() }] })));
     const started = performance.now();
     assert.equal(links(...resources).length, 11 * 25 * 25);
     assert.ok(performance.now() - started < 5000);

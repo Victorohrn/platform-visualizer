@@ -9,7 +9,9 @@ export function Suggestions({ connectors }: { connectors: ConnectorInfo[] }) {
   useEffect(() => {
     let current = true;
     api.suggestions().then((found) => current && setSuggestions(found), () => {});
-    return () => void (current = false);
+    return () => {
+      current = false;
+    };
   }, [ids]);
 
   const offered = suggestions.filter((s) => s.type !== 'inventory' || connectors.length === 0);

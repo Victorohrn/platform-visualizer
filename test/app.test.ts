@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, beforeEach, describe, test } from 'node:test';
 import { createApp } from '../src/server/app.ts';
-import type { ConnectorDefinition } from '../src/server/connectors/contract.ts';
+import type { ConnectorDefinition, Snapshot } from '../src/server/connectors/contract.ts';
 import { push } from '../src/server/connectors/inventory.ts';
 import { Platform } from '../src/server/platform.ts';
 import { Store } from '../src/server/store.ts';
@@ -14,11 +14,14 @@ const directory = mkdtempSync(join(tmpdir(), 'pv-test-'));
 after(() => rmSync(directory, { recursive: true }));
 
 let received: Record<string, string | boolean>[] = [];
-let outcome: () => Promise<any> = async () => ({ entities: [{ id: 'a', kind: 'app', name: 'A' }], links: [] });
+let outcome: () => Promise<Snapshot> = async () => ({ entities: [{ id: 'a', kind: 'app', name: 'A' }], links: [] });
 const fake: ConnectorDefinition = {
   type: 'fake', name: 'Fake', category: 'Everything else', summary: '', access: '',
   fields: [{ key: 'url', label: 'Address', type: 'text', required: true }, { key: 'password', label: 'Password', type: 'secret' }],
-  collect: async ({ config }) => (received.push(config), outcome()),
+  async collect({ config }) {
+    received.push(config);
+    return outcome();
+  },
 };
 
 let count = 0;

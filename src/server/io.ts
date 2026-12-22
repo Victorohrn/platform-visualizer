@@ -126,7 +126,7 @@ export function run(
   });
 }
 
-export const SSH_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10'];
+const SSH_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10'];
 
 export function sshArgs(destination: string, identityFile?: string): string[] {
   const match = /^(?:ssh:\/\/)?([^\s:/-][^\s:/]*)(?::(\d+))?\/?$/.exec(destination);

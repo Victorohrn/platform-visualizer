@@ -47,7 +47,7 @@ class Resolver {
   private readonly byAddress = new Map<string, { root: string; scope?: string }[]>();
   private readonly byName = new Map<string, Set<string>>();
   private readonly gateways = new Set<string>();
-  private readonly merged = new Map<string, Member[]>();
+  private merged = new Map<string, Member[]>();
   private readonly listeners = new Map<string, Listener[]>();
   private readonly links = new Map<string, Link>();
   private readonly inferred = new Map<string, Entity>();
@@ -182,16 +182,12 @@ class Resolver {
   }
 
   private placeholderLast(a: string, b: string): number {
-    return Number(this.members.get(a)!.found.placeholder ?? false) - Number(this.members.get(b)!.found.placeholder ?? false);
+    const last = (ref: string) => (this.members.get(ref)!.found.placeholder ? 1 : 0);
+    return last(a) - last(b);
   }
 
   private groupMembers() {
-    for (const member of this.members.values()) {
-      const root = this.root(member.ref);
-      const members = this.merged.get(root);
-      if (members) members.push(member);
-      else this.merged.set(root, [member]);
-    }
+    this.merged = Map.groupBy(this.members.values(), (member) => this.root(member.ref));
     for (const members of this.merged.values()) members.sort((a, b) => specificityOf(b.found) - specificityOf(a.found));
   }
 
@@ -259,8 +255,9 @@ class Resolver {
     const listeners = this.listeners.get(`${host} ${port}`) ?? [];
     const everywhere = listeners.find((l) => l.address === undefined);
     // A name or a public address can lead to any of the machine's own addresses.
-    const exact = listeners.find((l) => l.address === address) ?? (['hostname', 'public'].includes(classify(address)) ? listeners.find((l) => l.address && classify(l.address) !== 'loopback') : undefined);
-    return (exact ?? everywhere)?.ref;
+    const indirect = ['hostname', 'public'].includes(classify(address)) ? listeners.find((l) => l.address && classify(l.address) !== 'loopback') : undefined;
+    const exact = listeners.find((l) => l.address === address);
+    return (exact ?? indirect ?? everywhere)?.ref;
   }
 
   private hostsAt(viewer: string | undefined, address: string): string[] {
@@ -302,7 +299,10 @@ class Resolver {
   }
 
   private endpoints(source: Source, target: Target, viewer: string | undefined, link: FoundLink): string[] {
-    if (typeof target === 'string') return [this.lookup(source.connectorId, target) ?? []].flat();
+    if (typeof target === 'string') {
+      const known = this.lookup(source.connectorId, target);
+      return known ? [known] : [];
+    }
     if ('name' in target) {
       const matches = this.byName.get(target.name.toLowerCase());
       return matches?.size === 1 ? [...matches] : [this.externalHost(target.name)];

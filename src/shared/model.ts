@@ -1,5 +1,6 @@
 export const LAYERS = ['application', 'server', 'network', 'external'] as const;
 export type Layer = (typeof LAYERS)[number];
+export const LAYER_NAMES: Record<Layer, string> = { application: 'Applications', server: 'Servers', network: 'Networks', external: 'Outside' };
 
 export const KINDS = {
   dns_record: { layer: 'application', label: 'DNS record', specificity: 5 },

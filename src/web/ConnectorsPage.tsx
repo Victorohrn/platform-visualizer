@@ -97,5 +97,7 @@ function ago(time: string): string {
   const minutes = Math.round((Date.now() - Date.parse(time)) / 60_000);
   if (minutes < 1) return 'just now';
   const format = new Intl.RelativeTimeFormat('en', { numeric: 'always' });
-  return minutes < 60 ? format.format(-minutes, 'minute') : minutes < 48 * 60 ? format.format(-Math.round(minutes / 60), 'hour') : format.format(-Math.round(minutes / 1440), 'day');
+  if (minutes < 60) return format.format(-minutes, 'minute');
+  if (minutes < 48 * 60) return format.format(-Math.round(minutes / 60), 'hour');
+  return format.format(-Math.round(minutes / 1440), 'day');
 }

@@ -194,7 +194,10 @@ export const kubernetes: ConnectorDefinition = {
       for (const [uid] of targets) links.push({ from: id, to: `workload:${uid}`, relation: 'routes_to', redundant: true });
       if (spec.externalName) links.push({ from: id, to: { address: spec.externalName }, relation: 'routes_to' });
       const published = service.status.loadBalancer?.ingress?.flatMap((i) => i.ip ?? i.hostname ?? []) ?? [];
-      if (published.length > 0) entities.push({ id: `${id}:lb`, kind: 'load_balancer', name: `${metadata.name} load balancer`, group: metadata.namespace, status, addresses: published }), links.push({ from: `${id}:lb`, to: id, relation: 'routes_to' });
+      if (published.length > 0) {
+        entities.push({ id: `${id}:lb`, kind: 'load_balancer', name: `${metadata.name} load balancer`, group: metadata.namespace, status, addresses: published });
+        links.push({ from: `${id}:lb`, to: id, relation: 'routes_to' });
+      }
     }
 
     for (const { metadata, spec, status } of ingresses.filter(included)) {
