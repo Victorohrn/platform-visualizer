@@ -1,0 +1,36 @@
+# A made-up company, to try Platform Visualizer without connecting anything.
+entities:
+  # Networks
+  - { id: isp, kind: internet, name: Internet provider }
+  - { id: fw-01, kind: firewall, name: fw-01, addresses: [10.20.0.1], depends_on: isp, status: up, attributes: { Model: FortiGate 100F } }
+  - { id: core-sw, kind: switch, name: core-sw-01, depends_on: fw-01, status: up, attributes: { Ports: 48 } }
+  - { id: lan-dmz, kind: subnet, name: DMZ, cidr: 10.20.10.0/24, routes_to: core-sw, attributes: { Range: 10.20.10.0/24, VLAN: 10 } }
+  - { id: lan-app, kind: subnet, name: Application network, cidr: 10.20.20.0/24, routes_to: core-sw, attributes: { Range: 10.20.20.0/24, VLAN: 20 } }
+  - { id: lan-data, kind: subnet, name: Data network, cidr: 10.20.30.0/24, routes_to: core-sw, attributes: { Range: 10.20.30.0/24, VLAN: 30 } }
+  - { id: vpn, kind: vpn, name: Staff VPN, depends_on: fw-01, status: up }
+
+  # Servers
+  - { id: hv-01, kind: hypervisor, name: hv-01, status: up, attached_to: [lan-app, lan-data], attributes: { Platform: Proxmox VE } }
+  - { id: hv-02, kind: hypervisor, name: hv-02, status: up, attached_to: [lan-app, lan-data], attributes: { Platform: Proxmox VE } }
+  - { id: web-01, kind: vm, name: web-01, status: up, addresses: [10.20.10.11], runs_on: hv-01, attached_to: [lan-dmz, lan-app] }
+  - { id: web-02, kind: vm, name: web-02, status: up, addresses: [10.20.10.12], runs_on: hv-02, attached_to: [lan-dmz, lan-app] }
+  - { id: app-01, kind: vm, name: app-01, status: up, addresses: [10.20.20.21], runs_on: hv-01, attached_to: [lan-app, lan-data] }
+  - { id: app-02, kind: vm, name: app-02, status: up, addresses: [10.20.20.22], runs_on: hv-02, attached_to: [lan-app, lan-data] }
+  - { id: db-01, kind: vm, name: db-01, status: up, addresses: [10.20.30.31], runs_on: hv-01, attached_to: lan-data }
+  - { id: util-01, kind: vm, name: util-01, status: up, addresses: [10.20.20.40], runs_on: hv-02, attached_to: lan-app }
+
+  # Applications
+  - { id: dns-shop, kind: dns_record, name: shop.example.com, group: Shop, status: up, routes_to: lb-shop }
+  - { id: dns-id, kind: dns_record, name: login.example.com, group: Identity, status: up, routes_to: lb-shop }
+  - { id: lb-shop, kind: load_balancer, name: Public load balancer, status: up, attached_to: lan-dmz, routes_to: [storefront-1, storefront-2] }
+  - { id: storefront-1, kind: container, name: storefront-1, group: Shop, status: up, runs_on: web-01, listens: [3000], depends_on: [orders-api, identity] }
+  - { id: storefront-2, kind: container, name: storefront-2, group: Shop, status: up, runs_on: web-02, listens: [3000], depends_on: [orders-api, identity] }
+  - { id: orders-api, kind: workload, name: orders-api, group: Shop, status: up, runs_on: [app-01, app-02], depends_on: [orders-db, cache, queue], connects_to: { address: api.payments.example, port: 443 } }
+  - { id: identity, kind: app, name: Identity service, group: Identity, status: up, runs_on: app-01, listens: [8080], depends_on: { address: 10.20.30.31, port: 5432 } }
+  - { id: invoicing, kind: app, name: Invoicing, group: Finance, status: up, runs_on: app-02, depends_on: [orders-db, queue] }
+  - { id: warehouse, kind: app, name: Warehouse sync, group: Shop, status: down, runs_on: util-01, depends_on: [orders-api] }
+  - { id: grafana, kind: container, name: grafana, group: Operations, status: up, runs_on: util-01, listens: [3001], depends_on: prometheus }
+  - { id: prometheus, kind: container, name: prometheus, group: Operations, status: up, runs_on: util-01, listens: [9090] }
+  - { id: orders-db, kind: database, name: orders-db, group: Shop, status: up, runs_on: db-01, listens: [5432], attributes: { Engine: PostgreSQL 17 } }
+  - { id: cache, kind: database, name: session-cache, group: Shop, status: up, runs_on: app-02, listens: [6379], attributes: { Engine: Valkey 8 } }
+  - { id: queue, kind: service, name: message-queue, group: Shop, status: up, runs_on: util-01, listens: [5672] }
