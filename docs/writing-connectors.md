@@ -33,10 +33,12 @@ export default {
 };
 ```
 
-- Throw when nothing useful can be read. The message is shown to the user and the last good result stays on the map.
+- Throw when nothing useful can be read. The message is shown to the user, so keep secrets out of it. The last good result stays on the map with an unknown status.
 - Call `warn` when only a part could not be read.
 - `fields` of type `secret` are never sent back to the browser.
 - A link is `{ from, to, relation, evidence, redundant, detail }` and always means that `from` needs `to`. Its ends are entity ids, or `{ address, port }` when you know where something connects but not what it is.
+- Set `redundant` on links to targets that can stand in for each other. When an entity has several such sets, use a different string for each, such as `redundant: 'cache'`.
+- Set `placeholder` on something you only saw from the outside, such as a neighbour. It gives way to whatever another connector knows about the same address or port.
 - Give entities `keys` that identify them everywhere, such as `mac:…`, so they merge with what other connectors report.
 
 The full contract is in [`src/server/connectors/contract.ts`](../src/server/connectors/contract.ts).

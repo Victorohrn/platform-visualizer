@@ -5,7 +5,7 @@
 One map of your applications, servers and networks, and what depends on what. Connectors read the systems you already run, so nothing has to be drawn by hand.
 
 - **Dependencies:** select anything to see what it needs and what needs it, all the way down.
-- **If this fails:** see what goes down with it and what is only at risk because a replica or a second network remains.
+- **If this fails:** see what goes down with it and what is only at risk because a working replica or a second network remains.
 - **One entity per real thing:** a VM that Proxmox, Tailscale and SSH all report is drawn once, with everything they know about it.
 
 ## Start
@@ -50,6 +50,10 @@ Each link says how it is known:
 - **Declared:** the platform states it. A VM is on this host, compose says `depends_on`.
 - **Found in configuration:** a setting such as `DATABASE_URL` points at it.
 - **Seen at the last sync:** a live connection, drawn dashed. Short-lived connections are easy to miss, and one that was seen does not prove the program cannot do without it. In a failure these only count as a risk.
+
+A private address such as `192.168.1.10` can exist at several sites. It is only linked to a machine that the program asking for it can reach. Otherwise it is drawn as an external host.
+
+When a source stops answering, what it reported stays on the map with an unknown status until the next sync that works. When sources disagree about a status, down wins.
 
 ## Security
 
