@@ -1,0 +1,146 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { serveStatic } from '@hono/node-server/serve-static';
+import { Hono, type Context } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
+import { streamSSE } from 'hono/streaming';
+import { z } from 'zod';
+import { messageOf } from './connectors/contract.ts';
+import { inventorySnapshot } from './connectors/inventory.ts';
+import { InputError, type Platform } from './platform.ts';
+
+export interface AppOptions {
+  password?: string;
+  webRoot?: string;
+}
+
+const config = z.record(z.string(), z.union([z.string().max(1_000_000), z.boolean()]));
+const settings = z.strictObject({
+  name: z.string().trim().min(1, 'Give the connector a name').max(100),
+  enabled: z.boolean().default(true),
+  intervalMinutes: z.number().int().min(1).max(10_080).default(15),
+  config,
+});
+const createBody = settings.extend({ type: z.string() });
+const updateBody = z.strictObject({ name: settings.shape.name, enabled: z.boolean(), intervalMinutes: z.number().int().min(1).max(10_080), config }).partial();
+
+const LOOPBACK_HOST = /^(localhost|127(\.\d+){3}|\[::1\])(:\d+)?$/i;
+
+const same = (a: string, b: string) => {
+  const digest = (value: string) => createHash('sha256').update(value).digest();
+  return timingSafeEqual(digest(a), digest(b));
+};
+
+/**
+ * Browsers attach the saved password to requests that other sites make, so those have to be told
+ * apart. Sec-Fetch-Site settles it but is only sent over HTTPS and to this machine. Origin is sent
+ * with every change, and is missing only when no browser is involved.
+ */
+function fromAnotherSite(c: Context): boolean {
+  const site = c.req.header('sec-fetch-site');
+  if (site) return site !== 'same-origin';
+  const origin = c.req.header('origin');
+  return origin !== undefined && !(URL.canParse(origin) && new URL(origin).host === c.req.header('host')?.toLowerCase());
+}
+
+async function readBody<T>(c: Context, schema: z.ZodType<T>): Promise<T> {
+  const parsed = schema.safeParse(await c.req.json().catch(() => { throw new InputError('The request is not valid JSON'); }));
+  if (!parsed.success) throw new InputError(parsed.error.issues[0]!.message);
+  return parsed.data;
+}
+
+export function createApp(platform: Platform, { password, webRoot }: AppOptions) {
+  const app = new Hono();
+
+  app.onError((error, c) => {
+    if (error instanceof InputError) return c.json({ error: error.message }, 400);
+    console.error(error);
+    return c.json({ error: 'Something went wrong on the server. Its log has the details.' }, 500);
+  });
+
+  app.use('/api/*', bodyLimit({ maxSize: 20 * 1024 * 1024 }));
+
+  app.put('/api/push/:id', async (c) => {
+    const token = platform.pushToken(c.req.param('id'));
+    const given = /^Bearer (.+)$/.exec(c.req.header('authorization') ?? '')?.[1] ?? '';
+    if (token === undefined || !same(token, given)) return c.json({ error: 'Unknown connector or wrong token' }, 401);
+    const body = await readBody(c, z.unknown());
+    let snapshot;
+    try {
+      snapshot = inventorySnapshot(body);
+    } catch (error) {
+      throw new InputError(messageOf(error));
+    }
+    platform.receive(c.req.param('id'), snapshot);
+    return c.json({ entities: snapshot.entities.length, links: snapshot.links.length });
+  });
+
+  app.use(async (c, next) => {
+    if (password) {
+      const encoded = /^Basic (.+)$/.exec(c.req.header('authorization') ?? '')?.[1] ?? '';
+      const given = Buffer.from(encoded, 'base64').toString('utf8');
+      if (!same(given.slice(given.indexOf(':') + 1), password)) {
+        return c.text('Sign in with any user name and the password in PLATFORM_PASSWORD.', 401, { 'www-authenticate': 'Basic realm="Platform Visualizer", charset="UTF-8"' });
+      }
+    } else if (!LOOPBACK_HOST.test(c.req.header('host') ?? '')) {
+      // Without a password only this machine may ask, including through a rebound DNS name.
+      return c.text('Set PLATFORM_PASSWORD to use Platform Visualizer from another address.', 403);
+    }
+    if (c.req.method !== 'GET' && fromAnotherSite(c)) return c.json({ error: 'Requests from other sites are not allowed' }, 403);
+    await next();
+    c.header('x-content-type-options', 'nosniff');
+    c.header('x-frame-options', 'DENY');
+    c.header('referrer-policy', 'no-referrer');
+  });
+
+  app.get('/api/topology', (c) => c.json(platform.topology()));
+  app.get('/api/connector-types', (c) => c.json(platform.connectorTypes()));
+  app.get('/api/suggestions', async (c) => c.json(await platform.suggestions()));
+  app.get('/api/connectors', (c) => c.json(platform.connectors()));
+  app.post('/api/connectors', async (c) => c.json(platform.create(await readBody(c, createBody)), 201));
+  app.patch('/api/connectors/:id', async (c) => {
+    const updated = platform.update(c.req.param('id'), await readBody(c, updateBody));
+    return updated ? c.json(updated) : c.json({ error: 'That connector no longer exists' }, 404);
+  });
+  app.delete('/api/connectors/:id', (c) =>
+    platform.delete(c.req.param('id')) ? c.body(null, 204) : c.json({ error: 'That connector no longer exists' }, 404),
+  );
+  app.post('/api/sync', (c) => {
+    for (const { id } of platform.connectors()) void platform.sync(id);
+    return c.body(null, 202);
+  });
+  app.post('/api/connectors/:id/sync', (c) => {
+    void platform.sync(c.req.param('id'));
+    return c.body(null, 202);
+  });
+
+  app.get('/api/events', (c) =>
+    streamSSE(c, async (stream) => {
+      let wake = () => {};
+      let changed = true;
+      const onChange = () => {
+        changed = true;
+        wake();
+      };
+      platform.events.on('change', onChange);
+      stream.onAbort(() => {
+        platform.events.off('change', onChange);
+        wake();
+      });
+      while (!stream.aborted) {
+        await stream.writeSSE({ event: changed ? 'change' : 'ping', data: '' });
+        changed = false;
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+          setTimeout(resolve, 25_000).unref();
+        });
+      }
+    }),
+  );
+
+  app.all('/api/*', (c) => c.json({ error: 'Not found' }, 404));
+  if (webRoot) {
+    app.use(serveStatic({ root: webRoot }));
+    app.get('*', serveStatic({ root: webRoot, path: 'index.html' }));
+  }
+  return app;
+}

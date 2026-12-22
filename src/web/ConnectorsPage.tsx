@@ -1,0 +1,103 @@
+import { useEffect, useState } from 'react';
+import { Pencil, RefreshCw, Trash2 } from 'lucide-react';
+import type { ConnectorCategory, ConnectorInfo, ConnectorTypeInfo } from '../shared/model.ts';
+import { api } from './api.ts';
+import { ConnectorDialog } from './ConnectorDialog.tsx';
+import { Suggestions } from './Suggestions.tsx';
+
+const CATEGORIES: ConnectorCategory[] = ['Servers and containers', 'Networks', 'Clouds', 'Everything else'];
+
+type Editing = { type: ConnectorTypeInfo; connector?: ConnectorInfo };
+
+export function ConnectorsPage({ connectors }: { connectors: ConnectorInfo[] }) {
+  const [types, setTypes] = useState<ConnectorTypeInfo[]>([]);
+  const [error, setError] = useState<string>();
+  const [editing, setEditing] = useState<Editing>();
+  useEffect(() => void api.types().then(setTypes, (e: Error) => setError(e.message)), []);
+
+  return (
+    <main className="page">
+      <h1>Connectors</h1>
+      {error && <p className="error" role="alert">{error}</p>}
+      {connectors.length > 0 && (
+        <ul className="connections" aria-label="Connected">
+          {connectors.map((connector) => {
+            const type = types.find((t) => t.type === connector.type);
+            return <Connection key={connector.id} connector={connector} type={type} onEdit={() => type && setEditing({ type, connector })} />;
+          })}
+        </ul>
+      )}
+      <Suggestions connectors={connectors} />
+      {CATEGORIES.map((category) => {
+        const members = types.filter((t) => t.category === category);
+        return members.length > 0 && (
+          <section key={category} className="catalogue">
+            <h2>{category}</h2>
+            <ul>
+              {members.map((type) => (
+                <li key={type.type}>
+                  <span><strong>{type.name}</strong><small>{type.summary}</small></span>
+                  <button type="button" className="button" onClick={() => setEditing({ type })} aria-label={`Add ${type.name}`}>Add</button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        );
+      })}
+      {editing && <ConnectorDialog {...editing} onClose={() => setEditing(undefined)} />}
+    </main>
+  );
+}
+
+function Connection({ connector, type, onEdit }: { connector: ConnectorInfo; type: ConnectorTypeInfo | undefined; onEdit(): void }) {
+  const [confirming, setConfirming] = useState(false);
+  const [error, setError] = useState<string>();
+  const attempt = (action: Promise<unknown>) => void action.then(() => setError(undefined), (e: Error) => setError(e.message));
+  const { id, name, state, enabled } = connector;
+  const isPush = connector.type === 'push';
+  return (
+    <li className={enabled ? undefined : 'paused'}>
+      <div className="connection-main">
+        <strong>{name}</strong>
+        <small>{type?.name ?? connector.type} · <State connector={connector} /></small>
+        {enabled && connector.lastError && <p className="error">{connector.lastError}</p>}
+        {enabled && !connector.lastError && connector.warnings.map((w) => <p key={w} className="warning">{w}</p>)}
+        {isPush && <p className="quiet">Send to <code>PUT {location.origin}/api/push/{id}</code></p>}
+        {error && <p className="error" role="alert">{error}</p>}
+      </div>
+      <div className="connection-actions">
+        {confirming ? (
+          <>
+            <span>Remove it and what it found?</span>
+            <button type="button" className="button danger" onClick={() => attempt(api.remove(id))}>Remove</button>
+            <button type="button" className="button" autoFocus onClick={() => setConfirming(false)}>Keep</button>
+          </>
+        ) : (
+          <>
+            <label className="check"><input type="checkbox" checked={enabled} onChange={(e) => attempt(api.update(id, { enabled: e.target.checked }))} />On</label>
+            {!isPush && <button type="button" className="icon-button" disabled={!enabled || state === 'running'} onClick={() => attempt(api.sync(id))} aria-label={`Sync ${name}`} title="Sync now"><RefreshCw size={16} aria-hidden className={state === 'running' ? 'spinning' : undefined} /></button>}
+            <button type="button" className="icon-button" onClick={onEdit} aria-label={`Edit ${name}`} title="Edit"><Pencil size={16} aria-hidden /></button>
+            <button type="button" className="icon-button" onClick={() => setConfirming(true)} aria-label={`Remove ${name}`} title="Remove"><Trash2 size={16} aria-hidden /></button>
+          </>
+        )}
+      </div>
+    </li>
+  );
+}
+
+function State({ connector: { enabled, state, entityCount, lastSuccessAt, type } }: { connector: ConnectorInfo }) {
+  if (!enabled) return <>Off, and left out of the map</>;
+  if (state === 'running') return <>Syncing</>;
+  const last = lastSuccessAt && `${entityCount} found ${ago(lastSuccessAt)}`;
+  if (state === 'error') return <span className="status down">Failed{last && `. Showing ${last}`}</span>;
+  return <>{last ?? (type === 'push' ? 'Waiting for the first message' : 'Not synced yet')}</>;
+}
+
+function ago(time: string): string {
+  const minutes = Math.round((Date.now() - Date.parse(time)) / 60_000);
+  if (minutes < 1) return 'just now';
+  const format = new Intl.RelativeTimeFormat('en', { numeric: 'always' });
+  if (minutes < 60) return format.format(-minutes, 'minute');
+  if (minutes < 48 * 60) return format.format(-Math.round(minutes / 60), 'hour');
+  return format.format(-Math.round(minutes / 1440), 'day');
+}
