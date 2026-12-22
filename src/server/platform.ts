@@ -1,0 +1,216 @@
+import { EventEmitter } from 'node:events';
+import type { ConnectorInfo, ConnectorSuggestion, ConnectorTypeInfo, Topology } from '../shared/model.ts';
+import { messageOf, snapshotSchema, type Config, type ConnectorDefinition, type Snapshot } from './connectors/contract.ts';
+import { resolveTopology } from './resolve.ts';
+import type { ConnectorSettings, Store, StoredConnector } from './store.ts';
+
+const SYNC_TIMEOUT_MS = 5 * 60_000;
+const SCHEDULER_TICK_MS = 15_000;
+/** Something that is really running on this machine answers well within this. */
+const DETECT_TIMEOUT_MS = 800;
+
+export class InputError extends Error {}
+
+interface Run {
+  abort: AbortController;
+  done: Promise<void>;
+}
+
+/** Runs connectors, stores what they find and serves the merged result. */
+export class Platform {
+  /** Emits "change" whenever connectors or the topology may look different. */
+  readonly events = new EventEmitter();
+  private readonly runs = new Map<string, Run>();
+  private readonly store: Store;
+  private readonly types: Map<string, ConnectorDefinition>;
+  private cached: Topology | undefined;
+  private timer: NodeJS.Timeout | undefined;
+
+  constructor(store: Store, types: Map<string, ConnectorDefinition>) {
+    this.store = store;
+    this.types = types;
+    this.events.setMaxListeners(0);
+  }
+
+  start() {
+    this.syncDue();
+    this.timer = setInterval(() => this.syncDue(), SCHEDULER_TICK_MS);
+  }
+
+  async stop() {
+    clearInterval(this.timer);
+    for (const run of this.runs.values()) run.abort.abort();
+    await Promise.all([...this.runs.values()].map((r) => r.done));
+  }
+
+  topology(): Topology {
+    return (this.cached ??= resolveTopology(this.store.snapshots()));
+  }
+
+  connectorTypes(): ConnectorTypeInfo[] {
+    return [...this.types.values()].map(({ type, name, category, summary, access, fields }) => ({ type, name, category, summary, access, fields }));
+  }
+
+  connectors(): ConnectorInfo[] {
+    return this.store.list().map((c) => this.describe(c));
+  }
+
+  private describe(connector: StoredConnector): ConnectorInfo {
+    const secrets = this.secretKeys(connector.type);
+    const size = this.store.snapshotSize(connector.id);
+    return {
+      id: connector.id,
+      type: connector.type,
+      name: connector.name,
+      enabled: connector.enabled,
+      intervalMinutes: connector.intervalMinutes,
+      config: Object.fromEntries(Object.entries(connector.config).filter(([key]) => !secrets.has(key))),
+      secretsSet: Object.entries(connector.config).filter(([key, value]) => secrets.has(key) && value !== '').map(([key]) => key),
+      state: this.runs.has(connector.id) ? 'running' : connector.lastError ? 'error' : connector.lastSuccessAt ? 'ok' : 'never',
+      lastError: connector.lastError,
+      lastSuccessAt: connector.lastSuccessAt,
+      warnings: connector.warnings,
+      entityCount: size.entities,
+      linkCount: size.links,
+    };
+  }
+
+  private secretKeys(type: string) {
+    return new Set(this.types.get(type)?.fields.filter((f) => f.type === 'secret').map((f) => f.key));
+  }
+
+  /** Things on this machine that are ready to connect and are not connected yet. */
+  async suggestions(): Promise<ConnectorSuggestion[]> {
+    const existing = this.store.list();
+    const found = await Promise.all(
+      [...this.types.values()].map(async (definition) => {
+        const late = new Promise<undefined>((resolve) => setTimeout(resolve, DETECT_TIMEOUT_MS));
+        const suggestion = await Promise.race([definition.detect?.().catch(() => undefined), late]);
+        if (!suggestion) return [];
+        const primary = definition.fields[0]!.key;
+        const connected = existing.some((c) => c.type === definition.type && (c.config[primary] ?? '') === (suggestion.config[primary] ?? ''));
+        return connected ? [] : [{ type: definition.type, ...suggestion }];
+      }),
+    );
+    return found.flat();
+  }
+
+  create(settings: ConnectorSettings): ConnectorInfo {
+    const id = this.store.create({ ...settings, config: this.checkConfig(settings.type, settings.config) });
+    this.changed();
+    void this.sync(id);
+    return this.describe(this.store.get(id)!);
+  }
+
+  update(id: string, changes: Partial<Omit<ConnectorSettings, 'type'>>): ConnectorInfo | undefined {
+    const current = this.store.get(id);
+    if (!current) return undefined;
+    // Secrets are never sent to the browser, so one that is missing from an update is unchanged.
+    const kept = Object.fromEntries(Object.entries(current.config).filter(([key]) => this.secretKeys(current.type).has(key)));
+    const config = changes.config ? this.checkConfig(current.type, { ...kept, ...changes.config }) : current.config;
+    this.store.update(id, { name: changes.name ?? current.name, enabled: changes.enabled ?? current.enabled, intervalMinutes: changes.intervalMinutes ?? current.intervalMinutes, config });
+    this.changed();
+    if (changes.config || (changes.enabled && !current.enabled)) {
+      this.runs.get(id)?.abort.abort();
+      void (this.runs.get(id)?.done ?? Promise.resolve()).then(() => this.sync(id));
+    }
+    return this.describe(this.store.get(id)!);
+  }
+
+  delete(id: string): boolean {
+    if (!this.store.get(id)) return false;
+    this.runs.get(id)?.abort.abort();
+    this.store.delete(id);
+    this.changed();
+    return true;
+  }
+
+  private checkConfig(type: string, config: Config): Config {
+    const definition = this.types.get(type);
+    if (!definition) throw new InputError(`There is no connector type "${type}"`);
+    const checked: Config = {};
+    for (const field of definition.fields) {
+      const value = config[field.key] ?? (field.type === 'boolean' ? false : '');
+      if (typeof value !== (field.type === 'boolean' ? 'boolean' : 'string')) throw new InputError(`"${field.label}" has the wrong type`);
+      if (field.required && String(value).trim() === '') throw new InputError(`"${field.label}" is required`);
+      if (field.options && value !== '' && !field.options.some((o) => o.value === value)) throw new InputError(`"${field.label}" is not one of its options`);
+      checked[field.key] = value;
+    }
+    if (type === 'push' && String(checked.token).trim().length < 16) throw new InputError('The token needs at least 16 characters');
+    return checked;
+  }
+
+  // ---- syncing --------------------------------------------------------------------------------
+
+  private syncDue() {
+    for (const connector of this.store.list()) {
+      const last = connector.lastAttemptAt ? Date.parse(connector.lastAttemptAt) : 0;
+      if (connector.enabled && Date.now() - last >= connector.intervalMinutes * 60_000) void this.sync(connector.id);
+    }
+  }
+
+  /** Never rejects: the outcome is stored on the connector. Joins a sync that is already running. */
+  sync(id: string): Promise<void> {
+    const running = this.runs.get(id);
+    if (running) return running.done;
+    const connector = this.store.get(id);
+    const definition = connector && this.types.get(connector.type);
+    if (!connector?.enabled || (definition && !definition.collect)) return Promise.resolve();
+
+    const abort = new AbortController();
+    const done = this.collect(connector, definition, abort.signal).finally(() => {
+      this.runs.delete(id);
+      this.changed();
+    });
+    this.runs.set(id, { abort, done });
+    this.changed();
+    return done;
+  }
+
+  private async collect(connector: StoredConnector, definition: ConnectorDefinition | undefined, cancelled: AbortSignal) {
+    const timeout = AbortSignal.timeout(SYNC_TIMEOUT_MS);
+    const warnings = new Set<string>();
+    try {
+      if (!definition?.collect) throw new Error(`The connector type "${connector.type}" is not installed`);
+      const found = await definition.collect({
+        config: withEnvironment(connector.config),
+        signal: AbortSignal.any([cancelled, timeout]),
+        warn: (message) => warnings.add(message),
+      });
+      const snapshot = snapshotSchema.parse(found);
+      if (!cancelled.aborted) this.store.recordSuccess(connector.id, snapshot, [...warnings]);
+    } catch (error) {
+      if (cancelled.aborted) return;
+      this.store.recordFailure(connector.id, timeout.aborted ? `Gave up after ${SYNC_TIMEOUT_MS / 60_000} minutes` : messageOf(error));
+    }
+  }
+
+  /** Stores a snapshot that a push connector received. */
+  receive(id: string, snapshot: Snapshot) {
+    this.store.recordSuccess(id, snapshot, []);
+    this.changed();
+  }
+
+  pushToken(id: string): string | undefined {
+    const connector = this.store.get(id);
+    return connector?.type === 'push' && connector.enabled ? String(withEnvironment(connector.config).token) : undefined;
+  }
+
+  private changed() {
+    this.cached = undefined;
+    this.events.emit('change');
+  }
+}
+
+/** A setting of the form "env:NAME" is read from the environment, so secrets can stay out of the database. */
+function withEnvironment(config: Config): Config {
+  return Object.fromEntries(
+    Object.entries(config).map(([key, value]) => {
+      const name = typeof value === 'string' ? /^env:([A-Za-z_][A-Za-z0-9_]*)$/.exec(value.trim())?.[1] : undefined;
+      if (!name) return [key, value];
+      const fromEnvironment = process.env[name];
+      if (fromEnvironment === undefined) throw new Error(`The environment variable ${name} is not set`);
+      return [key, fromEnvironment];
+    }),
+  );
+}

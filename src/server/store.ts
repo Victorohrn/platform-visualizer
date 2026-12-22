@@ -1,0 +1,119 @@
+import { chmodSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { Config, Snapshot } from './connectors/contract.ts';
+
+export interface StoredConnector {
+  id: string;
+  type: string;
+  name: string;
+  enabled: boolean;
+  intervalMinutes: number;
+  config: Config;
+  lastAttemptAt?: string;
+  lastSuccessAt?: string;
+  lastError?: string;
+  warnings: string[];
+}
+
+export type ConnectorSettings = Pick<StoredConnector, 'type' | 'name' | 'enabled' | 'intervalMinutes' | 'config'>;
+
+type Row = Record<string, string | number | null>;
+
+/** Connector settings and the last good snapshot of each, in one SQLite file only the owner can read. */
+export class Store {
+  private readonly db: DatabaseSync;
+
+  constructor(dataDirectory: string) {
+    mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
+    const file = join(dataDirectory, 'platform-visualizer.db');
+    this.db = new DatabaseSync(file);
+    chmodSync(file, 0o600);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS connectors (
+        position INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        type TEXT NOT NULL,
+        name TEXT NOT NULL,
+        enabled INTEGER NOT NULL,
+        interval_minutes INTEGER NOT NULL,
+        config TEXT NOT NULL,
+        last_attempt_at TEXT,
+        last_success_at TEXT,
+        last_error TEXT,
+        warnings TEXT NOT NULL DEFAULT '[]',
+        snapshot TEXT
+      ) STRICT;
+    `);
+  }
+
+  /** In the order they were added, which is also the order their snapshots are merged in. */
+  list(): StoredConnector[] {
+    return (this.db.prepare('SELECT * FROM connectors ORDER BY position').all() as Row[]).map(fromRow);
+  }
+
+  get(id: string): StoredConnector | undefined {
+    const row = this.db.prepare('SELECT * FROM connectors WHERE id = ?').get(id) as Row | undefined;
+    return row && fromRow(row);
+  }
+
+  create(settings: ConnectorSettings): string {
+    const id = crypto.randomUUID().slice(0, 8);
+    this.db
+      .prepare('INSERT INTO connectors (id, type, name, enabled, interval_minutes, config) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, settings.type, settings.name, Number(settings.enabled), settings.intervalMinutes, JSON.stringify(settings.config));
+    return id;
+  }
+
+  update(id: string, settings: Omit<ConnectorSettings, 'type'>) {
+    this.db
+      .prepare('UPDATE connectors SET name = ?, enabled = ?, interval_minutes = ?, config = ? WHERE id = ?')
+      .run(settings.name, Number(settings.enabled), settings.intervalMinutes, JSON.stringify(settings.config), id);
+  }
+
+  delete(id: string) {
+    this.db.prepare('DELETE FROM connectors WHERE id = ?').run(id);
+  }
+
+  recordSuccess(id: string, snapshot: Snapshot, warnings: string[]) {
+    const now = new Date().toISOString();
+    this.db
+      .prepare('UPDATE connectors SET snapshot = ?, warnings = ?, last_attempt_at = ?, last_success_at = ?, last_error = NULL WHERE id = ?')
+      .run(JSON.stringify(snapshot), JSON.stringify(warnings), now, now, id);
+  }
+
+  /** Keeps the previous snapshot: old facts beat an empty map while a source is unreachable. */
+  recordFailure(id: string, error: string) {
+    this.db.prepare('UPDATE connectors SET last_error = ?, last_attempt_at = ? WHERE id = ?').run(error, new Date().toISOString(), id);
+  }
+
+  snapshots(): { connectorId: string; snapshot: Snapshot }[] {
+    const rows = this.db.prepare('SELECT id, snapshot FROM connectors WHERE enabled = 1 AND snapshot IS NOT NULL ORDER BY position').all() as Row[];
+    return rows.map((row) => ({ connectorId: String(row.id), snapshot: JSON.parse(String(row.snapshot)) as Snapshot }));
+  }
+
+  snapshotSize(id: string): { entities: number; links: number } {
+    const row = this.db
+      .prepare("SELECT json_array_length(snapshot, '$.entities') AS entities, json_array_length(snapshot, '$.links') AS links FROM connectors WHERE id = ?")
+      .get(id) as Row | undefined;
+    return { entities: Number(row?.entities ?? 0), links: Number(row?.links ?? 0) };
+  }
+
+  close() {
+    this.db.close();
+  }
+}
+
+const fromRow = (row: Row): StoredConnector => ({
+  id: String(row.id),
+  type: String(row.type),
+  name: String(row.name),
+  enabled: row.enabled === 1,
+  intervalMinutes: Number(row.interval_minutes),
+  config: JSON.parse(String(row.config)) as Config,
+  lastAttemptAt: row.last_attempt_at ? String(row.last_attempt_at) : undefined,
+  lastSuccessAt: row.last_success_at ? String(row.last_success_at) : undefined,
+  lastError: row.last_error ? String(row.last_error) : undefined,
+  warnings: JSON.parse(String(row.warnings)) as string[],
+});
