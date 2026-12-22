@@ -134,6 +134,12 @@ describe('access', () => {
     assert.equal(((await (await call('/api/topology')).json()) as Topology).entities[0]!.name, 'crm');
   });
 
+  test('the push API does not ask for the password of the map', async () => {
+    const { id } = await add({ token: 'a-long-enough-token' }, 'push');
+    app = createApp(platform, { password: 'open sesame' });
+    assert.equal((await call(`/api/push/${id}`, 'PUT', { entities: [] }, { authorization: 'Bearer a-long-enough-token' })).status, 200);
+  });
+
   test('a push token from the environment is held to the same rules as a typed one', async () => {
     const create = () => call('/api/connectors', 'POST', { type: 'push', name: 'x', config: { token: 'env:PV_PUSH' } });
     delete process.env.PV_PUSH;
