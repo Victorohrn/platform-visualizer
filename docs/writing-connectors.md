@@ -41,4 +41,6 @@ export default {
 - Set `placeholder` on something you only saw from the outside, such as a neighbour. It gives way to whatever another connector knows about the same address or port.
 - Give entities `keys` that identify them everywhere, such as `mac:…`, so they merge with what other connectors report.
 
+- Return `access` with `identities`, `scopes` and `grants` to take part in the access audit. The fields are those of [an inventory file](inventory.md#who-has-access). When access cannot be read, call `warn` and leave `access` out. An empty list says that nobody has access.
+
 The full contract is in [`src/server/connectors/contract.ts`](../src/server/connectors/contract.ts).
