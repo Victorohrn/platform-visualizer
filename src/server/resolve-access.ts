@@ -13,7 +13,9 @@ export function resolveAccess(sources: Source[], placeOf: (connectorId: string, 
     if (!access) continue;
     reporting.push(connectorId);
     const place = (id: string) => placeOf(connectorId, id);
-    const identityIds = new Map(access.identities.map(({ id, email }) => [id, email ? `email:${email.toLowerCase()}` : `${connectorId}:${id}`]));
+    // Within one system an address on several accounts means one person has several, such as one for administration.
+    const accountsWith = Map.groupBy(access.identities, ({ email }) => email?.toLowerCase());
+    const identityIds = new Map(access.identities.map(({ id, email }) => [id, email && accountsWith.get(email.toLowerCase())!.length === 1 ? `email:${email.toLowerCase()}` : `${connectorId}:${id}`]));
 
     for (const { id, kind, name, email, guest = false, memberOf = [] } of access.identities) {
       const resolved = identityIds.get(id)!;

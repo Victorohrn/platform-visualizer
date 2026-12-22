@@ -55,7 +55,7 @@ const foundIdentity = z.strictObject({
   id: z.string().min(1),
   kind: z.enum(Object.keys(IDENTITY_KINDS) as [IdentityKind, ...IdentityKind[]]),
   name: z.string().min(1),
-  /** Identities with the same address are the same person or account, whichever connector they came from. */
+  /** Identities of different connectors with the same address are the same person or account. */
   email: z.string().optional(),
   guest: z.boolean().optional(),
   memberOf: z.array(z.string()).optional(),

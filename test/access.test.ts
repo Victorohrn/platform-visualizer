@@ -90,6 +90,12 @@ test('one person in two systems is one identity, matched by e-mail address', () 
   assert.equal(access.scopes.length, 2, 'accounts with the same name stay apart');
 });
 
+test('two accounts of one system that share an e-mail address stay apart', () => {
+  const { access } = resolve({ entities: [], links: [], access: { identities: [{ ...anna, email: 'anna@example.com' }, { id: 'adm-anna', kind: 'user', name: 'adm-anna', email: 'Anna@example.com' }], scopes: [account].map((s) => ({ ...s, contains: [] })), grants: [{ identity: 'adm-anna', on: ['account'], role: 'Owner', level: 'admin' }] } });
+  assert.deepEqual(access.identities.map((i) => i.name), ['Anna', 'adm-anna']);
+  assert.equal(auditAccess(access).byIdentity.get(access.identities[0]!.id)!.length, 0);
+});
+
 test('access given on a machine is found on the entity it was merged into', () => {
   const { topology, access } = resolve(
     { entities: [{ id: 'host', kind: 'server', name: 'web', keys: ['mac:1'] }], links: [] },
