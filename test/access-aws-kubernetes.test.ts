@@ -13,10 +13,9 @@ import { resolveSources } from '../src/server/resolve.ts';
 import { auditAccess, type Holding } from '../src/shared/access.ts';
 import { collect, serveHttps } from './helpers.ts';
 
-/** What an admin sees when searching for somebody or something. */
 function audit(snapshot: Snapshot) {
   const { topology, access } = resolveSources([{ connectorId: 'c', snapshot: snapshotSchema.parse(snapshot) }]);
-  const { byIdentity, around, grantsOn } = auditAccess(access);
+  const { byIdentity, selfAndSurroundings, grantsOn } = auditAccess(access);
   const places = new Map([...topology.entities, ...access.scopes].map((p) => [p.name, p.id]));
   const names = new Map([...places].map(([name, id]) => [id, name]));
   const one = (name: string) => {
@@ -30,10 +29,9 @@ function audit(snapshot: Snapshot) {
     has: (name: string) => held(name).map(({ grant, via }) => `${[...via.map((v) => v.name), grant.role].join(' > ')}: ${grant.level}${grant.secrets ? ' and secrets' : ''} on ${grant.on.map((id) => names.get(id)).join(', ')}`),
     findings: (name: string) => [...new Set(held(name).flatMap((h) => h.findings.map((f) => `${f.severity}: ${f.title}`)))],
     limits: (name: string) => held(name).map((h) => h.grant.limits),
-    /** Who the grants are given to that reach this place, by name. */
     reaching: (place: string) => {
       assert.ok(places.has(place), `"${place}" among ${[...places.keys()].join(', ')}`);
-      const grants = around(places.get(place)!).flatMap((id) => grantsOn.get(id) ?? []);
+      const grants = selfAndSurroundings(places.get(place)!).flatMap((id) => grantsOn.get(id) ?? []);
       return [...new Set(grants.map((g) => access.identities.find((i) => i.id === g.identity)!.name))].sort();
     },
   };
@@ -51,7 +49,6 @@ const role = (RoleName: string, trust: object | object[], more = {}) =>
   ({ RoleName, Arn: arn(`role/${RoleName}`), Path: '/', AssumeRolePolicyDocument: document(...[trust].flat().map((t) => ({ Effect: 'Allow', Action: 'sts:AssumeRole', ...t }))), ...more });
 const lambdaService = { Principal: { Service: 'lambda.amazonaws.com' } };
 
-/** Taken from the current versions in the AWS managed policy reference. */
 const Policies = Object.entries({
   AdministratorAccess: [allow('*')],
   PowerUserAccess: [{ Effect: 'Allow', NotAction: ['iam:*', 'organizations:*', 'account:*'], Resource: '*' }, allow(['account:ListRegions', 'iam:CreateServiceLinkedRole', 'iam:ListRoles', 'organizations:DescribeOrganization'])],

@@ -14,9 +14,8 @@ const READ_VERBS = ['get', 'list', 'watch', 'head', 'options'];
 /** Creating one of these only asks a question. */
 const REVIEW_GROUPS = ['authentication.k8s.io', 'authorization.k8s.io'];
 /**
- * What gives more than it seems to, strongest first. Whoever starts a container can run it as any service account of
+ * What gives more than it seems to. Whoever starts a container can run it as any service account of
  * the namespace and mount any secret, and a plain "get" is enough to run commands through pods/exec or nodes/proxy.
- * `clusterWide` is for what a role given in one namespace does not reach.
  * https://kubernetes.io/docs/concepts/security/rbac-good-practices/#privilege-escalation-risks
  */
 const POWERS: { level: Level; group: string; resources: string[]; verbs: string[]; clusterWide?: true }[] = [
@@ -85,9 +84,9 @@ export function kubernetesAccess(roles: Role[], bindings: Binding[], entities: F
 
 function powerOf(rules: Rule[], inNamespace: boolean): Pick<FoundGrant, 'level' | 'secrets' | 'limits'> {
   const rated = rules.map((rule) => {
-    const power = POWERS.find(({ group, resources, verbs, clusterWide }) => !(clusterWide && inNamespace) && resources.some((r) => verbs.some((v) => allows(rule, v, group, r))));
+    const powers = POWERS.filter(({ group, resources, verbs, clusterWide }) => !(clusterWide && inNamespace) && resources.some((r) => verbs.some((v) => allows(rule, v, group, r))));
     const onlyLooks = rule.verbs.every((v) => READ_VERBS.includes(v)) || (rule.apiGroups?.length && rule.apiGroups.every((g) => REVIEW_GROUPS.includes(g)));
-    return { rule, level: power?.level ?? (onlyLooks ? 'read' : 'write') };
+    return { rule, level: LEVELS.findLast((l) => powers.some((p) => p.level === l)) ?? (onlyLooks ? 'read' : 'write') };
   });
   const level = LEVELS.findLast((l) => rated.some((r) => r.level === l))!;
   const strongest = rated.filter((r) => r.level === level).map((r) => r.rule);
@@ -100,7 +99,6 @@ function powerOf(rules: Rule[], inNamespace: boolean): Pick<FoundGrant, 'level' 
   return { level, ...(secret.length > 0 && { secrets: true }), ...(limits && { limits }) };
 }
 
-/** Kubernetes creates these bindings itself. Only what somebody added to them is worth showing. */
 function isBuiltIn({ name, labels }: Metadata, subject: Subject, { level, secrets }: Pick<FoundGrant, 'level' | 'secrets'>): boolean {
   if (labels?.['kubernetes.io/bootstrapping'] !== 'rbac-defaults' || name === 'cluster-admin') return false;
   const component = subject.kind === 'ServiceAccount' ? subject.namespace === 'kube-system' : subject.kind === 'User' && /^system:(?!anonymous$|serviceaccount:)/.test(subject.name);

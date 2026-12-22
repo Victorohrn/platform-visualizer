@@ -35,7 +35,6 @@ entities:
   - { id: cache, kind: database, name: session-cache, group: Shop, status: up, runs_on: app-02, listens: [6379], attributes: { Engine: Valkey 8 } }
   - { id: queue, kind: service, name: message-queue, group: Shop, status: up, runs_on: util-01, listens: [5672] }
 
-# Who has access to what
 access:
   scopes:
     - { id: production, kind: Account, name: Production account, wide: true, contains: [shop, finance, operations, lb-shop, web-01, web-02, app-01, app-02, db-01, util-01] }

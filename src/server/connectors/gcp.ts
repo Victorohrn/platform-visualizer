@@ -93,12 +93,10 @@ const SERVICE_ACCOUNT = 'iam.googleapis.com/ServiceAccount';
 const BASIC_ROLES: Record<string, Level> = { 'roles/owner': 'admin', 'roles/admin': 'admin', 'roles/editor': 'full', 'roles/writer': 'full' };
 /** Members of buckets that stand for others: whoever has the role on the project. */
 const CONVENIENCE: Record<string, string> = { 'roles/owner': 'projectOwner', 'roles/editor': 'projectEditor', 'roles/viewer': 'projectViewer' };
-/** Permissions to become a service account, and so get what it has access to. */
 const ACTS_AS = /^iam\.(serviceAccounts\.(getAccessToken|getOpenIdToken|implicitDelegation|signBlob|signJwt)|serviceAccountKeys\.create)$/;
 const SECRETS = /^(secretmanager\.versions\.access|container\.secrets\.(get|list))$/;
 const LOOKS = /\.((get|list|search|query|read|view|fetch|check|lookup|count|export|describe|download|validate|verify|analyze)\w*|\w+(Read|Get)|invoke|accessViaIAP)$|^(serviceusage\.services\.use|logging\.views\.access|monitoring\.timeSeries\.create|trafficdirector\.networks\.reportMetrics|run\.jobs\.run)$/;
 
-/** `viewer` is what the Viewer role allows. It has some permissions that sound like changes, such as starting a session to read from. */
 export function gcpRole(role: string, permissions: string[] | undefined, onProject: boolean, viewer: Set<string>): { level: Level; secrets: boolean } {
   if (!permissions) {
     const byName: Level = role.startsWith('roles/') && /(viewer|reader|browser|secretAccessor)$/i.test(role) ? 'read' : /^roles\/(iam\.securityAdmin|resourcemanager\.(projectIam|folder|organization)Admin)$/.test(role) || (!onProject && /(admin|owner)$/i.test(role)) ? 'admin' : 'write';
@@ -129,10 +127,8 @@ function memberIdentity(member: string): FoundAccess['identities'][number] {
   return { id: member, kind, name: `${name?.(value) ?? (kind === 'user' && address ? address : short)}${deleted ? ' (deleted)' : ''}`, email: !deleted && address?.includes('@') ? address : undefined };
 }
 
-/** "ServiceAccount" to "Service account" */
 const words = (type: string) => type.replace(/(?<=[a-z])[A-Z]/g, (c) => ` ${c.toLowerCase()}`);
 
-/** `permissions` has what each role allows. A role that could not be read is left out, and judged by its name. */
 export function gcpAccess(project: string, entities: FoundEntity[], assets: GcpAsset[], policies: GcpPolicy[], permissions: Map<string, string[]>, warn: (message: string) => void): FoundAccess {
   const root = `//cloudresourcemanager.googleapis.com/projects/${project}`;
   const accounts = new Map(assets.filter((a) => a.assetType === SERVICE_ACCOUNT).map((a) => [a.name, a.resource?.data?.email as string | undefined]));

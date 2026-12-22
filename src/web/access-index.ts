@@ -3,7 +3,6 @@ import { auditAccess, IDENTITY_KINDS, nameSome, SEVERITIES, worst, type Access, 
 import { KINDS, type Entity } from '../shared/model.ts';
 import { IDENTITY_ICONS, KIND_ICONS } from './icons.tsx';
 
-/** Someone or something in the audit, as it appears in a list. */
 export interface Entry {
   id: string;
   name: string;
@@ -13,7 +12,6 @@ export interface Entry {
   summary: string;
 }
 
-/** Entries are sorted from the most excessive to the least. */
 export interface AccessIndex {
   audit: Audit;
   identity: Map<string, Entry>;
@@ -53,7 +51,7 @@ export function indexAccess(access: Access, entities: Map<string, Entity>): Acce
       const { direct, flagged: members } = splitHolders(audit, grant.id);
       return [{ holdings: [direct], findings: direct.findings }, ...members];
     });
-    const otherwise = grants.length > 0 ? `${count(grants.length, 'permission')} given here` : audit.around(id).some((outer) => audit.grantsOn.has(outer)) ? 'Only inherited access' : 'No access reported';
+    const otherwise = grants.length > 0 ? `${count(grants.length, 'permission')} given here` : audit.selfAndSurroundings(id).some((outer) => audit.grantsOn.has(outer)) ? 'Only inherited access' : 'No access reported';
     return [{
       id,
       ...(entity ? { name: entity.name, Icon: KIND_ICONS[entity.kind], note: [KINDS[entity.kind].label, entity.group].filter(Boolean).join(' in ') } : { name: scope!.name, Icon: Folder, note: scope!.kind }),
@@ -65,9 +63,8 @@ export function indexAccess(access: Access, entities: Map<string, Entity>): Acce
   return { audit, identity: sorted(identities), resource: sorted(resources) };
 }
 
-/** Flagged members have a problem of their own, on top of what is wrong with the grant itself. They are put together by path and problem. */
 export function splitHolders(audit: Audit, grantId: string): { direct: Holding; flagged: Flagged[]; others: Holding[] } {
-  const [direct, ...members] = audit.byGrant.get(grantId)! as [Holding, ...Holding[]];
+  const { direct, members } = audit.byGrant.get(grantId)!;
   const known = new Set(direct.findings.map((f) => f.title));
   const own = (holding: Holding) => holding.findings.filter((f) => !known.has(f.title));
   const { flagged = [], others = [] } = Object.groupBy(members, (h) => (own(h).length > 0 ? 'flagged' : 'others'));

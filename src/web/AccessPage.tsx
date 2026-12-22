@@ -257,13 +257,13 @@ function Permissions({ held, index, connectors }: { held: Holding[]; index: Acce
 
 function ResourceDetail({ id, onMap, access, index, connectors, nothing }: Shared & { id: string; onMap: boolean }) {
   const { audit } = index;
-  const around = audit.around(id);
+  const around = audit.selfAndSurroundings(id);
   const seen = new Set<Grant>();
   const places = around.flatMap((outer) => {
     const grants = (audit.grantsOn.get(outer) ?? []).filter((g) => !seen.has(g));
     for (const grant of grants) seen.add(grant);
     const given = grants
-      .map((grant) => ({ grant, severity: worst(audit.byGrant.get(grant.id)!.flatMap((h) => h.findings)) }))
+      .map((grant) => ({ grant, severity: worst(Object.values(audit.byGrant.get(grant.id)!).flat().flatMap((h) => h.findings)) }))
       .sort((a, b) => rank(a.severity) - rank(b.severity));
     return given.length > 0 ? [{ outer, given }] : [];
   });

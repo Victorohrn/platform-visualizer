@@ -32,17 +32,14 @@ const AWS_READ_ONLY_POLICY = /^arn:[^:]+:iam::aws:policy\/.*(ReadOnly|ViewOnly|S
 const SECRET_ACTIONS = ['secretsmanager:GetSecretValue', 'ssm:GetParameter', 'ssm:GetParameters', 'ssm:GetParametersByPath', 'ssm:GetParameterHistory'];
 const SHELL_ACTIONS = ['ssm:StartSession', 'ssm:SendCommand', 'ec2-instance-connect:SendSSHPublicKey'];
 const ASSUME_ACTIONS = ['sts:AssumeRole', 'sts:AssumeRoleWithSAML', 'sts:AssumeRoleWithWebIdentity'];
-/** With any of these one can get every permission in the account, by the type of resource it is done to. */
-const HANDS_OUT_ACCESS: Record<string, string[]> = {
+const LEADS_TO_ADMIN: Record<string, string[]> = {
   user: ['iam:AttachUserPolicy', 'iam:PutUserPolicy', 'iam:CreateAccessKey', 'iam:CreateLoginProfile', 'iam:UpdateLoginProfile'],
   group: ['iam:AttachGroupPolicy', 'iam:PutGroupPolicy', 'iam:AddUserToGroup'],
   role: ['iam:AttachRolePolicy', 'iam:PutRolePolicy', 'iam:UpdateAssumeRolePolicy'],
   policy: ['iam:CreatePolicyVersion', 'iam:SetDefaultPolicyVersion'],
   'saml-provider': ['iam:UpdateSAMLProvider'],
 };
-/** Services with actions that are done to the resources of another one. */
-const ACTS_ON: Record<string, string[]> = { ec2: ['ssm', 'ec2-instance-connect', 'ebs'], iam: ['sts'], rds: ['rds-data'], elasticloadbalancing: ['wafv2', 'waf-regional'] };
-/** Anyone can get an account there, so signing in through one says nothing about who it is. */
+const SERVICES_ACTING_ON: Record<string, string[]> = { ec2: ['ssm', 'ec2-instance-connect', 'ebs'], iam: ['sts'], rds: ['rds-data'], elasticloadbalancing: ['wafv2', 'waf-regional'] };
 const PUBLIC_ISSUERS = ['token.actions.githubusercontent.com', 'gitlab.com', 'app.terraform.io', 'accounts.google.com', 'www.amazon.com', 'graph.facebook.com'];
 const EC2_TYPES: Partial<Record<FoundEntity['kind'], string>> = { vm: 'instance', vpc: 'vpc', subnet: 'subnet' };
 const EMAIL = /^[^\s@:]+@[^\s@]+\.[^\s@]+$/;
@@ -51,15 +48,12 @@ const ACCOUNT = 'account';
 const many = <T>(value: OneOrMany<T> | undefined): T[] => (value === undefined ? [] : Array.isArray(value) ? value : [value]);
 const unique = <T>(values: T[]): T[] => [...new Set(values)];
 const isWild = (segment: string) => /^[^a-z0-9$]*[*?][^a-z0-9$]*$/i.test(segment);
-/** A variable such as ${aws:PrincipalTag/team} can turn out to be anything. */
-const withoutVariables = (pattern: string) => pattern.replace(/\$\{[^}]*\}/g, '*');
+const variablesAsWildcards = (pattern: string) => pattern.replace(/\$\{[^}]*\}/g, '*');
 const serviceOf = (action: string) => action.split(':')[0]!.toLowerCase();
 const conditionKeys = ({ Condition = {} }: Statement) => Object.values(Condition).flatMap((tests) => Object.keys(tests));
-/** What a condition asks these keys to be, leaving out what it asks them not to be. */
-const conditionValues = ({ Condition = {} }: Statement, wanted: (key: string) => boolean) =>
+const requiredValues = ({ Condition = {} }: Statement, wanted: (key: string) => boolean) =>
   Object.entries(Condition).flatMap(([operator, tests]) => (/Not|Null/.test(operator) ? [] : Object.entries(tests).flatMap(([key, value]) => (wanted(key) ? many(value).map(String) : []))));
 
-/** AWS writes policies with thousands of actions and they are asked about for everyone who has them. */
 const listedActions = new WeakMap<Statement, Map<string, string[]>>();
 
 function allows(statement: Statement): (action: string) => boolean {
@@ -150,7 +144,6 @@ function placesIn(partition: string, account: string, entities: FoundEntity[]) {
   return {
     service,
     around: (id: string): string[] => around.get(id) ?? (id === ACCOUNT ? [] : [ACCOUNT]),
-    /** The place an ARN or a pattern of ARNs stands for, and whether it is not about particular resources. */
     resource(pattern: string): { id: string; wide: boolean } {
       const id = wholeResource(pattern);
       const known = arns.get(id);
@@ -166,7 +159,6 @@ function placesIn(partition: string, account: string, entities: FoundEntity[]) {
       around.set(id, elsewhere ? [] : [service(owner), ACCOUNT]);
       return { id, wide };
     },
-    /** The account, its services and the named resources that access is given on, each holding what is inside it. */
     scopes(used: Set<string>): FoundScope[] {
       const patterns = [...named.values()].filter((p) => used.has(p.id));
       const members = Map.groupBy([...arns.keys(), ...patterns.filter((p) => p.service).map((p) => p.id)], (arn) => arn.split(':')[2]!);
@@ -176,9 +168,8 @@ function placesIn(partition: string, account: string, entities: FoundEntity[]) {
         { id: ACCOUNT, kind: 'Account', name: `AWS account ${account}`, wide: true, contains: services.map(service) },
         ...services.map((name) => ({ id: service(name), kind: 'AWS service', name: `${nameOf(name)} in ${account}`, wide: true, contains: (members.get(name) ?? []).map(idOf) })),
         ...patterns.map(({ id, name, wide, service: owner }) => {
-          const pattern = withoutVariables(id);
+          const pattern = variablesAsWildcards(id);
           const pieces = pattern.toLowerCase().split(/[*?]/);
-          // Comparing thousands of names with thousands of patterns is slow without a quick look first.
           const holds = (arn: string) => arn !== id && pieces.every((piece) => arn.toLowerCase().includes(piece)) && (globMatches(pattern, arn) || (owner === 's3' && globMatches(`${pattern}/*`, arn)));
           return { id, kind: 'AWS resource', name, wide, contains: owner ? members.get(owner)!.filter(holds).map(idOf) : [] };
         }),
@@ -187,7 +178,6 @@ function placesIn(partition: string, account: string, entities: FoundEntity[]) {
   };
 }
 
-/** Objects belong to their bucket, versions to their function, indexes to their table and streams to their log group. */
 function wholeResource(arn: string): string {
   return arn.replace(/^(arn:[^:]*:(?:s3:::[^/]+(?=\/\*$)|lambda:[^:]*:[^:]*:function:[^:]+(?=:)|dynamodb:[^:]*:[^:]*:table\/[^/]+(?=\/)|logs:[^:]*:[^:]*:log-group:[^:]+(?=:))).*$/, '$1');
 }
@@ -201,7 +191,7 @@ function reachOf(statement: Statement, { onlyReads }: Policy, identity: FoundIde
     const level = onlyReads ? 'read' : strongest.some(reaches) ? 'admin' : statement.NotAction || names.some(isWild) ? 'full' : names.every((n) => READS.test(n)) ? 'read' : 'write';
     return { level, secrets: SECRET_ACTIONS.some(reaches), statement };
   };
-  const handsOut = (done: (kind: string) => boolean) => Object.entries(HANDS_OUT_ACCESS).flatMap(([kind, actions]) => (done(kind) ? actions : []));
+  const handsOut = (done: (kind: string) => boolean) => Object.entries(LEADS_TO_ADMIN).flatMap(([kind, actions]) => (done(kind) ? actions : []));
   const all = handsOut(() => true);
 
   const onEverything = (): Reach[] => {
@@ -220,8 +210,7 @@ function reachOf(statement: Statement, { onlyReads }: Policy, identity: FoundIde
   return resources.flatMap((resource, index): Reach[] => {
     const owner = owners[index]!;
     if (resource.split(':').length < 6 || /[*?]/.test(owner)) return onEverything();
-    // An action whose service has resources of its own in the statement is not meant for this one.
-    const meant = patterns.filter((p) => isWild(serviceOf(p)) || serviceOf(p) === owner || ACTS_ON[owner]?.includes(serviceOf(p)) || !owners.includes(serviceOf(p)));
+    const meant = patterns.filter((p) => isWild(serviceOf(p)) || serviceOf(p) === owner || SERVICES_ACTING_ON[owner]?.includes(serviceOf(p)) || !owners.includes(serviceOf(p)));
     const type = resource.split(':').slice(5).join(':').split('/')[0]!;
     const rated = rate(owner, meant.length > 0 ? meant : patterns, owner === 'iam' ? handsOut((kind) => globMatches(type, kind)) : []);
     const { id, wide } = places.resource(resource);
@@ -234,7 +223,6 @@ function reachOf(statement: Statement, { onlyReads }: Policy, identity: FoundIde
   });
 }
 
-/** Leaves out what the same policy already allows, at least as strongly, on the same place or a wider one. */
 function withoutCovered(reaches: Reach[], around: (id: string) => string[]): Reach[] {
   const kept: Reach[] = [];
   const free = (r: Reach) => !r.statement.Condition && !r.statement.NotResource;
@@ -263,7 +251,6 @@ function mayBlock(deny: Statement, allow: Statement): boolean {
   return many(allow.Action).some((a) => many(deny.Action).some((d) => globMatches(a, d) || globMatches(d, a) || (/[*?]/.test(a) && /[*?]/.test(d) && (start(a).startsWith(start(d)) || start(d).startsWith(start(a))))));
 }
 
-/** Makes whoever a role trusts a member of it, and returns those that are not from this account. */
 function trustRoles(holders: Map<string, Holder>, account: string, admins: Set<string>): FoundIdentity[] {
   const outsiders = new Map<string, Holder['identity']>();
   const all = [...holders.values()];
@@ -283,7 +270,7 @@ function trustRoles(holders: Map<string, Holder>, account: string, admins: Set<s
     };
     const trustAws = (principal: string, statement: Statement) => {
       if (principal === '*') {
-        const from = conditionValues(statement, (key) => /^aws:Principal(OrgID|OrgPaths|Account|Arn)$/i.test(key));
+        const from = requiredValues(statement, (key) => /^aws:Principal(OrgID|OrgPaths|Account|Arn)$/i.test(key));
         return from.length > 0 ? outsider('outside', `Anyone from ${from.join(', ')}`) : outsider('anyone', 'Anyone with an AWS account');
       }
       const [owner = '', ...rest] = principal.includes(':') ? principal.split(':').slice(4) : [principal];
@@ -310,14 +297,14 @@ function trustRoles(holders: Map<string, Holder>, account: string, admins: Set<s
 }
 
 function reachesRole({ Resource, NotResource }: Statement, role: string): boolean {
-  const matches = (pattern: string) => globMatches(withoutVariables(pattern), role);
+  const matches = (pattern: string) => globMatches(variablesAsWildcards(pattern), role);
   return NotResource ? !many(NotResource).some(matches) : many(Resource).some(matches);
 }
 
 function federated(provider: string, statement: Statement): Pick<FoundIdentity, 'kind' | 'name'>[] {
   const [, type, issuer = provider] = provider.match(/:(saml|oidc)-provider\/(.+)$/) ?? [];
   if (type === 'saml') return [{ kind: 'group', name: issuer.startsWith('AWSSSO_') ? 'IAM Identity Center users' : `Everyone signed in through ${issuer}` }];
-  const claim = (matches: (name: string) => boolean) => conditionValues(statement, (key) => key.startsWith(`${issuer}:`) && matches(key.slice(issuer.length + 1)));
+  const claim = (matches: (name: string) => boolean) => requiredValues(statement, (key) => key.startsWith(`${issuer}:`) && matches(key.slice(issuer.length + 1)));
   const subjects = claim((name) => name === 'sub');
   const wanted = subjects.length > 0 ? subjects : claim((name) => !['aud', 'oaud', 'amr'].includes(name));
   if (wanted.length > 0 && !wanted.some((subject) => /^(repo:)?\*/.test(subject))) return unique(wanted).map((subject) => ({ kind: 'service', name: `${subject.replace(/^system:serviceaccount:/, '')} (${issuer})` }));

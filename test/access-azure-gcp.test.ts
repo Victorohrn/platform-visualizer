@@ -11,7 +11,6 @@ before(serveHttps);
 
 type Collected = Awaited<ReturnType<typeof collect>>;
 
-/** What an admin sees after searching for someone, or for something. */
 function look({ snapshot, access, topology }: Collected) {
   snapshotSchema.parse(snapshot);
   const audit = auditAccess(access);
@@ -29,8 +28,8 @@ function look({ snapshot, access, topology }: Collected) {
     findings: (name: string) => held(name).flatMap((h) => h.findings.map((f) => `${f.severity}: ${f.title}`)),
     limits: (name: string) => held(name).map((h) => h.grant.limits),
     whoReaches: (place: string) => {
-      const around = audit.around(places.find((p) => p.name === place)!.id);
-      return [...new Set(around.flatMap((id) => audit.grantsOn.get(id) ?? []).flatMap((g) => audit.byGrant.get(g.id)!.map((h) => h.holder.name)))].sort();
+      const around = audit.selfAndSurroundings(places.find((p) => p.name === place)!.id);
+      return [...new Set(around.flatMap((id) => audit.grantsOn.get(id) ?? []).flatMap((g) => Object.values(audit.byGrant.get(g.id)!).flat().map((h) => h.holder.name)))].sort();
     },
   };
 }
@@ -63,7 +62,6 @@ describe('Azure', () => {
     'Looks only': permissions(['*'], { notActions: ['*/write', '*/delete', '*/action'] }),
     'Sounds like looking': permissions(['Microsoft.EventGrid/partnerNamespaces/channels/channelReadinessStateChange/action']),
     'Key Vault Data Access Administrator': permissions(['Microsoft.Authorization/roleAssignments/write', 'Microsoft.KeyVault/vaults/*/read'], { condition: '((!(ActionMatches{…' }),
-    // Resource Graph is documented with both spellings.
     'Virtual Machine Operator': [{ Actions: ['Microsoft.Compute/virtualMachines/restart/action'], NotActions: [] }],
   };
   const definitions = Object.entries(ROLES).map(([roleName, p]) => ({ id: `/providers/Microsoft.Authorization/RoleDefinitions/ROLE-${roleName}`, properties: { roleName, permissions: p } }));

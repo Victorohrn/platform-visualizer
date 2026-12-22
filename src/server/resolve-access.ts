@@ -1,7 +1,6 @@
 import type { Access, Grant, Identity, Scope } from '../shared/access.ts';
 import type { Source } from './resolve.ts';
 
-/** `placeOf` gives the id on the map of an entity, or a unique id for a scope that is not on it. */
 export function resolveAccess(sources: Source[], placeOf: (connectorId: string, id: string) => string): Access {
   const identities = new Map<string, Identity>();
   const scopes = new Map<string, Scope>();
@@ -13,7 +12,6 @@ export function resolveAccess(sources: Source[], placeOf: (connectorId: string, 
     if (!access) continue;
     reporting.push(connectorId);
     const place = (id: string) => placeOf(connectorId, id);
-    // Within one system an address on several accounts means one person has several, such as one for administration.
     const accountsWith = Map.groupBy(access.identities, ({ email }) => email?.toLowerCase());
     const identityIds = new Map(access.identities.map(({ id, email }) => [id, email && accountsWith.get(email.toLowerCase())!.length === 1 ? `email:${email.toLowerCase()}` : `${connectorId}:${id}`]));
 

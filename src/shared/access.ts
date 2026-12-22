@@ -1,3 +1,5 @@
+import { push } from './analysis.ts';
+
 export const IDENTITY_KINDS = {
   user: 'User',
   group: 'Group',
@@ -59,7 +61,6 @@ export interface Access {
   identities: Identity[];
   scopes: Scope[];
   grants: Grant[];
-  /** Connectors that reported who has access. */
   sources: string[];
 }
 
@@ -72,7 +73,6 @@ export interface Finding {
   advice: string;
 }
 
-/** A grant as one identity has it, directly or through the groups and roles in `via`. */
 export interface Holding {
   holder: Identity;
   grant: Grant;
@@ -82,12 +82,9 @@ export interface Holding {
 
 export interface Audit {
   byIdentity: Map<string, Holding[]>;
-  /** Whoever the grant was given to comes first, then the members that get it from there. */
-  byGrant: Map<string, Holding[]>;
-  /** Grants given on exactly this scope or entity. */
+  byGrant: Map<string, { direct: Holding; members: Holding[] }>;
   grantsOn: Map<string, Grant[]>;
-  /** The id itself, then everything it is inside of, nearest first. */
-  around(id: string): string[];
+  selfAndSurroundings(id: string): string[];
 }
 
 export function auditAccess({ identities, scopes, grants }: Access): Audit {
@@ -100,7 +97,7 @@ export function auditAccess({ identities, scopes, grants }: Access): Audit {
   for (const grant of grants) for (const id of grant.on) push(grantsOn, id, grant);
 
   const known = new Map<string, string[]>();
-  const around = (id: string): string[] => {
+  const selfAndSurroundings = (id: string): string[] => {
     const cached = known.get(id);
     if (cached) return cached;
     const found = new Set([id]);
@@ -109,20 +106,21 @@ export function auditAccess({ identities, scopes, grants }: Access): Audit {
     known.set(id, result);
     return result;
   };
-  const covers = (a: Grant, b: Grant) => b.on.every((id) => around(id).some((outer) => a.on.includes(outer)));
+  const covers = (a: Grant, b: Grant) => b.on.every((id) => selfAndSurroundings(id).some((outer) => a.on.includes(outer)));
 
   const byIdentity = new Map<string, Holding[]>();
-  const byGrant = new Map<string, Holding[]>();
+  const byGrant: Audit['byGrant'] = new Map();
+  const holdingsOf = new Map<string, Holding[]>();
   for (const holder of identities) {
     const held = [...pathsFrom(holder, identityById)].flatMap(([id, via]) => (grantsOf.get(id) ?? []).map((grant) => ({ holder, grant, via })));
     const holdings = held.map((one) => ({ ...one, findings: assess(one, held, scopeById, covers) }));
     byIdentity.set(holder.id, holdings);
-    for (const holding of holdings) {
-      const list = byGrant.get(holding.grant.id) ?? [];
-      byGrant.set(holding.grant.id, holding.via.length === 0 ? [holding, ...list] : [...list, holding]);
-    }
+    for (const holding of holdings) push(holdingsOf, holding.grant.id, holding);
   }
-  return { byIdentity, byGrant, grantsOn, around };
+  for (const [id, holdings] of holdingsOf) {
+    byGrant.set(id, { direct: holdings.find((h) => h.via.length === 0)!, members: holdings.filter((h) => h.via.length > 0) });
+  }
+  return { byIdentity, byGrant, grantsOn, selfAndSurroundings };
 }
 
 function pathsFrom(holder: Identity, identities: Map<string, Identity>): Map<string, Identity[]> {
@@ -184,10 +182,4 @@ export function worst(findings: Finding[]): Severity | undefined {
 export function nameSome(names: string[]): string {
   if (names.length <= 2) return names.join(' and ');
   return `${names[0]}, ${names[1]} and ${names.length - 2} more`;
-}
-
-function push<K, V>(map: Map<K, V[]>, key: K, value: V) {
-  const list = map.get(key);
-  if (list) list.push(value);
-  else map.set(key, [value]);
 }

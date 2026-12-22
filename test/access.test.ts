@@ -78,8 +78,9 @@ test('access through nested groups is found, and groups inside each other do not
   }, [db]);
   const [holding] = audit.byIdentity.get('c0:anna')!;
   assert.deepEqual(holding!.via.map((i) => i.name), ['Team', 'All']);
-  assert.deepEqual(audit.byGrant.get(holding!.grant.id)!.map((h) => h.holder.name), ['All', 'Anna', 'Team']);
-  assert.deepEqual(audit.around('c0:db'), ['c0:db', 'c0:shop', 'c0:account']);
+  const { direct, members } = audit.byGrant.get(holding!.grant.id)!;
+  assert.deepEqual([direct, ...members].map((h) => h.holder.name), ['All', 'Anna', 'Team']);
+  assert.deepEqual(audit.selfAndSurroundings('c0:db'), ['c0:db', 'c0:shop', 'c0:account']);
 });
 
 test('one person in two systems is one identity, matched by e-mail address', () => {

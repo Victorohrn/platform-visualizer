@@ -186,7 +186,6 @@ export interface AzureAccess {
   directoryAssignments: DirectoryAssignment[];
   directoryRoles: DirectoryRole[];
   people: DirectoryObject[];
-  /** Everyone in a group, also through groups inside it, by the id of the group. */
   members: Map<string, DirectoryObject[]>;
 }
 
@@ -195,15 +194,14 @@ const GIVES_ACCESS = ['roleAssignments', 'roleAssignmentScheduleRequests', 'role
 const HARMLESS = ['*/read', 'Microsoft.Support/*', 'Microsoft.Insights/alertRules/*', 'Microsoft.Resources/deployments/*', 'Microsoft.Resources/subscriptions/resourceGroups/deployments/*', 'Microsoft.ResourceHealth/*', 'Microsoft.RecoveryServices/vaults/monitoring*', 'Microsoft.Cdn/operationResults/*'];
 const LOOKS = /\/((get|list|read|query|search|find|fetch|check|validate|evaluate|export|download|usages|logstream)[^/]*|sharedKeys|generateUserDelegationKey|backup(Status|CrrJobs?|JobsExport|ValidateFeatures)|carbonEmissionReports|beginGetAccess|[^/]*(Requirements|Read|Downloads|Viewer))\/action$/i;
 const HANDS_OUT_SECRETS = /^(?!Microsoft\.HybridConnectivity\/).*\/((list|get|read|fetch|retrieve|shared)[^/]*(keys?|secrets?|credentials?|kubeconfig|connectionStrings?|callbackUrl|sas|tokens?)|config\/list|publishxml)\/action$/i;
-/** What a role with a wildcard is tried against. */
-const SECRETS = ['Storage/storageAccounts/listKeys', 'Web/sites/config/list', 'App/containerApps/listSecrets', 'DocumentDB/databaseAccounts/listKeys', 'Cache/redis/listKeys', 'ServiceBus/namespaces/authorizationRules/listKeys', 'EventHub/namespaces/authorizationRules/listKeys', 'ContainerRegistry/registries/listCredentials', 'ContainerService/managedClusters/listClusterAdminCredential', 'CognitiveServices/accounts/listKeys', 'Search/searchServices/listAdminKeys', 'AppConfiguration/configurationStores/listKeys', 'Automation/automationAccounts/listKeys', 'OperationalInsights/workspaces/sharedKeys', 'MachineLearningServices/workspaces/listKeys', 'ApiManagement/service/subscriptions/listSecrets'].map((operation) => `Microsoft.${operation}/action`);
+const SAMPLE_SECRET_ACTIONS = ['Storage/storageAccounts/listKeys', 'Web/sites/config/list', 'App/containerApps/listSecrets', 'DocumentDB/databaseAccounts/listKeys', 'Cache/redis/listKeys', 'ServiceBus/namespaces/authorizationRules/listKeys', 'EventHub/namespaces/authorizationRules/listKeys', 'ContainerRegistry/registries/listCredentials', 'ContainerService/managedClusters/listClusterAdminCredential', 'CognitiveServices/accounts/listKeys', 'Search/searchServices/listAdminKeys', 'AppConfiguration/configurationStores/listKeys', 'Automation/automationAccounts/listKeys', 'OperationalInsights/workspaces/sharedKeys', 'MachineLearningServices/workspaces/listKeys', 'ApiManagement/service/subscriptions/listSecrets'].map((operation) => `Microsoft.${operation}/action`);
 const DATA_SECRETS = ['Microsoft.KeyVault/vaults/secrets/getSecret/action', 'Microsoft.ContainerService/managedClusters/secrets/read', 'Microsoft.Kubernetes/connectedClusters/secrets/read'];
 
 /** The examples of Resource Graph spell these both "Actions" and "actions". */
 const operations = (permissions: Permissions, name: string): string[] => Object.entries(permissions).find(([k]) => key(k) === name)?.[1] ?? [];
 
 export function azureRole(permissions: Permissions[]): Allows | undefined {
-  const control = permissions.map((p) => ({ allowed: operations(p, 'actions'), denied: operations(p, 'notactions'), secrets: SECRETS }));
+  const control = permissions.map((p) => ({ allowed: operations(p, 'actions'), denied: operations(p, 'notactions'), secrets: SAMPLE_SECRET_ACTIONS }));
   const data = permissions.map((p) => ({ allowed: operations(p, 'dataactions'), denied: operations(p, 'notdataactions'), secrets: DATA_SECRETS }));
   if ([...control, ...data].every((c) => c.allowed.length === 0)) return undefined;
   const matches = (patterns: string[], operation: string) => patterns.some((p) => globMatches(p, operation));
@@ -248,7 +246,6 @@ const managementGroup = (name: string) => `/providers/microsoft.management/manag
 const IDENTITIES: Record<string, IdentityKind> = { user: 'user', group: 'group', foreigngroup: 'outside' };
 const kindOf = (type: string): IdentityKind => IDENTITIES[key(type).replace('#microsoft.graph.', '')] ?? 'service';
 const lastOf = (id: string) => id.split('/').at(-1)!;
-/** "networkSecurityGroups" to "Network security group" */
 const words = (type: string) => {
   const one = type.replace(/([a-z])(?=[A-Z])/g, '$1 ').toLowerCase().replace(/ies$/, 'y').replace(/(?<=ss)es$|(?<!s)s$/, '');
   return one[0]!.toUpperCase() + one.slice(1);
@@ -394,7 +391,6 @@ async function everyPage<T>(url: string, token: string, signal: AbortSignal): Pr
   return found;
 }
 
-/** Leaves out what cannot be read, and says so once for all of it. */
 async function readEach<T, R>({ signal, warn }: CollectContext, items: T[], what: (failed: T[]) => string, read: (item: T) => Promise<R>): Promise<Map<T, R>> {
   const found = new Map<T, R>();
   const failed: T[] = [];
