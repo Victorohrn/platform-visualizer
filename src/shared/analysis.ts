@@ -1,9 +1,7 @@
 import type { Link } from './model.ts';
 
 export interface GraphIndex {
-  /** Links leaving an entity: what it depends on. */
   dependencies: Map<string, Link[]>;
-  /** Links entering an entity: what depends on it. */
   dependents: Map<string, Link[]>;
 }
 
@@ -25,7 +23,6 @@ function push<K, V>(map: Map<K, V[]>, key: K, value: V) {
 
 export type Direction = 'dependencies' | 'dependents';
 
-/** Everything reachable from `start` in one direction, with its distance in hops. Excludes `start`. */
 export function trace(index: GraphIndex, start: string, direction: Direction): Map<string, number> {
   const depth = new Map<string, number>([[start, 0]]);
   const queue = [start];
@@ -42,21 +39,8 @@ export function trace(index: GraphIndex, start: string, direction: Direction): M
   return depth;
 }
 
-/** down: cannot work. at_risk: lost redundancy, or lost something it was merely seen talking to. */
 export type Impact = 'down' | 'at_risk';
 
-/**
- * What happens to everything else when `failed` goes away.
- *
- * - A required dependency that is down takes its dependent down.
- * - Redundant links form groups (replicas, load balancer targets, multiple network
- *   attachments): the dependent goes down only when the whole group is down. Members that were
- *   down before the failure do not help.
- * - A connection that was only observed does not prove the dependent cannot live without it,
- *   so it never does more than put the dependent at risk.
- *
- * Impact only ever worsens, so revisiting dependents until nothing changes terminates.
- */
 export function simulateFailure(index: GraphIndex, failed: string, alreadyDown: ReadonlySet<string>): Map<string, Impact> {
   const impact = new Map<string, Impact>([[failed, 'down']]);
   const queue = [failed];

@@ -8,7 +8,6 @@ import { classify, inRange, isHostAlias, normalizeAddress } from './net.ts';
 export interface Source {
   connectorId: string;
   snapshot: Snapshot;
-  /** The source has stopped answering since. */
   stale?: boolean;
 }
 
@@ -25,19 +24,14 @@ interface Listener {
   address?: string;
 }
 
-/** Relations that say where something lives, used to tell which host "localhost" means. */
 const LIVES_IN: ReadonlySet<Relation> = new Set(['runs_on', 'part_of']);
-/** Different ways of saying "talks to". One pair of entities gets one such link. */
 const TALKS_TO: Relation[] = ['routes_to', 'depends_on', 'connects_to'];
 
-/** Something has either none of these or its own. Two different values mean two different things. */
 const EXCLUSIVE_KEYS = ['machine-id:', 'uuid:', 'mac:', 'gcp:'];
-/** Copied along when a machine is cloned, so everything else is looked at first. */
 const CLONED_KEY = 'machine-id:';
 
 const INTERNET = 'internet';
 
-/** Merges the snapshots of all connectors into one graph. */
 export function resolveTopology(sources: Source[]): Topology {
   return new Resolver(sources).run();
 }
@@ -72,8 +66,6 @@ class Resolver {
     this.indexPlaces();
     this.indexAddresses();
 
-    // Links that start at an address are what a server saw arriving. They only add something
-    // when the other end did not already report the connection itself, so they go last.
     const arriving: [Source, FoundLink][] = [];
     for (const source of this.sources) {
       for (const link of source.snapshot.links) {
@@ -85,8 +77,6 @@ class Resolver {
 
     return { entities: [...this.mergedEntities(), ...this.inferred.values()], links: [...this.links.values()] };
   }
-
-  // ---- identity -------------------------------------------------------------------------------
 
   private loadMembers() {
     for (const { connectorId, snapshot, stale = false } of this.sources) {
@@ -111,7 +101,6 @@ class Resolver {
     return this.members.has(ref) ? this.root(ref) : undefined;
   }
 
-  /** The first member loaded stays the root, which keeps ids stable as connectors are added. */
   private union(a: string, b: string) {
     const [first, second] = [this.root(a), this.root(b)].sort((x, y) => this.members.get(x)!.order - this.members.get(y)!.order);
     if (first === second) return;
@@ -125,7 +114,6 @@ class Resolver {
     const cloned = (key: string) => Number(key.startsWith(CLONED_KEY));
     for (const [, refs] of [...holders].sort(([a], [b]) => cloned(a) - cloned(b))) {
       const roots = unique([...refs].map((ref) => this.root(ref)));
-      // A key that different things turn out to share says nothing about any of its holders.
       if (roots.some((a, i) => roots.slice(i + 1).some((b) => this.contradict(a, b)))) continue;
       for (const root of roots) this.union(roots[0]!, root);
     }
@@ -155,13 +143,11 @@ class Resolver {
     }
   }
 
-  /** What is on a network, including the gateways it routes to. */
   private *onNetworks(): Generator<[ref: string, network: string]> {
     yield* this.idLinks('attached_to');
     for (const [from, to] of this.idLinks('routes_to')) if (layerOf(this.members.get(from)!.found.kind) === 'network') yield [to, from];
   }
 
-  /** On one network an address belongs to one machine. */
   private mergeNeighbours() {
     const slots = new Map<string, string>();
     for (const [ref, network] of [...this.onNetworks()].sort(([a], [b]) => this.placeholderLast(a, b))) {
@@ -199,7 +185,6 @@ class Resolver {
     return Number(this.members.get(a)!.found.placeholder ?? false) - Number(this.members.get(b)!.found.placeholder ?? false);
   }
 
-  /** Every entity with its reports, the most specific one first. */
   private groupMembers() {
     for (const member of this.members.values()) {
       const root = this.root(member.ref);
@@ -207,7 +192,7 @@ class Resolver {
       if (members) members.push(member);
       else this.merged.set(root, [member]);
     }
-    for (const members of this.merged.values()) members.sort((a, b) => rankOf(b.found) - rankOf(a.found));
+    for (const members of this.merged.values()) members.sort((a, b) => specificityOf(b.found) - specificityOf(a.found));
   }
 
   private kindOf(root: string): Kind {
@@ -225,15 +210,12 @@ class Resolver {
     }
   }
 
-  // ---- places and addresses -------------------------------------------------------------------
-
   private indexPlaces() {
     for (const [from, to] of this.idLinks(...LIVES_IN)) add(this.livesIn, this.root(from), this.root(to));
     for (const [ref, network] of this.onNetworks()) add(this.networksOf, this.root(ref), this.root(network));
     for (const [from, to] of this.idLinks('routes_to')) if (layerOf(this.kindOf(this.root(from))) === 'network') this.gateways.add(this.root(to));
   }
 
-  /** The entity itself plus everything it lives in, nearest first. */
   private homesOf(root: string): Set<string> {
     const known = this.homes.get(root);
     if (known) return known;
@@ -265,13 +247,11 @@ class Resolver {
     }
   }
 
-  /** What answers at `address:port`, as seen from `viewer`. More than one when the address has several owners. */
   private answering(viewer: string | undefined, address: string, port: number | undefined): string[] {
     const hosts = this.hostsAt(viewer, address);
     if (port === undefined) return hosts;
     const programs = hosts.map((host) => this.listenerAt(host, port, address));
     const answered = programs.filter((p) => p !== undefined);
-    // When the port is only open on some of them, those are the ones meant.
     return unique(answered.length > 0 ? answered : hosts);
   }
 
@@ -298,15 +278,13 @@ class Resolver {
     return records.length > 0 ? records : candidates;
   }
 
-  /** The same private address exists in many places. Only believes one that `viewer` can mean. */
   private withinReach(viewer: string | undefined, address: string, candidates: string[]): string[] {
     const around = this.networksAround(viewer);
     const on = (candidate: string) => [...(this.networksOf.get(candidate) ?? [])];
     const neighbours = candidates.filter((c) => on(c).some((n) => around.includes(n)));
     if (neighbours.length > 0) return neighbours.length === 1 ? neighbours : [];
     const local = around.filter((n) => this.covers(n, address));
-    // An address in the range of an own network is on that network, so it is not on a different one.
-    const possible = candidates.filter((c) => !on(c).some((n) => this.covers(n, address) && local.some((l) => this.differ(l, n))));
+    const possible = candidates.filter((c) => !on(c).some((n) => this.covers(n, address) && local.some((l) => this.knownSeparate(l, n))));
     return possible.length === 1 ? possible : [];
   }
 
@@ -318,13 +296,10 @@ class Resolver {
     return this.merged.get(network)!.some((m) => m.found.cidr !== undefined && inRange(address, m.found.cidr));
   }
 
-  /** Whether two networks are known to be separate, rather than two reports nobody could match up. */
-  private differ(a: string, b: string): boolean {
+  private knownSeparate(a: string, b: string): boolean {
     const located = (n: string) => [...this.keysOf.get(n)!].some((k) => k.startsWith('lan:'));
     return (located(a) && located(b)) || this.merged.get(a)!.some((m) => this.merged.get(b)!.some((o) => o.connectorId === m.connectorId));
   }
-
-  // ---- links ----------------------------------------------------------------------------------
 
   private endpoints(source: Source, target: Target, viewer: string | undefined, link: FoundLink): string[] {
     if (typeof target === 'string') return [this.lookup(source.connectorId, target) ?? []].flat();
@@ -375,7 +350,6 @@ class Resolver {
     if (!known) {
       this.links.set(id, {
         id, from, to, relation: link.relation, evidence,
-        // Losing one of several networks leaves the others, so attachments always back each other up.
         redundant: link.redundant ?? link.relation === 'attached_to',
         detail: link.detail,
         sources: [connectorId],
@@ -396,8 +370,6 @@ class Resolver {
     }
   }
 
-  // ---- entities ------------------------------------------------------------------------------
-
   private infer(entity: Pick<Entity, 'id' | 'kind' | 'name'> & Partial<Entity>): string {
     if (!this.inferred.has(entity.id)) {
       this.inferred.set(entity.id, { status: 'unknown', addresses: [], ports: [], attributes: {}, sources: [], ...entity });
@@ -405,7 +377,6 @@ class Resolver {
     return entity.id;
   }
 
-  /** A private address is a different host on every network that has it in its range. */
   private unknownHost(viewer: string | undefined, address: string, port?: number): string {
     const network = classify(address) === 'private' ? this.networksAround(viewer).find((n) => this.covers(n, address)) : undefined;
     return this.externalHost(address, port, network && `external:${address}@${network}`);
@@ -434,17 +405,17 @@ class Resolver {
 
   private *mergedEntities(): Generator<Entity> {
     for (const [id, members] of this.merged) {
-      const ranked = members.map((m) => m.found);
-      const best = ranked[0]!;
+      const reports = members.map((m) => m.found);
+      const best = reports[0]!;
       yield {
         id,
         kind: best.kind,
         name: best.name,
-        group: ranked.find((f) => f.group)?.group,
+        group: reports.find((f) => f.group)?.group,
         status: statusOf(members),
-        addresses: unique(ranked.flatMap((f) => f.addresses ?? []).map(normalizeAddress)),
-        ports: unique(ranked.flatMap((f) => f.listens ?? []).map((l) => l.port)).sort((a, b) => a - b).map(String),
-        attributes: Object.assign({}, ...ranked.toReversed().map((f) => f.attributes ?? {})),
+        addresses: unique(reports.flatMap((f) => f.addresses ?? []).map(normalizeAddress)),
+        ports: unique(reports.flatMap((f) => f.listens ?? []).map((l) => l.port)).sort((a, b) => a - b).map(String),
+        attributes: Object.assign({}, ...reports.toReversed().map((f) => f.attributes ?? {})),
         sources: unique(members.toSorted((a, b) => a.order - b.order).map((m) => m.connectorId)),
       };
     }
@@ -452,9 +423,8 @@ class Resolver {
 }
 
 const refOf = (connectorId: string, id: string) => `${connectorId}:${id}`;
-const rankOf = (found: FoundEntity) => (found.placeholder ? -1 : KINDS[found.kind].rank);
+const specificityOf = (found: FoundEntity) => (found.placeholder ? -1 : KINDS[found.kind].specificity);
 
-/** One report of trouble outweighs the rest: a VM can be powered on while its cluster has lost it. */
 function statusOf(members: Member[]): Status {
   const reports = members.filter((m) => !m.stale).map((m) => m.found.status);
   return reports.includes('down') ? 'down' : reports.includes('up') ? 'up' : 'unknown';

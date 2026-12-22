@@ -3,7 +3,6 @@ import { classify, ipv4Cidr, listenAddress, macKey, normalizeAddress, splitHostP
 import { run, sshArgs } from '../io.ts';
 import { facts, text, type ConnectorDefinition, type FoundEntity, type FoundLink, type Snapshot } from './contract.ts';
 
-/** Read-only. Every section may come back empty when a tool is missing or access is denied. */
 const script = (sudo: string) => `
 export LC_ALL=C PATH="$PATH:/usr/sbin:/sbin:/usr/local/bin"
 s() { printf '\\n@@%s\\n' "$1"; }
@@ -39,7 +38,6 @@ const WELL_KNOWN: Record<number, string> = {
   9200: 'Elasticsearch', 10250: 'kubelet', 5355: 'LLMNR', 11211: 'Memcached', 27017: 'MongoDB',
 };
 
-/** Interfaces that container engines and hypervisors create, which say nothing about the outside network. */
 const VIRTUAL_INTERFACE = /^(lo|docker\d|br-[0-9a-f]{12}|veth|cni|flannel|cali|virbr|vnet|tap|fwbr|fwpr|fwln|kube-|podman)/;
 
 const HOST = 'host';
@@ -109,8 +107,6 @@ export function parseLinux(output: string, options: { neighbours: boolean; inter
       if (!entities.some((e) => e.id === id)) {
         entities.push({
           id, kind: 'network', name: cidr, cidr, status: 'up',
-          // Its gateway tells one site's 192.168.1.0/24 from another's. Any machine seen on it can match
-          // up two reports of it.
           keys: [
             ...(routed ? macKey(gatewayMac).map((mac) => `lan:${cidr}@${mac}`) : []),
             ...[ownMac, ...neighbours.filter((n) => n.dev === ifname && ipv4Cidr(n.dst, prefixlen) === cidr).map((n) => n.lladdr)].flatMap(macKey).map((mac) => `lan-member:${cidr}@${mac}`),
@@ -138,8 +134,6 @@ export function parseLinux(output: string, options: { neighbours: boolean; inter
       }
     }
   }
-
-  // ---- programs and their connections ---------------------------------------------------------
 
   const programs = new Map<number, { id: string; name: string; container?: string; unit?: string }>();
   for (const line of read('ps').split('\n')) {

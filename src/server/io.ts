@@ -6,7 +6,6 @@ import { parseJson } from './parse.ts';
 export interface RequestOptions {
   method?: string;
   headers?: Record<string, string>;
-  /** Objects are sent as JSON, URLSearchParams as a form, strings as they are. */
   body?: unknown;
   signal?: AbortSignal;
   socketPath?: string;
@@ -89,7 +88,6 @@ function explain(body: Buffer): string {
     const message = json.message ?? json.error?.message ?? json.error_description ?? json.errors?.[0]?.message ?? json.error;
     if (typeof message === 'string') return `: ${message.slice(0, 300)}`;
   } catch {
-    // Not JSON, so show it as it is.
   }
   return `: ${text.slice(0, 300)}`;
 }
@@ -99,7 +97,6 @@ export async function requestJson<T>(url: string | URL, options?: RequestOptions
   return parseJson(`The answer from ${new URL(url).host}`, body.toString('utf8'));
 }
 
-/** Runs a program and resolves with its output. Never goes through a shell. */
 export function run(
   command: string,
   args: string[],

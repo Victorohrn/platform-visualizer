@@ -21,11 +21,6 @@ export interface Layout {
   bands: LayerBand[];
 }
 
-/**
- * Stacks the layers: applications on top, the servers they run on below, then networks. Inside a
- * layer, an entity sits to the left of whatever it depends on. All layers share one grid, so the
- * gutters line up and links can run through them without passing behind a card.
- */
 export function layOut(entities: Entity[], links: Link[]): Layout {
   const layers = new Map<Layer, Entity[]>(LAYERS.map((layer) => [layer, []]));
   for (const entity of entities) layers.get(layerOf(entity.kind))!.push(entity);
@@ -45,7 +40,6 @@ export function layOut(entities: Entity[], links: Link[]): Layout {
   }
   reduceCrossings(stacked.flatMap((s) => s.ranks), visible);
 
-  // A row is about four times wider than it is high, so this keeps the map near the shape of a screen.
   const columns = Math.max(MIN_COLUMNS, Math.ceil(Math.sqrt(entities.length / 2.5)), ...stacked.map((s) => s.ranks.length));
   const positions = new Map<string, { x: number; y: number }>();
   const bands: LayerBand[] = [];
@@ -67,17 +61,12 @@ export function layOut(entities: Entity[], links: Link[]): Layout {
   return { positions, bands };
 }
 
-/** Spreads links over parallel lanes so that unrelated ones do not lie on top of each other. */
 function lane(id: string, lanes: number): number {
   let hash = 0;
   for (let i = 0; i < id.length; i++) hash = (hash * 31 + id.charCodeAt(i)) | 0;
   return Math.abs(hash) % lanes;
 }
 
-/**
- * Right out of the source, through the gutter to the gap above the target's row, along that gap,
- * and into the target from the left. Links to the same target share their last stretch.
- */
 export function routeLink(from: string, to: string, sourceX: number, sourceY: number, targetX: number, targetY: number): string {
   const out = sourceX + 8 + lane(from, 6) * 4;
   const into = targetX - 8 - lane(to, 5) * 4;
@@ -105,7 +94,6 @@ function rounded(points: [number, number][]): string {
   return `${path}L${x},${y}`;
 }
 
-/** Longest chain of dependencies below each entity. Links that would close a cycle are ignored. */
 function dependencyHeights(ids: string[], links: Link[]): Map<string, number> {
   const next = new Map<string, string[]>(ids.map((id) => [id, []]));
   for (const link of links) next.get(link.from)!.push(link.to);
@@ -132,7 +120,6 @@ function dependencyHeights(ids: string[], links: Link[]): Map<string, number> {
   return heights;
 }
 
-/** Repeatedly moves every entity next to the average position of what it is linked to. */
 function reduceCrossings(columns: string[][], links: Link[]) {
   const neighbours = new Map<string, string[]>();
   for (const { from, to } of links) {

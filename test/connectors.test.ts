@@ -103,7 +103,6 @@ LISTEN 0 4096 0.0.0.0:5432 0.0.0.0:*
   });
 });
 
-/** The answer of one machine to the collection script. */
 const linuxHost = (name: string, sections: { mac: string; ip: string; prefix?: number; gateway?: [ip: string, mac: string]; neighbours?: [ip: string, mac: string][]; listen?: string[]; established?: string[]; ps?: string[] }) =>
   parseLinux(`
 @@hostname

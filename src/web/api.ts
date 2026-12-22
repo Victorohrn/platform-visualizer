@@ -35,14 +35,12 @@ export interface Platform {
   connectors: ConnectorInfo[];
 }
 
-/** Current state of the server, refreshed whenever it says something changed. */
 export function usePlatform(): { platform: Platform | undefined; offline: boolean } {
   const [platform, setPlatform] = useState<Platform>();
   const [offline, setOffline] = useState(false);
 
   const load = useCallback(async () => {
     const [topology, connectors] = await Promise.all([call<Topology>('/topology'), call<ConnectorInfo[]>('/connectors')]);
-    // Most changes are only a connector starting or finishing. Keeping the same object avoids a new layout.
     setPlatform((old) => ({ topology: old && JSON.stringify(old.topology) === JSON.stringify(topology) ? old.topology : topology, connectors }));
     setOffline(false);
   }, []);

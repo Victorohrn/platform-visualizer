@@ -48,7 +48,6 @@ export const unifi: ConnectorDefinition = {
       const id = deviceId(device.mac)!;
       entities.push({
         id, kind: DEVICE_KIND[device.type] ?? 'switch', name: device.name ?? device.model, status: device.state === 1 ? 'up' : 'down', keys: macKey(device.mac),
-        // A gateway's own address is its public one, which it shares with everything behind it.
         addresses: device.ip ? [device.ip] : [], attributes: facts({ Model: device.model, Firmware: device.version, MAC: normalizeMac(device.mac) }),
       });
       const uplink = deviceId(device.uplink?.uplink_mac);

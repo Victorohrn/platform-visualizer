@@ -19,11 +19,8 @@ type LinkEdge = Edge<{ link: Link; tone: Tone }, 'link'>;
 
 const LAYER_NAMES: Record<Layer, string> = { application: 'Applications', server: 'Servers', network: 'Networks', external: 'Outside' };
 
-/** Below this, names on the cards are too small to read. */
 const READABLE_ZOOM = 0.6;
-/** Room above a row for the name of its layer. */
 const HEADING = 64;
-/** Kept free at the bottom for the zoom buttons. */
 const CONTROLS = 48;
 
 const HANDLES = [
@@ -129,7 +126,6 @@ function MapView({ entities, links, highlight, onSelect }: Props) {
 
   const map = useRef<HTMLDivElement>(null);
 
-  /** Centres what `ids` cover, unless that would make it too small to read. */
   const frame = (ids: Iterable<string>): boolean => {
     const pane = map.current?.getBoundingClientRect();
     const points = [...ids].flatMap((id) => layout.positions.get(id) ?? []);
@@ -167,14 +163,10 @@ function MapView({ entities, links, highlight, onSelect }: Props) {
   const shape = [...layout.positions.keys()].join('\n');
   useEffect(() => {
     if (frame(layout.positions.keys())) return;
-    // Too much for one screen. Stay with the selection, or start at the top left.
     if (selected) centre(selected);
     else void flow.setViewport({ x: GUTTER * READABLE_ZOOM, y: HEADING * READABLE_ZOOM, zoom: READABLE_ZOOM });
-    // Runs when other things are shown, not when they only changed.
   }, [flow, shape]);
 
-  // Opening the panel narrows the map, so frame everything the selection concerns. After that, a
-  // new selection only moves the map when it would otherwise be out of sight.
   const previous = useRef<string>(undefined);
   useEffect(() => {
     const opening = previous.current === undefined;

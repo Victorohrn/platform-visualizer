@@ -26,7 +26,6 @@ const within = (list: BlockList, ip: string) => list.check(ip, isIPv4(ip) ? 'ipv
 
 export type AddressClass = 'loopback' | 'meaningless' | 'private' | 'tailnet' | 'public' | 'hostname';
 
-/** `private` addresses can repeat between sites. All other usable classes identify one place. */
 export function classify(address: string): AddressClass {
   if (!isIP(address)) return address === 'localhost' ? 'loopback' : 'hostname';
   if (within(loopback, address)) return 'loopback';
@@ -36,7 +35,6 @@ export function classify(address: string): AddressClass {
   return 'public';
 }
 
-/** Lowercase, without brackets, zone index, trailing dot or IPv4-mapped prefix. */
 export function normalizeAddress(address: string): string {
   return address
     .trim()
@@ -47,7 +45,6 @@ export function normalizeAddress(address: string): string {
     .replace(/\.$/, '');
 }
 
-/** "00-0D-3A-01-02-03" and "000d3a010203" both become "00:0d:3a:01:02:03". */
 export function normalizeMac(mac: string | undefined): string | undefined {
   const hex = mac?.toLowerCase().replace(/[^0-9a-f]/g, '');
   return hex?.length === 12 && !/^0+$/.test(hex) ? hex.match(/../g)!.join(':') : undefined;
@@ -56,7 +53,6 @@ export function normalizeMac(mac: string | undefined): string | undefined {
 /** Addresses of router groups (VRRP, CARP, HSRP, GLBP) and the one Azure answers every ARP request with. */
 const SHARED_MAC = /^(00:00:5e:00:0[12]|00:00:0c:07:ac|00:00:0c:9f:f|00:07:b4|12:34:56:78:9a:bc)/;
 
-/** Empty for a MAC that does not identify one machine. */
 export const macKey = (mac: string | undefined): string[] => {
   const normalized = normalizeMac(mac);
   return normalized && !SHARED_MAC.test(normalized) ? [`mac:${normalized}`] : [];
@@ -73,7 +69,6 @@ export function uuidKey(uuid: string | undefined): string[] {
   return [`uuid:${value < swapped ? value : swapped}`];
 }
 
-/** Network address of an IPv4 host address, or undefined for host routes and IPv6. */
 export function ipv4Cidr(address: string, prefix: number): string | undefined {
   if (!isIPv4(address) || prefix < 1 || prefix > 30) return undefined;
   const value = address.split('.').reduce((sum, part) => sum * 256 + Number(part), 0);
@@ -88,17 +83,14 @@ export function inRange(address: string, cidr: string): boolean {
   return ipv4Cidr(address, prefix) === cidr;
 }
 
-/** Names that containers use for the machine they run on. */
 const HOST_ALIASES = new Set(['host.docker.internal', 'gateway.docker.internal', 'host.containers.internal']);
 export const isHostAlias = (address: string) => HOST_ALIASES.has(address);
 
-/** The address a program listens on, or `undefined` for all of them. */
 export function listenAddress(address: string): string | undefined {
   const normalized = normalizeAddress(address);
   return ['', '*', '0.0.0.0', '::'].includes(normalized) ? undefined : normalized;
 }
 
-/** Splits "10.0.0.1:443", "[::1]:443", "*:443" and "127.0.0.53%lo:53". */
 export function splitHostPort(value: string): { address: string; port: number } | undefined {
   const at = value.lastIndexOf(':');
   const port = Number(value.slice(at + 1));
@@ -113,22 +105,16 @@ const DEFAULT_PORTS: Record<string, number> = {
 };
 
 const SETTING_NAME = /(^|_)(host|hostname|addr|address|server|servers|endpoint|url|uri|dsn|broker|brokers)$/i;
-/** Settings that tell a program where it is reached itself, or who may call it. */
 const OWN_ADDRESS = /^((app|site|public|external|base|root|canonical|nextauth|virtual|letsencrypt)_(url|uri|host|hostname|domain|address)|host|hostname)$|_root_url$|(^|_)(origins?|allowed_hosts|server_name)$/i;
 const HOST_VALUE = /^([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::(\d{1,5}))?$/i;
 const URL_START = /\b([a-z][a-z0-9]*)(?:\+[a-z0-9]+)?:\/\//gi;
 
-/**
- * The "host:port,host:port" part of what follows "scheme://". People paste passwords with "/", "#"
- * or "@" in them unescaped, so for anything but a web address the last "@" ends the credentials.
- */
 function authorityOf(scheme: string, rest: string): string {
   const address = rest.replace(/\?[\w.-]+=.*$/s, '');
   const upTo = (value: string) => value.split(/[/?#;]/, 1)[0]!;
   const at = address.lastIndexOf('@');
   if (/^(https?|wss?)$/i.test(scheme) && at >= 0) {
     const start = upTo(address);
-    // "@" further on is part of a path, unless the first part is not a host either.
     if (at >= start.length) return /^[^:@]+(:\d+)?$/.test(start) ? start : '';
   }
   return upTo(address.slice(at + 1));
@@ -149,14 +135,9 @@ export interface ConfiguredHost {
   variable: string;
   address: string;
   port?: number;
-  /** Names the set when one setting lists several hosts, which are then members of one cluster. */
   redundant?: string;
 }
 
-/**
- * Finds the hosts an environment points at. Only the host and port leave this function, so
- * credentials inside connection strings never reach a snapshot.
- */
 export function hostsInEnvironment(env: Iterable<[name: string, value: string]>): ConfiguredHost[] {
   const settings = new Map(env);
   return [...settings].flatMap(([variable, value]) => {

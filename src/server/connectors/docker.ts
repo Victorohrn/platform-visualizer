@@ -28,7 +28,6 @@ interface Network { Id: string; Name: string; Driver: string; Internal: boolean;
 
 type Api = <T>(path: string, options?: RequestOptions) => Promise<T>;
 
-/** A container's published ports live on the host, the exposed ones on its own addresses. */
 function listens(container: Inspect): FoundEntity['listens'] {
   const found = new Map<string, { port: number; on?: string; address?: string }>();
   for (const [spec, bindings] of Object.entries(container.NetworkSettings.Ports ?? {})) {
@@ -102,7 +101,6 @@ async function collectDocker(context: CollectContext, call: (path: string, optio
   }
   const drawn = new Set(entities.map((e) => e.id));
 
-  /** Names a container answers to on one network. */
   const names = (c: Inspect, network: string) => {
     const attachment = c.NetworkSettings.Networks?.[network];
     return [nameOf(c), ...(attachment?.Aliases ?? []), ...(attachment?.DNSNames ?? [])].map((n) => n.toLowerCase());
@@ -143,11 +141,9 @@ async function collectDocker(context: CollectContext, call: (path: string, optio
       for (const { Id } of replicas) links.push({ from: container.Id, to: Id, relation: 'depends_on', redundant: replicas.length > 1 ? service : undefined, detail: 'compose depends_on' });
     }
 
-    // What the image brings along says how it was built, such as where Redis was downloaded from.
     const env = (container.Config.Env ?? []).filter((e) => !imageEnv.get(container.Image)?.has(e)).map((e): [string, string] => [e.slice(0, e.indexOf('=')), e.slice(e.indexOf('=') + 1)]);
     for (const { variable, address, port, redundant } of hostsInEnvironment(env)) {
       const targets = serving.filter((other) => other !== container && attachments.some(([network]) => other.NetworkSettings.Networks?.[network] && names(other, network).includes(address)));
-      // A bare word that no container answers to is a setting like SERVER=production, not a host.
       if (targets.length === 0 && classify(address) === 'hostname' && !address.includes('.')) continue;
       for (const to of targets.length > 0 ? targets.map((t) => t.Id) : [{ address, port }]) {
         links.push({ from: container.Id, to, relation: 'connects_to', evidence: 'configured', redundant: redundant ?? (targets.length > 1 ? address : undefined), detail: variable });
@@ -161,7 +157,6 @@ async function collectDocker(context: CollectContext, call: (path: string, optio
     await mapLimit(running, 4, async (container) => {
       try {
         for (const peer of await connectionsOf(call, container.Id)) {
-          // Loopback is the container talking to itself.
           if (classify(peer.address) === 'loopback') continue;
           const isPublic = classify(peer.address) === 'public';
           links.push({ from: container.Id, to: peer, relation: 'connects_to', evidence: 'observed', detail: isPublic ? undefined : `port ${peer.port}` });
@@ -176,7 +171,6 @@ async function collectDocker(context: CollectContext, call: (path: string, optio
   return { entities, links };
 }
 
-/** Forwards the remote Docker socket to a temporary local one for the duration of `use`. */
 async function throughSsh<T>(destination: string, signal: AbortSignal, use: (socketPath: string) => Promise<T>): Promise<T> {
   const directory = await mkdtemp(join(tmpdir(), 'platform-visualizer-'));
   const socketPath = join(directory, 'docker.sock');

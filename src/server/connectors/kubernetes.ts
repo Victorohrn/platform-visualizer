@@ -48,7 +48,6 @@ export async function readKubeconfig(source: string, contextName: string, baseDi
   let key = await pem(user, 'client-key');
   let token: string | undefined = user.token ?? (user.tokenFile ? (await readFile(resolve(baseDirectory, user.tokenFile), 'utf8')).trim() : undefined);
   if (user.exec) {
-    // The standard way EKS, AKS and GKE hand out short-lived credentials.
     const env = Object.fromEntries((user.exec.env ?? []).map((e: { name: string; value: string }) => [e.name, e.value]));
     const execInfo = JSON.stringify({ apiVersion: user.exec.apiVersion, kind: 'ExecCredential', spec: { interactive: false } });
     const { status } = parseJson<{ status?: Record<string, string> }>(`The answer of "${user.exec.command}"`, await run(user.exec.command, user.exec.args ?? [], { signal, env: { ...env, KUBERNETES_EXEC_INFO: execInfo } }));
@@ -116,11 +115,9 @@ export const kubernetes: ConnectorDefinition = {
         addresses: status.addresses?.filter((a) => a.type !== 'Hostname').map((a) => a.address),
         attributes: facts({ 'Operating system': status.nodeInfo.osImage, Kubelet: status.nodeInfo.kubeletVersion, Architecture: status.nodeInfo.architecture }),
       });
-      // The cluster needs its nodes, not the other way around, and it survives losing one.
       links.push({ from: CLUSTER, to: `node:${metadata.name}`, relation: 'runs_on', redundant: true });
     }
 
-    // Pods come and go, so what gets drawn is the workload that owns them.
     const owners = new Map([...replicaSets, ...jobs].map((r) => [r.metadata.uid, r.metadata]));
     const workloads = new Map<string, { kind: string; name: string; namespace: string; pods: Pod[] }>();
     for (const pod of pods.filter(included)) {

@@ -11,7 +11,6 @@ type Handler = (request: { host: string; method: string; url: string; headers: h
 
 let handler: Handler = () => undefined;
 
-/** Sends every https request of the connectors to `handle`. `undefined` becomes a 404. */
 export async function serveHttps() {
   const server = http.createServer((request, response) => {
     let body = '';
@@ -41,7 +40,6 @@ export async function collect(connector: ConnectorDefinition, config: Config, ha
 
 export const resolveAll = (...snapshots: Snapshot[]) => resolveTopology(snapshots.map((snapshot, i) => ({ connectorId: `c${i}`, snapshot })));
 
-/** Links as "from relation to" using names, which is what the assertions are about. */
 export function sentences({ entities, links }: Topology): string[] {
   const names = new Map(entities.map((e) => [e.id, e.name]));
   return links.map((l) => `${names.get(l.from)} ${l.relation} ${names.get(l.to)}`).sort();

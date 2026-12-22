@@ -13,7 +13,6 @@ const EVIDENCE_WORDS: Record<Evidence, string> = {
   configured: 'found in configuration',
   observed: 'seen at the last sync',
 };
-/** The same relation read from the other end. */
 const REVERSED: Record<Relation, string> = {
   runs_on: 'runs on this', attached_to: 'attached to this', part_of: 'part of this', routes_to: 'routes to this', depends_on: 'depends on this', connects_to: 'connects to this',
 };

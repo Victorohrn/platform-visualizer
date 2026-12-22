@@ -1,42 +1,36 @@
-/** The vocabulary shared by connectors, the resolver and the UI. */
-
 export const LAYERS = ['application', 'server', 'network', 'external'] as const;
 export type Layer = (typeof LAYERS)[number];
 
-/**
- * `rank` decides which kind wins when several connectors describe the same thing:
- * Tailscale says "device", Proxmox says "vm", and "vm" is the more specific answer.
- */
 export const KINDS = {
-  dns_record: { layer: 'application', label: 'DNS record', rank: 5 },
-  load_balancer: { layer: 'application', label: 'Load balancer', rank: 5 },
-  ingress: { layer: 'application', label: 'Ingress', rank: 5 },
-  tunnel: { layer: 'application', label: 'Tunnel', rank: 5 },
-  service: { layer: 'application', label: 'Service', rank: 3 },
-  app: { layer: 'application', label: 'Application', rank: 6 },
-  workload: { layer: 'application', label: 'Workload', rank: 5 },
-  container: { layer: 'application', label: 'Container', rank: 5 },
-  function: { layer: 'application', label: 'Function', rank: 5 },
-  database: { layer: 'application', label: 'Database', rank: 6 },
-  storage: { layer: 'application', label: 'Storage', rank: 5 },
-  resource: { layer: 'application', label: 'Resource', rank: 1 },
-  process: { layer: 'application', label: 'Process', rank: 2 },
-  cluster: { layer: 'server', label: 'Cluster', rank: 6 },
-  hypervisor: { layer: 'server', label: 'Hypervisor', rank: 6 },
-  vm: { layer: 'server', label: 'Virtual machine', rank: 5 },
-  server: { layer: 'server', label: 'Server', rank: 4 },
-  device: { layer: 'server', label: 'Device', rank: 2 },
-  firewall: { layer: 'network', label: 'Firewall', rank: 5 },
-  router: { layer: 'network', label: 'Router', rank: 4 },
-  switch: { layer: 'network', label: 'Switch', rank: 5 },
-  access_point: { layer: 'network', label: 'Access point', rank: 5 },
-  vpn: { layer: 'network', label: 'VPN', rank: 5 },
-  subnet: { layer: 'network', label: 'Subnet', rank: 4 },
-  vpc: { layer: 'network', label: 'Virtual network', rank: 5 },
-  network: { layer: 'network', label: 'Network', rank: 2 },
-  external: { layer: 'external', label: 'External host', rank: 0 },
-  internet: { layer: 'external', label: 'Internet', rank: 0 },
-} as const satisfies Record<string, { layer: Layer; label: string; rank: number }>;
+  dns_record: { layer: 'application', label: 'DNS record', specificity: 5 },
+  load_balancer: { layer: 'application', label: 'Load balancer', specificity: 5 },
+  ingress: { layer: 'application', label: 'Ingress', specificity: 5 },
+  tunnel: { layer: 'application', label: 'Tunnel', specificity: 5 },
+  service: { layer: 'application', label: 'Service', specificity: 3 },
+  app: { layer: 'application', label: 'Application', specificity: 6 },
+  workload: { layer: 'application', label: 'Workload', specificity: 5 },
+  container: { layer: 'application', label: 'Container', specificity: 5 },
+  function: { layer: 'application', label: 'Function', specificity: 5 },
+  database: { layer: 'application', label: 'Database', specificity: 6 },
+  storage: { layer: 'application', label: 'Storage', specificity: 5 },
+  resource: { layer: 'application', label: 'Resource', specificity: 1 },
+  process: { layer: 'application', label: 'Process', specificity: 2 },
+  cluster: { layer: 'server', label: 'Cluster', specificity: 6 },
+  hypervisor: { layer: 'server', label: 'Hypervisor', specificity: 6 },
+  vm: { layer: 'server', label: 'Virtual machine', specificity: 5 },
+  server: { layer: 'server', label: 'Server', specificity: 4 },
+  device: { layer: 'server', label: 'Device', specificity: 2 },
+  firewall: { layer: 'network', label: 'Firewall', specificity: 5 },
+  router: { layer: 'network', label: 'Router', specificity: 4 },
+  switch: { layer: 'network', label: 'Switch', specificity: 5 },
+  access_point: { layer: 'network', label: 'Access point', specificity: 5 },
+  vpn: { layer: 'network', label: 'VPN', specificity: 5 },
+  subnet: { layer: 'network', label: 'Subnet', specificity: 4 },
+  vpc: { layer: 'network', label: 'Virtual network', specificity: 5 },
+  network: { layer: 'network', label: 'Network', specificity: 2 },
+  external: { layer: 'external', label: 'External host', specificity: 0 },
+  internet: { layer: 'external', label: 'Internet', specificity: 0 },
+} as const satisfies Record<string, { layer: Layer; label: string; specificity: number }>;
 export type Kind = keyof typeof KINDS;
 export const KIND_NAMES = Object.keys(KINDS) as [Kind, ...Kind[]];
 
@@ -70,13 +64,11 @@ export interface Entity {
   id: string;
   kind: Kind;
   name: string;
-  /** Compose project, namespace, resource group… */
   group?: string;
   status: Status;
   addresses: string[];
   ports: string[];
   attributes: Attributes;
-  /** Ids of the connectors that reported this entity. Empty for inferred ones. */
   sources: string[];
 }
 
@@ -86,10 +78,6 @@ export interface Link {
   to: string;
   relation: Relation;
   evidence: Evidence;
-  /**
-   * One of several interchangeable targets: losing one degrades, losing all breaks. Links with the
-   * same relation and the same value here back each other up. A name keeps several sets apart.
-   */
   redundant: boolean | string;
   detail?: string;
   sources: string[];
@@ -137,7 +125,6 @@ export interface ConnectorInfo {
   name: string;
   enabled: boolean;
   intervalMinutes: number;
-  /** Secret fields are never returned; `secretsSet` names the ones that have a value. */
   config: Record<string, string | boolean>;
   secretsSet: string[];
   state: SyncState;

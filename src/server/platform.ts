@@ -6,7 +6,6 @@ import type { ConnectorSettings, Store, StoredConnector } from './store.ts';
 
 const SYNC_TIMEOUT_MS = 5 * 60_000;
 const SCHEDULER_TICK_MS = 15_000;
-/** Something that is really running on this machine answers well within this. */
 const DETECT_TIMEOUT_MS = 800;
 
 export class InputError extends Error {}
@@ -16,9 +15,7 @@ interface Run {
   done: Promise<void>;
 }
 
-/** Runs connectors, stores what they find and serves the merged result. */
 export class Platform {
-  /** Emits "change" whenever connectors or the topology may look different. */
   readonly events = new EventEmitter();
   private readonly runs = new Map<string, Run>();
   private readonly store: Store;
@@ -80,7 +77,6 @@ export class Platform {
     return new Set(this.types.get(type)?.fields.filter((f) => f.type === 'secret').map((f) => f.key));
   }
 
-  /** Things on this machine that are ready to connect and are not connected yet. */
   async suggestions(): Promise<ConnectorSuggestion[]> {
     const existing = this.store.list();
     const found = await Promise.all(
@@ -106,7 +102,6 @@ export class Platform {
   update(id: string, changes: Partial<Omit<ConnectorSettings, 'type'>>): ConnectorInfo | undefined {
     const current = this.store.get(id);
     if (!current) return undefined;
-    // Secrets are never sent to the browser, so one that is missing from an update is unchanged.
     const kept = Object.fromEntries(Object.entries(current.config).filter(([key]) => this.secretKeys(current.type).has(key)));
     const config = changes.config ? this.checkConfig(current.type, { ...kept, ...changes.config }) : current.config;
     this.store.update(id, { name: changes.name ?? current.name, enabled: changes.enabled ?? current.enabled, intervalMinutes: changes.intervalMinutes ?? current.intervalMinutes, config });
@@ -147,8 +142,6 @@ export class Platform {
     return checked;
   }
 
-  // ---- syncing --------------------------------------------------------------------------------
-
   private syncDue() {
     for (const connector of this.store.list()) {
       const last = connector.lastAttemptAt ? Date.parse(connector.lastAttemptAt) : 0;
@@ -156,7 +149,6 @@ export class Platform {
     }
   }
 
-  /** Never rejects: the outcome is stored on the connector. Joins a sync that is already running. */
   sync(id: string): Promise<void> {
     const running = this.runs.get(id);
     if (running) return running.done;
@@ -192,13 +184,11 @@ export class Platform {
     }
   }
 
-  /** Stores a snapshot that a push connector received. */
   receive(id: string, snapshot: Snapshot) {
     this.store.recordSuccess(id, snapshot, []);
     this.changed();
   }
 
-  /** `undefined` when nothing may be pushed there, which includes a token that is no longer usable. */
   pushToken(id: string): string | undefined {
     const connector = this.store.get(id);
     if (connector?.type !== 'push' || !connector.enabled) return undefined;
@@ -222,7 +212,6 @@ function readPushToken(config: Config): string {
   return token;
 }
 
-/** A setting of the form "env:NAME" is read from the environment, so secrets can stay out of the database. */
 function withEnvironment(config: Config): Config {
   return Object.fromEntries(
     Object.entries(config).map(([key, value]) => {

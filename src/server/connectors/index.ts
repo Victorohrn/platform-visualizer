@@ -18,7 +18,6 @@ import { vsphere } from './vsphere.ts';
 
 const BUILT_IN = [linux, docker, kubernetes, proxmox, vsphere, tailscale, unifi, cloudflare, aws, azure, gcp, terraform, inventory, push];
 
-/** Built-in connectors plus every module in `<data>/connectors` that default-exports one. */
 export async function loadConnectors(dataDirectory: string): Promise<Map<string, ConnectorDefinition>> {
   const connectors = new Map(BUILT_IN.map((c) => [c.type, c]));
   const directory = join(resolve(dataDirectory), 'connectors');

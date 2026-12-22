@@ -32,7 +32,6 @@ export const cloudflare: ConnectorDefinition = {
     const links: FoundLink[] = [];
     const zones = await all<Zone>('/zones');
     const tunnels = new Set<string>();
-    /** One name can have several records and a tunnel, and they all describe the same entry point. */
     const entryPoint = (name: string, details: Partial<FoundEntity>) => {
       const id = `dns:${name}`;
       const known = entities.find((e) => e.id === id);
@@ -49,13 +48,11 @@ export const cloudflare: ConnectorDefinition = {
         const ingress = rules?.result?.config?.ingress?.filter((r) => r.hostname) ?? [];
         entities.push({ id, kind: 'tunnel', name: tunnel.name, status: tunnel.status === 'healthy' ? 'up' : tunnel.status === 'down' ? 'down' : 'unknown', keys: [`cloudflare-tunnel:${tunnel.id}`], attributes: facts({ State: tunnel.status, Routes: ingress.map((r) => `${r.hostname} → ${r.service}`).join(', ') }) });
         for (const { hostname, service } of ingress) {
-          // A tunnel carries many names, and one of them failing leaves the others alone.
           const from = entryPoint(hostname!, {});
           links.push({ from, to: id, relation: 'routes_to', redundant: true, detail: 'tunnel' });
           const url = URL.canParse(service) ? new URL(service) : undefined;
           if (!url?.hostname) continue;
           const target = splitHostPort(`${url.hostname}:${url.port || (url.protocol === 'https:' ? 443 : 80)}`)!;
-          // "localhost" is wherever cloudflared runs, which the API does not tell.
           if (classify(target.address) !== 'loopback') links.push({ from, to: target, relation: 'routes_to', detail: service });
         }
       }

@@ -20,7 +20,6 @@ export type ConnectorSettings = Pick<StoredConnector, 'type' | 'name' | 'enabled
 
 type Row = Record<string, string | number | null>;
 
-/** Connector settings and the last good snapshot of each, in one SQLite file only the owner can read. */
 export class Store {
   private readonly db: DatabaseSync;
 
@@ -48,7 +47,6 @@ export class Store {
     `);
   }
 
-  /** In the order they were added, which is also the order their snapshots are merged in. */
   list(): StoredConnector[] {
     return (this.db.prepare('SELECT * FROM connectors ORDER BY position').all() as Row[]).map(fromRow);
   }
@@ -83,12 +81,10 @@ export class Store {
       .run(JSON.stringify(snapshot), JSON.stringify(warnings), now, now, id);
   }
 
-  /** Keeps the previous snapshot: old facts beat an empty map while a source is unreachable. */
   recordFailure(id: string, error: string) {
     this.db.prepare('UPDATE connectors SET last_error = ?, last_attempt_at = ? WHERE id = ?').run(error, new Date().toISOString(), id);
   }
 
-  /** `stale` marks what a source said before it stopped answering. */
   snapshots(): { connectorId: string; snapshot: Snapshot; stale: boolean }[] {
     const rows = this.db.prepare('SELECT id, snapshot, last_error FROM connectors WHERE enabled = 1 AND snapshot IS NOT NULL ORDER BY position').all() as Row[];
     return rows.map((row) => ({ connectorId: String(row.id), snapshot: JSON.parse(String(row.snapshot)) as Snapshot, stale: row.last_error !== null }));

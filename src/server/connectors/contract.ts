@@ -81,11 +81,9 @@ export const text = (config: Config, key: string): string => {
   return typeof value === 'string' ? value.trim() : '';
 };
 
-/** Splits a comma, space or newline separated setting. */
 export const list = (config: Config, key: string): string[] =>
   text(config, key).split(/[\s,]+/).filter(Boolean);
 
-/** Runs `read`, turning a failure into a warning so one denied API does not hide the rest. */
 export async function optional<T>(context: CollectContext, what: string, fallback: T, read: () => Promise<T>): Promise<T> {
   try {
     return await read();
@@ -101,7 +99,6 @@ export const messageOf = (error: unknown): string => {
   return error instanceof Error ? error.message : String(error);
 };
 
-/** Drops empty values so attributes only hold facts. */
 export function facts(values: Record<string, string | number | boolean | null | undefined>) {
   const result: Record<string, string | number | boolean> = {};
   for (const [key, value] of Object.entries(values)) {

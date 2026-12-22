@@ -5,7 +5,6 @@ import { KIND_ICONS } from './icons.tsx';
 
 const LIMIT = 12;
 
-/** Every word has to match somewhere. Matches in the name come first. */
 function find(entities: Entity[], query: string): Entity[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length === 0) return [];

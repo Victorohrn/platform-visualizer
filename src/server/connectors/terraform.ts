@@ -10,7 +10,6 @@ interface State {
   resources?: { mode: string; module?: string; type: string; name: string; instances: { index_key?: string | number; attributes?: Record<string, any>; dependencies?: string[] }[] }[];
 }
 
-/** First match wins. Anything that matches nothing is plumbing, and is only drawn on request. */
 const KIND_BY_TYPE: [RegExp, Kind][] = [
   [/policy|attachment|association|_rule$|_iam_|_role|parameter_group|subnet_group|_acl|_grant|_permission|_option_group|key_pair|_snapshot|_record_set_policy|_version$|firewall_rule|_user$|_password$/, 'resource'],
   [/^(aws_vpc|azurerm_virtual_network|google_compute_network|openstack_networking_network_v2|hcloud_network|digitalocean_vpc)$/, 'vpc'],
@@ -34,13 +33,11 @@ const KIND_BY_TYPE: [RegExp, Kind][] = [
 
 const kindOf = (type: string): Kind => KIND_BY_TYPE.find(([pattern]) => pattern.test(type))?.[1] ?? 'resource';
 
-/** Terraform only knows "depends on". What the two ends are says which kind of dependency it is. */
 function relationBetween(from: Kind, to: Kind): Relation {
   if (layerOf(to) !== 'network') return 'depends_on';
   return layerOf(from) === 'network' ? 'part_of' : 'attached_to';
 }
 
-/** The same keys the cloud connectors use, so a resource and its Terraform definition become one. */
 function cloudKeys(type: string, attributes: Record<string, any>): string[] {
   const id = typeof attributes.id === 'string' ? attributes.id : undefined;
   if (type.startsWith('aws_')) return [attributes.arn, id].filter((v) => typeof v === 'string' && /^(arn:|i-|vpc-|subnet-)/.test(v)).map((v) => `aws:${v}`);
@@ -56,7 +53,6 @@ interface Definition { kind: Kind; type: string; name: string; instances: Instan
 
 const MODULE = /module\.([^.[]+)(?:\[("(?:[^"\\]|\\.)*"|\d+)\])?/g;
 
-/** Inside a module that is repeated, a reference stays within the same copy of it. */
 function sameCopy(a: Instance, b: Instance): boolean {
   for (let i = 0; i < Math.min(a.modules.length, b.modules.length) && a.modules[i]!.name === b.modules[i]!.name; i++) {
     if (a.modules[i]!.key !== b.modules[i]!.key) return false;
@@ -84,7 +80,6 @@ export function terraformSnapshot(state: State, group: string, everything: boole
   // State lists indirect dependencies too, so the longest list covers most of the others.
   for (const list of direct.values()) list.sort((a, b) => direct.get(b)!.length - direct.get(a)!.length);
   const covered = new Map<string, Set<string>>();
-  /** Everything `addresses` depend on, directly or not. */
   const beneath = (addresses: Iterable<string>) => {
     const result = new Set<string>();
     for (const address of addresses) if (!result.has(address)) for (const below of all(address)) result.add(below);
@@ -101,7 +96,6 @@ export function terraformSnapshot(state: State, group: string, everything: boole
     return result;
   };
 
-  /** Nearest drawn dependencies, looking through the ones that are left out. */
   const nearest = (address: string) => {
     const result = new Set<string>();
     const seen = new Set([address]);
@@ -132,7 +126,6 @@ export function terraformSnapshot(state: State, group: string, everything: boole
       });
     }
     const dependencies = nearest(address);
-    // Keep only the ones no other dependency explains.
     const explained = beneath(dependencies);
     for (const dependency of dependencies) {
       if (explained.has(dependency)) continue;
@@ -144,7 +137,6 @@ export function terraformSnapshot(state: State, group: string, everything: boole
         // State does not say which instance uses which, but a setting may hold the id of the other.
         const settings = candidates.length > 1 ? JSON.stringify(instance.attributes) : '';
         const named = candidates.filter(({ attributes: { id } }) => typeof id === 'string' && id.length > 3 && settings.includes(JSON.stringify(id)));
-        // The same set of keys means one each.
         const paired = instance.key !== undefined && keysOf(candidates) === keysOf(instances.filter((i) => sameCopy(instance, i)));
         const targets = named.length > 0 ? named : paired ? candidates.filter((t) => t.key === instance.key) : candidates;
         // count makes copies of one thing, for_each makes different things.

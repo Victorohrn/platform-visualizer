@@ -72,7 +72,6 @@ export function App() {
     const entities = (topology?.entities ?? []).filter((e) => (isolated && related ? related.has(e.id) : e.id === selected?.id || !hiddenKinds.has(e.kind)));
     const ids = new Set(entities.map((e) => e.id));
     return { entities, links: (topology?.links ?? []).filter((l) => ids.has(l.from) && ids.has(l.to)) };
-    // Selecting something only changes what is shown while isolated, or when its kind is hidden.
   }, [topology, hiddenKinds, isolated, isolated ? related : undefined, selected && hiddenKinds.has(selected.kind) ? selected.id : undefined]);
 
   const select = useCallback((id: string | undefined) => {

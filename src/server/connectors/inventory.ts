@@ -30,7 +30,6 @@ const inventorySchema = z.strictObject({
   ),
 });
 
-/** The format people write by hand and scripts send to the push API. See docs/inventory.md. */
 export function inventorySnapshot(input: unknown): Snapshot {
   const parsed = inventorySchema.safeParse(input);
   if (!parsed.success) {
@@ -45,7 +44,6 @@ export function inventorySnapshot(input: unknown): Snapshot {
     if (ids.has(id)) throw new Error(`Entity "${id}" is listed twice`);
     ids.add(id);
   }
-  // A string is an id in this file, or else the name of something another connector found.
   const target = (r: z.infer<typeof reference>): Target => (typeof r === 'string' && !ids.has(r) ? { name: r } : r);
   const links: FoundLink[] = [];
   for (const entity of entities) {
@@ -57,7 +55,6 @@ export function inventorySnapshot(input: unknown): Snapshot {
   return {
     entities: entities.map(({ id, kind, name, group, status, addresses, listens, cidr, keys, attributes, runs_on }) => ({
       id, kind, name: name ?? id, group, status, addresses, cidr, keys, attributes,
-      // An application answers on the addresses of the server it runs on.
       listens: listens?.flatMap((port) => [{ port }, ...[runs_on ?? []].flat().filter((r) => typeof r === 'string' && ids.has(r)).map((on) => ({ port, on: on as string }))]),
     })),
     links,

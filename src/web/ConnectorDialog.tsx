@@ -77,7 +77,6 @@ function Field({ field, value, saved, onChange }: { field: ConnectorField; value
     return <div className="field"><label className="check"><input {...common} type="checkbox" checked={value === true} onChange={(e) => onChange(e.target.checked)} />{field.label}</label>{help}</div>;
   }
   const content = typeof value === 'string' ? value : '';
-  // A saved secret stays as it is until something is typed. An empty string removes it.
   const kept = saved && value === undefined;
   const required = field.required && !kept;
   const multiline = field.type === 'textarea' || (field.type === 'secret' && /JSON|contents|PEM/.test(field.label));

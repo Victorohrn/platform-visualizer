@@ -9,9 +9,7 @@ import { inventorySnapshot } from './connectors/inventory.ts';
 import { InputError, type Platform } from './platform.ts';
 
 export interface AppOptions {
-  /** When set, every request needs it as the password of HTTP Basic authentication. */
   password?: string;
-  /** Built web app to serve. */
   webRoot?: string;
 }
 
@@ -61,7 +59,6 @@ export function createApp(platform: Platform, { password, webRoot }: AppOptions)
 
   app.use('/api/*', bodyLimit({ maxSize: 20 * 1024 * 1024 }));
 
-  // Registered before the login check because senders have their own token.
   app.put('/api/push/:id', async (c) => {
     const token = platform.pushToken(c.req.param('id'));
     const given = /^Bearer (.+)$/.exec(c.req.header('authorization') ?? '')?.[1] ?? '';
