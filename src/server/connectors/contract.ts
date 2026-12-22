@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { IDENTITY_KINDS, LEVELS, type IdentityKind } from '../../shared/access.ts';
 import { EVIDENCE, KIND_NAMES, RELATION_NAMES, type ConnectorTypeInfo } from '../../shared/model.ts';
 
 /** What a connector reports. Ids only need to be unique within one snapshot. */
@@ -50,14 +51,69 @@ const foundLink = z.strictObject({
   detail: z.string().optional(),
 });
 
-export const snapshotSchema = z.strictObject({
-  entities: z.array(foundEntity),
-  links: z.array(foundLink).default([]),
+const foundIdentity = z.strictObject({
+  id: z.string().min(1),
+  kind: z.enum(Object.keys(IDENTITY_KINDS) as [IdentityKind, ...IdentityKind[]]),
+  name: z.string().min(1),
+  /** Identities with the same address are the same person or account, whichever connector they came from. */
+  email: z.string().optional(),
+  guest: z.boolean().optional(),
+  memberOf: z.array(z.string()).optional(),
 });
+
+const foundScope = z.strictObject({
+  /** The id of an entity makes that entity hold others. */
+  id: z.string().min(1),
+  kind: z.string().min(1),
+  name: z.string().min(1),
+  wide: z.boolean().optional(),
+  contains: z.array(z.string()).optional(),
+});
+
+const foundGrant = z.strictObject({
+  identity: z.string(),
+  on: z.array(z.string()).min(1),
+  role: z.string().min(1),
+  level: z.enum(LEVELS),
+  secrets: z.boolean().optional(),
+  limits: z.string().optional(),
+});
+
+/** Who may do what. See `src/shared/access.ts` for what the words mean. */
+export const accessSchema = z.strictObject({
+  identities: z.array(foundIdentity),
+  scopes: z.array(foundScope).default([]),
+  grants: z.array(foundGrant),
+});
+
+export const snapshotSchema = z
+  .strictObject({
+    entities: z.array(foundEntity),
+    links: z.array(foundLink).default([]),
+    /** Leave it out when it could not be read. An empty list says that nobody has access. */
+    access: accessSchema.optional(),
+  })
+  .superRefine(({ entities, access }, context) => {
+    const problem = access && danglingReference(access, entities);
+    if (problem) context.addIssue({ code: 'custom', path: ['access'], message: problem });
+  });
+
+export function danglingReference({ identities, scopes, grants }: FoundAccess, entities: { id: string }[]): string | undefined {
+  const people = new Set(identities.map((i) => i.id));
+  const places = new Set([...entities, ...scopes].map((p) => p.id));
+  for (const { id, memberOf = [] } of identities) for (const group of memberOf) if (!people.has(group)) return `"${id}" is a member of "${group}", which is not one of the identities`;
+  for (const { id, contains = [] } of scopes) for (const inside of contains) if (!places.has(inside)) return `"${id}" contains "${inside}", which is not a scope or an entity`;
+  for (const { identity, role, on } of grants) {
+    if (!people.has(identity)) return `"${role}" is given to "${identity}", which is not one of the identities`;
+    for (const place of on) if (!places.has(place)) return `"${role}" is given on "${place}", which is not a scope or an entity`;
+  }
+  return undefined;
+}
 
 export type Target = z.infer<typeof target>;
 export type FoundEntity = z.infer<typeof foundEntity>;
 export type FoundLink = z.infer<typeof foundLink>;
+export type FoundAccess = z.infer<typeof accessSchema>;
 export type Snapshot = z.infer<typeof snapshotSchema>;
 
 export type Config = Record<string, string | boolean>;

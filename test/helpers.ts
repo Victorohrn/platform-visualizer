@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { mock } from 'node:test';
 import type { Topology } from '../src/shared/model.ts';
 import type { Config, ConnectorDefinition, Snapshot } from '../src/server/connectors/contract.ts';
-import { resolveTopology } from '../src/server/resolve.ts';
+import { resolveSources } from '../src/server/resolve.ts';
 
 type Handler = (request: { host: string; method: string; url: string; headers: http.IncomingHttpHeaders; body: string }) => unknown;
 
@@ -35,10 +35,10 @@ export async function collect(connector: ConnectorDefinition, config: Config, ha
   handler = handle;
   const warnings: string[] = [];
   const snapshot = await connector.collect!({ config, signal: new AbortController().signal, warn: (w) => warnings.push(w) });
-  return { snapshot, warnings, topology: resolveTopology([{ connectorId: 'c', snapshot }]) };
+  return { snapshot, warnings, ...resolveSources([{ connectorId: 'c', snapshot }]) };
 }
 
-export const resolveAll = (...snapshots: Snapshot[]) => resolveTopology(snapshots.map((snapshot, i) => ({ connectorId: `c${i}`, snapshot })));
+export const resolveAll = (...snapshots: Snapshot[]) => resolveSources(snapshots.map((snapshot, i) => ({ connectorId: `c${i}`, snapshot }))).topology;
 
 export function sentences({ entities, links }: Topology): string[] {
   const names = new Map(entities.map((e) => [e.id, e.name]));

@@ -2,8 +2,10 @@ import {
   EVIDENCE, KINDS, layerOf,
   type Entity, type Kind, type Link, type Relation, type Status, type Topology,
 } from '../shared/model.ts';
+import type { Access } from '../shared/access.ts';
 import type { FoundEntity, FoundLink, Snapshot, Target } from './connectors/contract.ts';
 import { classify, inRange, isHostAlias, normalizeAddress } from './net.ts';
+import { resolveAccess } from './resolve-access.ts';
 
 export interface Source {
   connectorId: string;
@@ -32,8 +34,15 @@ const CLONED_KEY = 'machine-id:';
 
 const INTERNET = 'internet';
 
-export function resolveTopology(sources: Source[]): Topology {
-  return new Resolver(sources).run();
+export interface Resolved {
+  topology: Topology;
+  access: Access;
+}
+
+export function resolveSources(sources: Source[]): Resolved {
+  const resolver = new Resolver(sources);
+  const topology = resolver.run();
+  return { topology, access: resolveAccess(sources, (connectorId, id) => resolver.lookup(connectorId, id) ?? refOf(connectorId, id)) };
 }
 
 class Resolver {
@@ -96,7 +105,7 @@ class Resolver {
     return current;
   }
 
-  private lookup(connectorId: string, id: string): string | undefined {
+  lookup(connectorId: string, id: string): string | undefined {
     const ref = refOf(connectorId, id);
     return this.members.has(ref) ? this.root(ref) : undefined;
   }

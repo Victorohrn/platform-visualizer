@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { FoundEntity, FoundLink, Snapshot } from '../src/server/connectors/contract.ts';
-import { resolveTopology } from '../src/server/resolve.ts';
+import { resolveSources } from '../src/server/resolve.ts';
 import { entity, resolveAll, sentences } from './helpers.ts';
 
 const snapshot = (entities: FoundEntity[], links: FoundLink[] = []): Snapshot => ({ entities, links });
@@ -65,7 +65,7 @@ test('traffic from a machine that routes for others is not blamed on it', () => 
 
 test('what someone reports as down is down, and a source that stopped answering says nothing', () => {
   const report = (status: 'up' | 'down', stale = false) => ({ stale, snapshot: snapshot([{ ...machine('m', 'mac:m'), status }]) });
-  const status = (...reports: ReturnType<typeof report>[]) => entity(resolveTopology(reports.map((r, i) => ({ connectorId: `c${i}`, ...r }))), 'm').status;
+  const status = (...reports: ReturnType<typeof report>[]) => entity(resolveSources(reports.map((r, i) => ({ connectorId: `c${i}`, ...r }))).topology, 'm').status;
   assert.equal(status(report('up'), report('down')), 'down');
   assert.equal(status(report('up', true), report('down')), 'down');
   assert.equal(status(report('down', true), report('up')), 'up');

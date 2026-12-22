@@ -93,6 +93,7 @@ export function createApp(platform: Platform, { password, webRoot }: AppOptions)
   });
 
   app.get('/api/topology', (c) => c.json(platform.topology()));
+  app.get('/api/access', (c) => c.json(platform.access()));
   app.get('/api/connector-types', (c) => c.json(platform.connectorTypes()));
   app.get('/api/suggestions', async (c) => c.json(await platform.suggestions()));
   app.get('/api/connectors', (c) => c.json(platform.connectors()));
