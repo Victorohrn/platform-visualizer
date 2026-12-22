@@ -2,6 +2,7 @@ import { createSign } from 'node:crypto';
 import type { Kind } from '../../shared/model.ts';
 import { requestJson, run } from '../io.ts';
 import { hostsInEnvironment } from '../net.ts';
+import { parseJson } from '../parse.ts';
 import { facts, text, type ConnectorDefinition, type FoundEntity, type FoundLink, type Snapshot } from './contract.ts';
 
 export interface GcpAsset { name: string; assetType: string; resource?: { data: any; location?: string } }
@@ -80,7 +81,7 @@ export function gcpSnapshot(project: string, assets: GcpAsset[]): Snapshot {
 }
 
 async function serviceAccountToken(json: string, signal: AbortSignal): Promise<string> {
-  const account = JSON.parse(json) as { client_email: string; private_key: string };
+  const account = parseJson<{ client_email: string; private_key: string }>('The service account key', json);
   const now = Math.floor(Date.now() / 1000);
   const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
   const audience = 'https://oauth2.googleapis.com/token';

@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { layerOf, type Kind, type Relation } from '../../shared/model.ts';
 import { request } from '../io.ts';
+import { parseJson } from '../parse.ts';
 import { facts, text, type ConnectorDefinition, type FoundEntity, type FoundLink, type Snapshot } from './contract.ts';
 
 interface State {
@@ -129,6 +130,6 @@ export const terraform: ConnectorDefinition = {
       const headers: Record<string, string> = user ? { authorization: `Basic ${Buffer.from(`${user}:${text(config, 'password')}`).toString('base64')}` } : {};
       content = (await request(location, { headers, signal })).body.toString('utf8');
     } else content = await readFile(location.replace(/^~(?=\/)/, homedir()), 'utf8');
-    return terraformSnapshot(JSON.parse(content), location.split(/[\\/]/).at(-2) || 'terraform', config.everything === true);
+    return terraformSnapshot(parseJson('The state', content), location.split(/[\\/]/).at(-2) || 'terraform', config.everything === true);
   },
 };

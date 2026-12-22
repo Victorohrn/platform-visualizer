@@ -1,20 +1,41 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { before, describe, test } from 'node:test';
 import { azureSnapshot } from '../src/server/connectors/azure.ts';
 import { cloudflare } from '../src/server/connectors/cloudflare.ts';
 import { parseProcNetTcp } from '../src/server/connectors/docker.ts';
-import { gcpSnapshot } from '../src/server/connectors/gcp.ts';
+import { gcp, gcpSnapshot } from '../src/server/connectors/gcp.ts';
 import { EXAMPLE_INVENTORY, inventory, inventorySnapshot } from '../src/server/connectors/inventory.ts';
-import { readKubeconfig } from '../src/server/connectors/kubernetes.ts';
+import { kubernetes, readKubeconfig } from '../src/server/connectors/kubernetes.ts';
 import { parseLinux } from '../src/server/connectors/linux.ts';
 import { proxmox } from '../src/server/connectors/proxmox.ts';
 import { tailnetSnapshot } from '../src/server/connectors/tailscale.ts';
-import { terraformSnapshot } from '../src/server/connectors/terraform.ts';
+import { terraform, terraformSnapshot } from '../src/server/connectors/terraform.ts';
 import { unifi } from '../src/server/connectors/unifi.ts';
 import { vsphere } from '../src/server/connectors/vsphere.ts';
+import type { Config, ConnectorDefinition } from '../src/server/connectors/contract.ts';
 import { collect, entity, resolveAll, sentences, serveHttps } from './helpers.ts';
 
 before(serveHttps);
+
+test('a mistake in a file with secrets is located without quoting it', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'pv-test-'));
+  const state = join(directory, 'terraform.tfstate');
+  writeFileSync(state, '{"password": hunter2}');
+  const refuses = (connector: ConnectorDefinition, config: Config, expected: RegExp) =>
+    assert.rejects(collect(connector, config, () => undefined), (error: Error) => {
+      assert.match(error.message, expected);
+      assert.doesNotMatch(error.message, /hunter2/);
+      return true;
+    });
+  await refuses(kubernetes, { kubeconfig: 'users:\n- name: a\n  user: b\n    token: hunter2' }, /kubeconfig is not valid YAML \(line \d+/);
+  await refuses(gcp, { project: 'p', serviceAccount: 'hunter2' }, /service account key is not valid JSON/);
+  await refuses(terraform, { location: state }, /state is not valid JSON/);
+  await refuses(inventory, { content: 'a: b: hunter2' }, /inventory is not valid YAML \(line 1/);
+  rmSync(directory, { recursive: true });
+});
 
 describe('Linux', () => {
   const container = 'c'.repeat(64);

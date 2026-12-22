@@ -56,7 +56,8 @@ export class Platform {
   }
 
   private describe(connector: StoredConnector): ConnectorInfo {
-    const secrets = this.secretKeys(connector.type);
+    const fields = this.types.get(connector.type)?.fields ?? [];
+    const settings = (secret: boolean) => fields.filter((f) => (f.type === 'secret') === secret && connector.config[f.key] !== undefined).map((f) => f.key);
     const size = this.store.snapshotSize(connector.id);
     return {
       id: connector.id,
@@ -64,8 +65,8 @@ export class Platform {
       name: connector.name,
       enabled: connector.enabled,
       intervalMinutes: connector.intervalMinutes,
-      config: Object.fromEntries(Object.entries(connector.config).filter(([key]) => !secrets.has(key))),
-      secretsSet: Object.entries(connector.config).filter(([key, value]) => secrets.has(key) && value !== '').map(([key]) => key),
+      config: Object.fromEntries(settings(false).map((key) => [key, connector.config[key]!])),
+      secretsSet: settings(true).filter((key) => connector.config[key] !== ''),
       state: this.runs.has(connector.id) ? 'running' : connector.lastError ? 'error' : connector.lastSuccessAt ? 'ok' : 'never',
       lastError: connector.lastError,
       lastSuccessAt: connector.lastSuccessAt,
@@ -136,7 +137,13 @@ export class Platform {
       if (field.options && value !== '' && !field.options.some((o) => o.value === value)) throw new InputError(`"${field.label}" is not one of its options`);
       checked[field.key] = value;
     }
-    if (type === 'push' && String(checked.token).trim().length < 16) throw new InputError('The token needs at least 16 characters');
+    if (type === 'push') {
+      try {
+        readPushToken(checked);
+      } catch (error) {
+        throw new InputError(messageOf(error));
+      }
+    }
     return checked;
   }
 
@@ -191,15 +198,28 @@ export class Platform {
     this.changed();
   }
 
+  /** `undefined` when nothing may be pushed there, which includes a token that is no longer usable. */
   pushToken(id: string): string | undefined {
     const connector = this.store.get(id);
-    return connector?.type === 'push' && connector.enabled ? String(withEnvironment(connector.config).token) : undefined;
+    if (connector?.type !== 'push' || !connector.enabled) return undefined;
+    try {
+      return readPushToken(connector.config);
+    } catch (error) {
+      console.error(`${connector.name}: ${messageOf(error)}`);
+      return undefined;
+    }
   }
 
   private changed() {
     this.cached = undefined;
     this.events.emit('change');
   }
+}
+
+function readPushToken(config: Config): string {
+  const token = String(withEnvironment(config).token).trim();
+  if (token.length < 16) throw new Error('The token needs at least 16 characters');
+  return token;
 }
 
 /** A setting of the form "env:NAME" is read from the environment, so secrets can stay out of the database. */
@@ -209,7 +229,7 @@ function withEnvironment(config: Config): Config {
       const name = typeof value === 'string' ? /^env:([A-Za-z_][A-Za-z0-9_]*)$/.exec(value.trim())?.[1] : undefined;
       if (!name) return [key, value];
       const fromEnvironment = process.env[name];
-      if (fromEnvironment === undefined) throw new Error(`The environment variable ${name} is not set`);
+      if (!fromEnvironment) throw new Error(`The environment variable ${name} is not set`);
       return [key, fromEnvironment];
     }),
   );

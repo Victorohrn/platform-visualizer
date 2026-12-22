@@ -32,6 +32,18 @@ const same = (a: string, b: string) => {
   return timingSafeEqual(digest(a), digest(b));
 };
 
+/**
+ * Browsers attach the saved password to requests that other sites make, so those have to be told
+ * apart. Sec-Fetch-Site settles it but is only sent over HTTPS and to this machine. Origin is sent
+ * with every change, and is missing only when no browser is involved.
+ */
+function fromAnotherSite(c: Context): boolean {
+  const site = c.req.header('sec-fetch-site');
+  if (site) return site !== 'same-origin';
+  const origin = c.req.header('origin');
+  return origin !== undefined && !(URL.canParse(origin) && new URL(origin).host === c.req.header('host')?.toLowerCase());
+}
+
 async function readBody<T>(c: Context, schema: z.ZodType<T>): Promise<T> {
   const parsed = schema.safeParse(await c.req.json().catch(() => { throw new InputError('The request is not valid JSON'); }));
   if (!parsed.success) throw new InputError(parsed.error.issues[0]!.message);
@@ -76,9 +88,7 @@ export function createApp(platform: Platform, { password, webRoot }: AppOptions)
       // Without a password only this machine may ask, including through a rebound DNS name.
       return c.text('Set PLATFORM_PASSWORD to use Platform Visualizer from another address.', 403);
     }
-    // Browsers send this on every request, so a page on another site cannot change anything here.
-    const site = c.req.header('sec-fetch-site');
-    if (c.req.method !== 'GET' && site && site !== 'same-origin') return c.json({ error: 'Requests from other sites are not allowed' }, 403);
+    if (c.req.method !== 'GET' && fromAnotherSite(c)) return c.json({ error: 'Requests from other sites are not allowed' }, 403);
     await next();
     c.header('x-content-type-options', 'nosniff');
     c.header('x-frame-options', 'DENY');

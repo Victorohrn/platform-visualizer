@@ -1,9 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
-import { parse } from 'yaml';
 import { z } from 'zod';
 import { EVIDENCE, KIND_NAMES, RELATION_NAMES, type Relation } from '../../shared/model.ts';
+import { parseYaml } from '../parse.ts';
 import { text, type ConnectorDefinition, type FoundLink, type Snapshot, type Target } from './contract.ts';
 
 const EXAMPLE_FILE = resolve(import.meta.dirname, '../../../examples/company.yaml');
@@ -99,7 +99,7 @@ export const inventory: ConnectorDefinition = {
   ],
   async collect({ config }) {
     const path = text(config, 'path').replace(/^~(?=\/)/, homedir());
-    return inventorySnapshot(parse(path ? await readFile(path, 'utf8') : text(config, 'content')));
+    return inventorySnapshot(parseYaml('The inventory', path ? await readFile(path, 'utf8') : text(config, 'content')));
   },
   async detect() {
     return { name: 'Example company', reason: 'Made-up infrastructure to explore with. Remove it when you are done.', config: { path: EXAMPLE_FILE } };

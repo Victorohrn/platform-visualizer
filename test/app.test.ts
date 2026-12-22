@@ -51,6 +51,14 @@ describe('connectors', () => {
     assert.deepEqual(received.at(-1), { url: 'https://y', password: 'hunter2' });
   });
 
+  test('settings of a connector type that is no longer installed stay on the server', async () => {
+    await add({ url: 'https://x', password: 'hunter2' });
+    app = createApp(new Platform(store, new Map()), {});
+    const listed = await (await call('/api/connectors')).text();
+    assert.doesNotMatch(listed, /hunter2/);
+    assert.match(listed, /"name":"x"/);
+  });
+
   test('a failed sync reports why and keeps the last known state', async () => {
     const { id } = await add({ url: 'https://x' });
     await settled(id);
@@ -104,6 +112,16 @@ describe('access', () => {
     assert.equal((await call('/api/sync', 'POST', undefined, { 'sec-fetch-site': 'same-origin' })).status, 202);
   });
 
+  test('other websites cannot change anything over plain HTTP either, where browsers only send Origin', async () => {
+    app = createApp(platform, { password: 'open sesame' });
+    const from = (origin?: string) => call('/api/sync', 'POST', undefined, { host: 'viz.lan:4680', authorization: `Basic ${Buffer.from('me:open sesame').toString('base64')}`, ...(origin ? { origin } : {}) });
+    assert.equal((await from('http://evil.example')).status, 403);
+    assert.equal((await from('http://viz.lan:8080')).status, 403, 'another port is another site');
+    assert.equal((await from('null')).status, 403);
+    assert.equal((await from('http://viz.lan:4680')).status, 202);
+    assert.equal((await from()).status, 202, 'scripts send no Origin');
+  });
+
   test('the push API needs the token of its own connector', async () => {
     const { id } = await add({ token: 'a-long-enough-token' }, 'push');
     const send = (token: string, body: unknown = { entities: [{ id: 'crm', kind: 'app' }] }) => call(`/api/push/${id}`, 'PUT', body, { authorization: `Bearer ${token}`, host: 'viz.example' });
@@ -111,5 +129,21 @@ describe('access', () => {
     assert.equal((await send('a-long-enough-token', { entities: [{ id: 'crm' }] })).status, 400);
     assert.equal((await send('a-long-enough-token')).status, 200);
     assert.equal(((await (await call('/api/topology')).json()) as Topology).entities[0]!.name, 'crm');
+  });
+
+  test('a push token from the environment is held to the same rules as a typed one', async () => {
+    const create = () => call('/api/connectors', 'POST', { type: 'push', name: 'x', config: { token: 'env:PV_PUSH' } });
+    delete process.env.PV_PUSH;
+    assert.match(((await (await create()).json()) as { error: string }).error, /PV_PUSH is not set/);
+    process.env.PV_PUSH = 'short';
+    assert.match(((await (await create()).json()) as { error: string }).error, /at least 16 characters/);
+    process.env.PV_PUSH = 'a-long-enough-token';
+    const { id } = (await (await create()).json()) as ConnectorInfo;
+    const send = (authorization?: string) => call(`/api/push/${id}`, 'PUT', { entities: [] }, authorization ? { authorization } : {});
+    assert.equal((await send('Bearer a-long-enough-token')).status, 200);
+    process.env.PV_PUSH = '';
+    assert.equal((await send()).status, 401, 'emptied after the connector was made');
+    delete process.env.PV_PUSH;
+    assert.equal((await send()).status, 401);
   });
 });

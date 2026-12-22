@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import * as http from 'node:http';
 import * as https from 'node:https';
+import { parseJson } from './parse.ts';
 
 export interface RequestOptions {
   method?: string;
@@ -95,7 +96,7 @@ function explain(body: Buffer): string {
 
 export async function requestJson<T>(url: string | URL, options?: RequestOptions): Promise<T> {
   const { body } = await request(url, options);
-  return JSON.parse(body.toString('utf8')) as T;
+  return parseJson(`The answer from ${new URL(url).host}`, body.toString('utf8'));
 }
 
 /** Runs a program and resolves with its output. Never goes through a shell. */

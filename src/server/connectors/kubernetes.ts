@@ -2,8 +2,8 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { parse } from 'yaml';
 import { requestJson, run, type RequestOptions } from '../io.ts';
+import { parseJson, parseYaml } from '../parse.ts';
 import { classify, hostsInEnvironment, uuidKey } from '../net.ts';
 import { facts, list, optional, text, type ConnectorDefinition, type FoundEntity, type FoundLink } from './contract.ts';
 
@@ -26,12 +26,12 @@ type Ingress = Resource<{ ingressClassName?: string; defaultBackend?: Backend; r
 interface Connection { server: string; tls: RequestOptions['tls']; headers: Record<string, string>; name: string }
 
 export async function readKubeconfig(source: string, contextName: string, baseDirectory: string, signal?: AbortSignal): Promise<Connection> {
-  const config = parse(source) as {
+  const config = parseYaml<{
     'current-context'?: string;
     contexts?: { name: string; context: { cluster: string; user: string } }[];
     clusters?: { name: string; cluster: Record<string, string | boolean> }[];
     users?: { name: string; user: Record<string, any> }[];
-  };
+  } | null>('The kubeconfig', source) ?? {};
   const wanted = contextName || config['current-context'];
   const context = config.contexts?.find((c) => c.name === wanted)?.context;
   if (!context) throw new Error(wanted ? `The kubeconfig has no context named "${wanted}"` : 'The kubeconfig has no current context. Name one in the connector.');
@@ -50,7 +50,7 @@ export async function readKubeconfig(source: string, contextName: string, baseDi
     // The standard way EKS, AKS and GKE hand out short-lived credentials.
     const env = Object.fromEntries((user.exec.env ?? []).map((e: { name: string; value: string }) => [e.name, e.value]));
     const execInfo = JSON.stringify({ apiVersion: user.exec.apiVersion, kind: 'ExecCredential', spec: { interactive: false } });
-    const { status } = JSON.parse(await run(user.exec.command, user.exec.args ?? [], { signal, env: { ...env, KUBERNETES_EXEC_INFO: execInfo } }));
+    const { status } = parseJson<{ status?: Record<string, string> }>(`The answer of "${user.exec.command}"`, await run(user.exec.command, user.exec.args ?? [], { signal, env: { ...env, KUBERNETES_EXEC_INFO: execInfo } }));
     token = status?.token ?? token;
     cert = status?.clientCertificateData ?? cert;
     key = status?.clientKeyData ?? key;
@@ -208,7 +208,7 @@ export const kubernetes: ConnectorDefinition = {
   },
   async detect() {
     if (!existsSync(DEFAULT_KUBECONFIG)) return undefined;
-    const current = (parse(await readFile(DEFAULT_KUBECONFIG, 'utf8')) as { 'current-context'?: string } | null)?.['current-context'];
+    const current = parseYaml<{ 'current-context'?: string } | null>('The kubeconfig', await readFile(DEFAULT_KUBECONFIG, 'utf8'))?.['current-context'];
     return current ? { name: current, reason: `Current context in ${DEFAULT_KUBECONFIG}`, config: { path: DEFAULT_KUBECONFIG, exclude: 'kube-system kube-public kube-node-lease' } } : undefined;
   },
 };
