@@ -70,7 +70,7 @@ const EntityCard = memo(function EntityCard({ data: { entity, tone } }: NodeProp
           <span className="card-name">{entity.name}</span>
           <span className="card-context">{kind}{context && ` · ${context}`}</span>
         </span>
-        {entity.status === 'down' && <span className="card-down">Down</span>}
+        {entity.status === 'down' && <span className="tag down">Down</span>}
         {TONE_WORDS[tone] && <span className="visually-hidden">, {TONE_WORDS[tone]}</span>}
       </button>
       <Handle type="source" position={Position.Right} isConnectable={false} />
