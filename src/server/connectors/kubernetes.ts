@@ -7,6 +7,7 @@ import { requestJson, run, type RequestOptions } from '../io.ts';
 import { parseJson, parseYaml } from '../parse.ts';
 import { classify, hostsInEnvironment, uuidKey } from '../net.ts';
 import { facts, list, optional, text, type ConnectorDefinition, type FoundEntity, type FoundLink } from './contract.ts';
+import { kubernetesAccess, type Binding, type Role } from './kubernetes-access.ts';
 
 const CLUSTER = 'cluster';
 const DEFAULT_KUBECONFIG = join(homedir(), '.kube', 'config');
@@ -67,8 +68,8 @@ export const kubernetes: ConnectorDefinition = {
   type: 'kubernetes',
   name: 'Kubernetes',
   category: 'Servers and containers',
-  summary: 'Nodes, workloads, services and ingresses, and which routes to which.',
-  access: 'A kubeconfig with read access. The built-in "view" cluster role plus permission to list nodes is enough. Secrets are never read.',
+  summary: 'Nodes, workloads, services and ingresses, which routes to which, and who has access.',
+  access: 'A kubeconfig with read access. The built-in "view" cluster role plus permission to list nodes is enough for the map. To show who has access, also allow "list" on roles, rolebindings, clusterroles and clusterrolebindings in rbac.authorization.k8s.io. Secrets are never read.',
   fields: [
     { key: 'path', label: 'Kubeconfig file', type: 'text', placeholder: DEFAULT_KUBECONFIG, help: 'On the machine Platform Visualizer runs on. Leave empty to use ~/.kube/config, or paste one below.' },
     { key: 'kubeconfig', label: 'Kubeconfig contents', type: 'secret', help: 'Used instead of the file when filled in.' },
@@ -219,7 +220,13 @@ export const kubernetes: ConnectorDefinition = {
         if (service) links.push({ from: id, to: service, relation: 'routes_to', detail });
       }
     }
-    return { entities, links };
+
+    const access = await optional(context, 'who has access', undefined, async () => {
+      const rbac = <T>(resource: string) => all<T>(`/apis/rbac.authorization.k8s.io/v1/${resource}`);
+      const [roles, clusterRoles, roleBindings, clusterRoleBindings] = await Promise.all([rbac<Role>('roles'), rbac<Role>('clusterroles'), rbac<Binding>('rolebindings'), rbac<Binding>('clusterrolebindings')]);
+      return kubernetesAccess([...roles, ...clusterRoles], [...roleBindings, ...clusterRoleBindings], entities, CLUSTER);
+    });
+    return { entities, links, access };
   },
   async detect() {
     if (!existsSync(DEFAULT_KUBECONFIG)) return undefined;

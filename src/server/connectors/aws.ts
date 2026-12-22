@@ -1,9 +1,11 @@
 import { DescribeSubnetsCommand, DescribeVpcsCommand, EC2Client, paginateDescribeInstances, type Tag } from '@aws-sdk/client-ec2';
 import { DescribeListenersCommand, DescribeTargetGroupsCommand, DescribeTargetHealthCommand, ElasticLoadBalancingV2Client, paginateDescribeLoadBalancers } from '@aws-sdk/client-elastic-load-balancing-v2';
+import { IAMClient, paginateGetAccountAuthorizationDetails } from '@aws-sdk/client-iam';
 import { LambdaClient, paginateListFunctions } from '@aws-sdk/client-lambda';
 import { paginateDescribeDBInstances, RDSClient } from '@aws-sdk/client-rds';
 import { fromNodeProviderChain, fromTemporaryCredentials } from '@aws-sdk/credential-providers';
 import { hostsInEnvironment, macKey } from '../net.ts';
+import { awsAccess, type AccountDetails } from './aws-access.ts';
 import { facts, list, optional, text, type CollectContext, type Config, type ConnectorDefinition, type FoundEntity, type FoundLink, type Snapshot } from './contract.ts';
 
 const tagName = (tags: Tag[] | undefined, fallback: string) => tags?.find((t) => t.Key === 'Name')?.Value || fallback;
@@ -98,12 +100,23 @@ async function collectRegion(context: CollectContext, region: string, provider: 
   return { entities, links };
 }
 
+async function accountDetails({ signal }: CollectContext, region: string, provider: ReturnType<typeof credentials>): Promise<AccountDetails> {
+  const pages: AccountDetails[] = [];
+  for await (const page of paginateGetAccountAuthorizationDetails({ client: new IAMClient({ region, credentials: provider }), pageSize: 1000 }, {}, { abortSignal: signal })) pages.push(page);
+  return {
+    UserDetailList: pages.flatMap((p) => p.UserDetailList ?? []),
+    GroupDetailList: pages.flatMap((p) => p.GroupDetailList ?? []),
+    RoleDetailList: pages.flatMap((p) => p.RoleDetailList ?? []),
+    Policies: pages.flatMap((p) => p.Policies ?? []),
+  };
+}
+
 export const aws: ConnectorDefinition = {
   type: 'aws',
   name: 'Amazon Web Services',
   category: 'Clouds',
-  summary: 'VPCs, subnets, EC2, RDS, load balancers and Lambda functions.',
-  access: 'The AWS managed policy ViewOnlyAccess, plus lambda:ListFunctions, on a user or role.',
+  summary: 'VPCs, subnets, EC2, RDS, load balancers and Lambda functions, and who has access in IAM.',
+  access: 'The AWS managed policy SecurityAudit on a user or role. ViewOnlyAccess is enough for the map, but needs iam:GetAccountAuthorizationDetails as well to show who has access. Identity Center assignments, organisation policies and policies on buckets, keys and other resources are not included.',
   fields: [
     { key: 'regions', label: 'Regions', type: 'text', required: true, placeholder: 'eu-north-1 eu-west-1' },
     { key: 'accessKeyId', label: 'Access key ID', type: 'text', help: 'Leave empty to use the AWS configuration of the machine Platform Visualizer runs on.' },
@@ -114,7 +127,10 @@ export const aws: ConnectorDefinition = {
   ],
   async collect(context) {
     const provider = credentials(context.config);
-    const found = await Promise.all(list(context.config, 'regions').map((region) => collectRegion(context, region, provider)));
-    return { entities: found.flatMap((f) => f.entities), links: found.flatMap((f) => f.links) };
+    const regions = list(context.config, 'regions');
+    const found = await Promise.all(regions.map((region) => collectRegion(context, region, provider)));
+    const entities = found.flatMap((f) => f.entities);
+    const access = await optional(context, 'who has access', undefined, async () => awsAccess(await accountDetails(context, regions[0]!, provider), entities, context.warn));
+    return { entities, links: found.flatMap((f) => f.links), access };
   },
 };
