@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { Search as SearchIcon } from 'lucide-react';
 import { KINDS, type Entity } from '../shared/model.ts';
 import { KIND_ICONS } from './icons.tsx';
@@ -19,14 +19,7 @@ function find(entities: Entity[], query: string): Entity[] {
     .map((m) => m.entity);
 }
 
-export function Search({ entities, onSelect }: { entities: Entity[]; onSelect(id: string): void }) {
-  const [query, setQuery] = useState('');
-  const [active, setActive] = useState(0);
-  const [open, setOpen] = useState(false);
-  const input = useRef<HTMLInputElement>(null);
-  const matches = useMemo(() => find(entities, query), [entities, query]);
-  const listed = matches.slice(0, LIMIT);
-
+export function useSearchKey(input: RefObject<HTMLInputElement | null>) {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const typing = event.target instanceof HTMLElement && event.target.matches('input, textarea, select');
@@ -37,7 +30,18 @@ export function Search({ entities, onSelect }: { entities: Entity[]; onSelect(id
     };
     addEventListener('keydown', onKey);
     return () => removeEventListener('keydown', onKey);
-  }, []);
+  }, [input]);
+}
+
+export function Search({ entities, onSelect }: { entities: Entity[]; onSelect(id: string): void }) {
+  const [query, setQuery] = useState('');
+  const [active, setActive] = useState(0);
+  const [open, setOpen] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
+  const matches = useMemo(() => find(entities, query), [entities, query]);
+  const listed = matches.slice(0, LIMIT);
+
+  useSearchKey(input);
 
   const choose = (entity: Entity | undefined) => {
     if (!entity) return;

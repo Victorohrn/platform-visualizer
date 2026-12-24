@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events';
+import type { Access } from '../shared/access.ts';
 import type { ConnectorInfo, ConnectorSuggestion, ConnectorTypeInfo, Topology } from '../shared/model.ts';
 import { messageOf, snapshotSchema, type Config, type ConnectorDefinition, type Snapshot } from './connectors/contract.ts';
-import { resolveTopology } from './resolve.ts';
+import { resolveSources, type Resolved } from './resolve.ts';
 import type { ConnectorSettings, Store, StoredConnector } from './store.ts';
 
 const SYNC_TIMEOUT_MS = 5 * 60_000;
@@ -20,7 +21,7 @@ export class Platform {
   private readonly runs = new Map<string, Run>();
   private readonly store: Store;
   private readonly types: Map<string, ConnectorDefinition>;
-  private cached: Topology | undefined;
+  private cached: Resolved | undefined;
   private timer: NodeJS.Timeout | undefined;
 
   constructor(store: Store, types: Map<string, ConnectorDefinition>) {
@@ -40,8 +41,16 @@ export class Platform {
     await Promise.all([...this.runs.values()].map((r) => r.done));
   }
 
+  private resolved(): Resolved {
+    return (this.cached ??= resolveSources(this.store.snapshots()));
+  }
+
   topology(): Topology {
-    return (this.cached ??= resolveTopology(this.store.snapshots()));
+    return this.resolved().topology;
+  }
+
+  access(): Access {
+    return this.resolved().access;
   }
 
   connectorTypes(): ConnectorTypeInfo[] {

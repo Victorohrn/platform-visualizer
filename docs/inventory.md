@@ -37,6 +37,30 @@ Several targets under `runs_on`, `routes_to` or `attached_to` count as each othe
 - **Networks:** `network`, `subnet`, `vpc`, `vpn`, `router`, `switch`, `access_point`, `firewall`
 - **Outside:** `external`, `internet`
 
+## Who has access
+
+Add `access` next to `entities` to show permissions in the access audit.
+
+```yaml
+access:
+  scopes:                    # what access is given on, when it is not an entity
+    - { id: prod, kind: Account, name: Production, wide: true, contains: [payroll, payroll-db] }
+  identities:
+    - { id: hr-team, kind: group, name: HR team }
+    - { id: anna, kind: user, name: Anna Berg, email: anna@corp.example, memberOf: [hr-team] }
+  grants:
+    - { identity: hr-team, on: [payroll], role: Editor, level: write }
+    - { identity: anna, on: [prod], role: Owner, level: admin }
+```
+
+- `kind` of an identity is `user`, `group`, `role`, `service`, `outside` or `anyone`. Set `guest: true` on people from another organisation.
+- `level` is `read`, `write` (change some things), `full` (change everything except who has access) or `admin` (also decide who has access).
+- `wide` marks a scope that spans a whole account or system. Strong permissions on it count as excessive.
+- `contains` and `on` take ids of scopes and of entities in this list.
+- Optional on a grant: `secrets: true` when it can read passwords or keys, and `limits` with the reason it may allow less.
+
+[What counts as excessive](access.md) explains the ratings.
+
 ## Matching other connectors
 
 To describe something another connector also reports, give it the same key, for example `keys: ["mac:52:54:00:aa:bb:cc"]` or `keys: ["machine-id:…"]`. The two become one entity.

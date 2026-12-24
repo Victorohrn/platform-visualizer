@@ -34,3 +34,35 @@ entities:
   - { id: orders-db, kind: database, name: orders-db, group: Shop, status: up, runs_on: db-01, listens: [5432], attributes: { Engine: PostgreSQL 17 } }
   - { id: cache, kind: database, name: session-cache, group: Shop, status: up, runs_on: app-02, listens: [6379], attributes: { Engine: Valkey 8 } }
   - { id: queue, kind: service, name: message-queue, group: Shop, status: up, runs_on: util-01, listens: [5672] }
+
+access:
+  scopes:
+    - { id: production, kind: Account, name: Production account, wide: true, contains: [shop, finance, operations, lb-shop, web-01, web-02, app-01, app-02, db-01, util-01] }
+    - { id: shop, kind: Project, name: Shop, contains: [storefront-1, storefront-2, orders-api, warehouse, orders-db, cache, queue] }
+    - { id: finance, kind: Project, name: Finance, contains: [invoicing, payroll-files] }
+    - { id: operations, kind: Project, name: Operations, contains: [grafana, prometheus, identity] }
+    - { id: payroll-files, kind: Storage bucket, name: payroll-files }
+  identities:
+    - { id: platform-admins, kind: group, name: Platform admins }
+    - { id: shop-developers, kind: group, name: Shop developers }
+    - { id: finance-team, kind: group, name: Finance team }
+    - { id: anna, kind: user, name: Anna Berg, email: anna.berg@example.com, memberOf: [platform-admins] }
+    - { id: omar, kind: user, name: Omar Haddad, email: omar.haddad@example.com, memberOf: [shop-developers] }
+    - { id: li, kind: user, name: Li Chen, email: li.chen@example.com, memberOf: [shop-developers, platform-admins] }
+    - { id: sara, kind: user, name: Sara Lind, email: sara.lind@example.com, memberOf: [finance-team] }
+    - { id: consultant, kind: user, name: Robin Vance, email: robin@consultancy.example, guest: true, memberOf: [shop-developers] }
+    - { id: deploy, kind: service, name: deploy-pipeline }
+    - { id: backup, kind: service, name: nightly-backup }
+    - { id: monitoring, kind: service, name: metrics-reader }
+    - { id: everyone, kind: anyone, name: Anyone on the internet }
+  grants:
+    - { identity: platform-admins, on: [production], role: Owner, level: admin }
+    - { identity: shop-developers, on: [shop], role: Contributor, level: full }
+    - { identity: finance-team, on: [finance], role: Contributor, level: full }
+    - { identity: omar, on: [orders-db], role: Contributor, level: full }
+    - { identity: omar, on: [production], role: Reader, level: read }
+    - { identity: sara, on: [finance], role: Owner, level: admin }
+    - { identity: deploy, on: [production], role: Contributor, level: full, secrets: true }
+    - { identity: backup, on: [production], role: Secret reader, level: read, secrets: true, limits: Only from the backup network }
+    - { identity: monitoring, on: [production], role: Reader, level: read }
+    - { identity: everyone, on: [payroll-files], role: Object viewer, level: read }

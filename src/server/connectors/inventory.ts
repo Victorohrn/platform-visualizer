@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { z } from 'zod';
 import { EVIDENCE, KIND_NAMES, RELATION_NAMES, type Relation } from '../../shared/model.ts';
 import { parseYaml } from '../parse.ts';
-import { text, type ConnectorDefinition, type FoundLink, type Snapshot, type Target } from './contract.ts';
+import { accessSchema, danglingReference, text, type ConnectorDefinition, type FoundLink, type Snapshot, type Target } from './contract.ts';
 
 const EXAMPLE_FILE = resolve(import.meta.dirname, '../../../examples/company.yaml');
 
@@ -28,6 +28,7 @@ const inventorySchema = z.strictObject({
       ...(Object.fromEntries(RELATION_NAMES.map((r) => [r, references])) as Record<Relation, typeof references>),
     }),
   ),
+  access: accessSchema.optional(),
 });
 
 export function inventorySnapshot(input: unknown): Snapshot {
@@ -38,12 +39,14 @@ export function inventorySnapshot(input: unknown): Snapshot {
     const id = typeof index === 'number' ? (input as { entities: ({ id?: unknown } | null)[] }).entities[index]?.id : undefined;
     throw new Error(`${id ? `Entity "${id}"` : 'Inventory'}: ${issue.message}${issue.path.length > 0 ? ` (at ${issue.path.join('.')})` : ''}`);
   }
-  const { entities } = parsed.data;
+  const { entities, access } = parsed.data;
   const ids = new Set<string>();
   for (const { id } of entities) {
     if (ids.has(id)) throw new Error(`Entity "${id}" is listed twice`);
     ids.add(id);
   }
+  const problem = access && danglingReference(access, entities);
+  if (problem) throw new Error(`Access: ${problem}`);
   const target = (r: z.infer<typeof reference>): Target => (typeof r === 'string' && !ids.has(r) ? { name: r } : r);
   const links: FoundLink[] = [];
   for (const entity of entities) {
@@ -58,6 +61,7 @@ export function inventorySnapshot(input: unknown): Snapshot {
       listens: listens?.flatMap((port) => [{ port }, ...[runs_on ?? []].flat().filter((r) => typeof r === 'string' && ids.has(r)).map((on) => ({ port, on: on as string }))]),
     })),
     links,
+    access,
   };
 }
 

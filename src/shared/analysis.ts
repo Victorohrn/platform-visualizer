@@ -15,7 +15,7 @@ export function indexLinks(links: Link[]): GraphIndex {
   return { dependencies, dependents };
 }
 
-function push<K, V>(map: Map<K, V[]>, key: K, value: V) {
+export function push<K, V>(map: Map<K, V[]>, key: K, value: V) {
   const list = map.get(key);
   if (list) list.push(value);
   else map.set(key, [value]);

@@ -6,6 +6,7 @@ One map of your applications, servers and networks, and what depends on what. Co
 
 - **Dependencies:** select anything to see what it needs and what needs it, all the way down.
 - **If this fails:** see what goes down with it and what is only at risk because a working replica or a second network remains.
+- **Who has access:** search a user or a resource, see every permission and how it was given, and which ones look excessive.
 - **One entity per real thing:** a VM that Proxmox, Tailscale and SSH all report is drawn once, with everything they know about it.
 
 ## Start
@@ -22,7 +23,7 @@ Open http://127.0.0.1:4680. The first page offers whatever it finds on this mach
 
 ## Connectors
 
-| Connector | What it finds | How it connects |
+| Connector | What it finds on the map | How it connects |
 | --- | --- | --- |
 | Linux server | Networks, listening programs, live connections, neighbours | Local, or your own SSH setup |
 | Docker | Containers, networks, compose dependencies, hosts in settings | Socket, SSH or TLS |
@@ -55,10 +56,17 @@ A private address such as `192.168.1.10` can exist at several sites. It is only 
 
 When a source stops answering, what it reported stays on the map with an unknown status until the next sync that works. When sources disagree about a status, down wins.
 
+## Who has access
+
+**Access** in the top bar switches from the map to an audit of permissions. It lists the most excessive ones first. Search users and accounts to see what somebody can reach and through which group, or search resources to see who can reach them. AWS, Azure, Google Cloud, Kubernetes, inventory files and the push API can report it.
+
+The audit shows what was given, not what is used, and no connector sees everything. [What counts as excessive, and what is not seen](docs/access.md) lists both.
+
 ## Security
 
 - It listens on `127.0.0.1` only. To open it to others, set `HOST` and `PLATFORM_PASSWORD`, and put it behind HTTPS. Anyone with that password can add connectors, which can read files and use the SSH keys of the account it runs as.
 - Settings, secrets included, are stored unencrypted in `data/platform-visualizer.db`, readable by the owner only. To keep a secret out of it, enter `env:NAME` and set that environment variable.
+- The access audit shows who your administrators are. Everyone who can open the map can read it.
 - Environment variables of containers and Terraform state often hold passwords. Only host names, ports and variable names are kept from them.
 
 | Variable | Default | |
@@ -76,4 +84,4 @@ pnpm test
 pnpm typecheck
 ```
 
-`src/server/connectors` holds one file per connector. `src/server/resolve.ts` merges what they report. `src/shared/analysis.ts` answers the dependency and failure questions. `src/web` is the interface.
+`src/server/connectors` holds one file per connector. `src/server/resolve.ts` merges what they report. `src/shared/analysis.ts` answers the dependency and failure questions, and `src/shared/access.ts` rates permissions. `src/web` is the interface.

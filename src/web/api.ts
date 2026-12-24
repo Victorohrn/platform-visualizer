@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import type { Access } from '../shared/access.ts';
 import type { ConnectorInfo, ConnectorSuggestion, ConnectorTypeInfo, Topology } from '../shared/model.ts';
 
 async function call<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
@@ -32,16 +33,19 @@ export const api = {
 
 export interface Platform {
   topology: Topology;
+  access: Access;
   connectors: ConnectorInfo[];
 }
+
+const oldIfSame = <T,>(old: T | undefined, next: T): T => (old && JSON.stringify(old) === JSON.stringify(next) ? old : next);
 
 export function usePlatform(): { platform: Platform | undefined; offline: boolean } {
   const [platform, setPlatform] = useState<Platform>();
   const [offline, setOffline] = useState(false);
 
   const load = useCallback(async () => {
-    const [topology, connectors] = await Promise.all([call<Topology>('/topology'), call<ConnectorInfo[]>('/connectors')]);
-    setPlatform((old) => ({ topology: old && JSON.stringify(old.topology) === JSON.stringify(topology) ? old.topology : topology, connectors }));
+    const [topology, access, connectors] = await Promise.all([call<Topology>('/topology'), call<Access>('/access'), call<ConnectorInfo[]>('/connectors')]);
+    setPlatform((old) => ({ topology: oldIfSame(old?.topology, topology), access: oldIfSame(old?.access, access), connectors }));
     setOffline(false);
   }, []);
 

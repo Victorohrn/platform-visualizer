@@ -1,9 +1,10 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 import type { GraphIndex, Impact } from '../shared/analysis.ts';
 import { KINDS, RELATIONS, type ConnectorInfo, type Entity, type Evidence, type Link, type Relation } from '../shared/model.ts';
 import { KIND_ICONS } from './icons.tsx';
 import type { Highlight } from './Map.tsx';
+import { accessHash, Fact, mapHash, Row, Section } from './parts.tsx';
 
 export type Question = Highlight['question'];
 
@@ -23,13 +24,14 @@ interface Props {
   index: GraphIndex;
   highlight: Highlight;
   connectors: ConnectorInfo[];
+  hasAccess: boolean;
   isolated: boolean;
   onIsolate(isolated: boolean): void;
   onQuestion(question: Question): void;
-  onSelect(id: string | undefined): void;
+  onClose(): void;
 }
 
-export function Inspector({ entity, entities, index, highlight, connectors, isolated, onIsolate, onQuestion, onSelect }: Props) {
+export function Inspector({ entity, entities, index, highlight, connectors, hasAccess, isolated, onIsolate, onQuestion, onClose }: Props) {
   const Icon = KIND_ICONS[entity.kind];
   const panel = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -45,7 +47,7 @@ export function Inspector({ entity, entities, index, highlight, connectors, isol
           <h1>{entity.name}</h1>
           <p>{KINDS[entity.kind].label}{entity.group && ` in ${entity.group}`} · <span className={`status ${entity.status}`}>{STATUS_WORDS[entity.status]}</span></p>
         </div>
-        <button type="button" className="icon-button" onClick={() => onSelect(undefined)} aria-label="Close"><X size={18} aria-hidden /></button>
+        <button type="button" className="icon-button" onClick={onClose} aria-label="Close"><X size={18} aria-hidden /></button>
       </div>
 
       <div className="switch" role="group" aria-label="Show">
@@ -56,14 +58,15 @@ export function Inspector({ entity, entities, index, highlight, connectors, isol
         <input type="checkbox" checked={isolated} onChange={(e) => onIsolate(e.target.checked)} />
         Hide everything else on the map
       </label>
+      {hasAccess && <p className="aside-link"><a href={accessHash('resource', entity.id)}>See who has access</a></p>}
 
       {highlight.question === 'links' ? (
         <>
-          <LinkList tone="needs" title="Depends on" total={highlight.needs.size} links={index.dependencies.get(entity.id) ?? []} end="to" entities={entities} onSelect={onSelect} empty="Nothing that any connector knows of." />
-          <LinkList tone="needed-by" title="Needed by" total={highlight.neededBy.size} links={index.dependents.get(entity.id) ?? []} end="from" entities={entities} onSelect={onSelect} empty="Nothing that any connector knows of." />
+          <LinkList tone="needs" title="Depends on" total={highlight.needs.size} links={index.dependencies.get(entity.id) ?? []} end="to" entities={entities} empty="Nothing that any connector knows of." />
+          <LinkList tone="needed-by" title="Needed by" total={highlight.neededBy.size} links={index.dependents.get(entity.id) ?? []} end="from" entities={entities} empty="Nothing that any connector knows of." />
         </>
       ) : (
-        <Failure highlight={highlight} entities={entities} onSelect={onSelect} />
+        <Failure highlight={highlight} entities={entities} />
       )}
 
       <Section title="Details">
@@ -78,20 +81,9 @@ export function Inspector({ entity, entities, index, highlight, connectors, isol
   );
 }
 
-function Section({ title, note, tone, children }: { title: string; note?: string; tone?: string; children: ReactNode }) {
-  return (
-    <section className={tone}>
-      <h2>{title}{note && <span>{note}</span>}</h2>
-      {children}
-    </section>
-  );
-}
+interface LinkListProps { tone: string; title: string; total: number; links: Link[]; end: 'from' | 'to'; entities: Map<string, Entity>; empty: string }
 
-const Fact = ({ name, children }: { name: string; children: ReactNode }) => (<><dt>{name}</dt><dd>{children}</dd></>);
-
-interface LinkListProps { tone: string; title: string; total: number; links: Link[]; end: 'from' | 'to'; entities: Map<string, Entity>; empty: string; onSelect(id: string): void }
-
-function LinkList({ tone, title, total, links, end, entities, empty, onSelect }: LinkListProps) {
+function LinkList({ tone, title, total, links, end, entities, empty }: LinkListProps) {
   const rows = links
     .flatMap((link) => {
       const entity = entities.get(link[end]);
@@ -105,7 +97,7 @@ function LinkList({ tone, title, total, links, end, entities, empty, onSelect }:
         <ul className="rows">
           {rows.map(({ entity, link }) => {
             const how = [end === 'to' ? RELATIONS[link.relation] : REVERSED[link.relation], link.detail, EVIDENCE_WORDS[link.evidence]].filter(Boolean).join(', ');
-            return <Row key={link.id} entity={entity} note={how} onSelect={onSelect} />;
+            return <Row key={link.id} href={mapHash(entity.id)} Icon={KIND_ICONS[entity.kind]} name={entity.name} note={how} />;
           })}
         </ul>
       )}
@@ -113,19 +105,7 @@ function LinkList({ tone, title, total, links, end, entities, empty, onSelect }:
   );
 }
 
-function Row({ entity, note, onSelect }: { entity: Entity; note: string; onSelect(id: string): void }) {
-  const Icon = KIND_ICONS[entity.kind];
-  return (
-    <li>
-      <button type="button" onClick={() => onSelect(entity.id)}>
-        <Icon size={16} strokeWidth={1.75} aria-hidden />
-        <span><strong>{entity.name}</strong><small>{note}</small></span>
-      </button>
-    </li>
-  );
-}
-
-function Failure({ highlight, entities, onSelect }: { highlight: Highlight & { question: 'failure' }; entities: Map<string, Entity>; onSelect(id: string): void }) {
+function Failure({ highlight, entities }: { highlight: Highlight & { question: 'failure' }; entities: Map<string, Entity> }) {
   const affected = (wanted: Impact) =>
     [...highlight.impact]
       .filter(([, impact]) => impact === wanted)
@@ -139,7 +119,7 @@ function Failure({ highlight, entities, onSelect }: { highlight: Highlight & { q
   return groups.filter((g) => g.members.length > 0).map((group) => (
     <Section key={group.tone} title={group.title} tone={group.tone} note={String(group.members.length)}>
       <p className="quiet">{group.note}</p>
-      <ul className="rows">{group.members.map((entity) => <Row key={entity.id} entity={entity} note={[KINDS[entity.kind].label, entity.group].filter(Boolean).join(' in ')} onSelect={onSelect} />)}</ul>
+      <ul className="rows">{group.members.map((entity) => <Row key={entity.id} href={mapHash(entity.id)} Icon={KIND_ICONS[entity.kind]} name={entity.name} note={[KINDS[entity.kind].label, entity.group].filter(Boolean).join(' in ')} />)}</ul>
     </Section>
   ));
 }
