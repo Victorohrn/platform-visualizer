@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { Access } from '../shared/access.ts';
+import type {
+  AdvisorConfigInfo,
+  AdvisorConfigInput,
+  AdvisorReport,
+  AnalyzeRequest,
+  PlatformDetection,
+} from '../shared/advisor.ts';
 import type { ConnectorInfo, ConnectorSuggestion, ConnectorTypeInfo, Topology } from '../shared/model.ts';
 
 async function call<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
@@ -29,6 +36,13 @@ export const api = {
   remove: (id: string) => call<void>(`/connectors/${id}`, 'DELETE'),
   sync: (id: string) => call<void>(`/connectors/${id}/sync`, 'POST'),
   syncAll: () => call<void>('/sync', 'POST'),
+  advisor: {
+    getConfig: () => call<AdvisorConfigInfo>('/advisor/config'),
+    saveConfig: (config: AdvisorConfigInput) => call<AdvisorConfigInfo>('/advisor/config', 'PUT', config),
+    getReport: () => call<{ report: AdvisorReport | null; detection: PlatformDetection }>('/advisor/report'),
+    analyze: (request: AnalyzeRequest) => call<AdvisorReport>('/advisor/analyze', 'POST', request),
+    clearReport: () => call<void>('/advisor/report', 'DELETE'),
+  },
 };
 
 export interface Platform {

@@ -4,20 +4,26 @@ import { indexLinks, simulateFailure, trace } from '../shared/analysis.ts';
 import type { Kind } from '../shared/model.ts';
 import { indexAccess } from './access-index.ts';
 import { AccessPage } from './AccessPage.tsx';
+import { AdvisorPage } from './AdvisorPage.tsx';
 import { api, usePlatform } from './api.ts';
 import { ConnectorsPage } from './ConnectorsPage.tsx';
 import { Filter } from './Filter.tsx';
 import { Inspector, type Question } from './Inspector.tsx';
 import { InfrastructureMap, type Highlight } from './Map.tsx';
-import { accessHash, mapHash, type AccessView } from './parts.tsx';
+import { accessHash, advisorHash, mapHash, type AccessView } from './parts.tsx';
 import { Search } from './Search.tsx';
 import { Welcome } from './Welcome.tsx';
 
-type Route = { page: 'map'; id?: string } | { page: 'access'; view: AccessView; id?: string } | { page: 'connectors' };
+type Route =
+  | { page: 'map'; id?: string }
+  | { page: 'access'; view: AccessView; id?: string }
+  | { page: 'advisor' }
+  | { page: 'connectors' };
 
 function readRoute(): Route {
   const [page, ...rest] = location.hash.slice(1).split('/').map(decodeURIComponent);
   if (page === 'connectors') return { page };
+  if (page === 'advisor') return { page };
   if (page === 'access') return { page, view: rest[0] === 'resource' ? 'resource' : 'identity', id: rest[1] };
   return { page: 'map', id: rest[0] };
 }
@@ -109,6 +115,7 @@ export function App() {
         <nav aria-label="Pages">
           <a href="#map" aria-current={route.page === 'map' ? 'page' : undefined}>Map</a>
           <a href="#access" aria-current={route.page === 'access' ? 'page' : undefined}>Access</a>
+          <a href={advisorHash()} aria-current={route.page === 'advisor' ? 'page' : undefined}>Advisor</a>
           <a href="#connectors" aria-current={route.page === 'connectors' ? 'page' : undefined}>
             Connectors
             {failing > 0 && <span className="badge" title={`${failing} failing`}>{failing}<span className="visually-hidden"> failing</span></span>}
@@ -131,6 +138,8 @@ export function App() {
         <main className="loading">{offline ? '' : 'Loading'}</main>
       ) : route.page === 'connectors' ? (
         <ConnectorsPage connectors={platform.connectors} />
+      ) : route.page === 'advisor' ? (
+        <AdvisorPage entities={byId} access={platform.access} connectors={platform.connectors} />
       ) : route.page === 'access' ? (
         <AccessPage access={platform.access} index={accessIndex!} entities={byId} connectors={platform.connectors} view={route.view} id={route.id} />
       ) : platform.topology.entities.length === 0 ? (
