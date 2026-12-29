@@ -1,6 +1,8 @@
 import { EventEmitter } from 'node:events';
 import type { Access } from '../shared/access.ts';
+import type { AdvisorConfigInput, AnalyzeRequest } from '../shared/advisor.ts';
 import type { ConnectorInfo, ConnectorSuggestion, ConnectorTypeInfo, Topology } from '../shared/model.ts';
+import { Advisor, AdvisorError } from './advisor.ts';
 import { messageOf, snapshotSchema, type Config, type ConnectorDefinition, type Snapshot } from './connectors/contract.ts';
 import { resolveSources, type Resolved } from './resolve.ts';
 import type { ConnectorSettings, Store, StoredConnector } from './store.ts';
@@ -20,13 +22,15 @@ export class Platform {
   readonly events = new EventEmitter();
   private readonly runs = new Map<string, Run>();
   private readonly store: Store;
+  private readonly advisor: Advisor;
   private readonly types: Map<string, ConnectorDefinition>;
   private cached: Resolved | undefined;
   private timer: NodeJS.Timeout | undefined;
 
-  constructor(store: Store, types: Map<string, ConnectorDefinition>) {
+  constructor(store: Store, types: Map<string, ConnectorDefinition>, options: { advisorFetch?: typeof fetch } = {}) {
     this.store = store;
     this.types = types;
+    this.advisor = new Advisor(store, this, options.advisorFetch);
     this.events.setMaxListeners(0);
   }
 
@@ -51,6 +55,31 @@ export class Platform {
 
   access(): Access {
     return this.resolved().access;
+  }
+
+  advisorConfig() {
+    return this.advisor.getConfig();
+  }
+
+  saveAdvisorConfig(input: AdvisorConfigInput) {
+    return this.advisor.saveConfig(input);
+  }
+
+  advisorReport() {
+    return this.advisor.getReport();
+  }
+
+  clearAdvisorReport() {
+    this.advisor.clearReport();
+  }
+
+  async analyzeWithAdvisor(request: AnalyzeRequest) {
+    try {
+      return await this.advisor.analyze(request);
+    } catch (error) {
+      if (error instanceof AdvisorError) throw new InputError(error.message);
+      throw error;
+    }
   }
 
   connectorTypes(): ConnectorTypeInfo[] {

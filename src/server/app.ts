@@ -4,6 +4,7 @@ import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
+import { advisorConfigInputSchema, analyzeRequestSchema } from '../shared/advisor.ts';
 import { messageOf } from './connectors/contract.ts';
 import { inventorySnapshot } from './connectors/inventory.ts';
 import { InputError, type Platform } from './platform.ts';
@@ -94,6 +95,14 @@ export function createApp(platform: Platform, { password, webRoot }: AppOptions)
 
   app.get('/api/topology', (c) => c.json(platform.topology()));
   app.get('/api/access', (c) => c.json(platform.access()));
+  app.get('/api/advisor/config', (c) => c.json(platform.advisorConfig()));
+  app.put('/api/advisor/config', async (c) => c.json(platform.saveAdvisorConfig(await readBody(c, advisorConfigInputSchema))));
+  app.get('/api/advisor/report', (c) => c.json(platform.advisorReport()));
+  app.post('/api/advisor/analyze', async (c) => c.json(await platform.analyzeWithAdvisor(await readBody(c, analyzeRequestSchema))));
+  app.delete('/api/advisor/report', (c) => {
+    platform.clearAdvisorReport();
+    return c.body(null, 204);
+  });
   app.get('/api/connector-types', (c) => c.json(platform.connectorTypes()));
   app.get('/api/suggestions', async (c) => c.json(await platform.suggestions()));
   app.get('/api/connectors', (c) => c.json(platform.connectors()));
