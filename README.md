@@ -13,7 +13,13 @@ One map of your applications, servers and networks, and what depends on what. Co
 
 ## Start
 
-Needs Node.js 24 or later and pnpm.
+With Docker:
+
+```sh
+PLATFORM_PASSWORD='change-me' docker compose up -d --build
+```
+
+Or from source (needs Node.js 24 or later and pnpm):
 
 ```sh
 pnpm install
@@ -66,29 +72,36 @@ The audit shows what was given, not what is used, and no connector sees everythi
 
 ## Security
 
-- It listens on `127.0.0.1` only. To open it to others, set `HOST` with either `PLATFORM_PASSWORD` or `AUTH_MODE=proxy` behind an authenticating reverse proxy and HTTPS. Anyone who can reach the app can add connectors, which can read files and use the SSH keys of the account it runs as.
-- Settings, secrets included, are stored unencrypted in `data/platform-visualizer.db`, readable by the owner only. To keep a secret out of it, enter `env:NAME` and set that environment variable.
+- Locally it listens on `127.0.0.1` only. The container image listens on `0.0.0.0` and refuses to start unless `PLATFORM_PASSWORD` or `AUTH_MODE=proxy` is set. Put HTTPS in front of any non-local deployment. Anyone who can reach the app can add connectors, which can read files and use the SSH keys of the account it runs as.
+- Settings, secrets included, are stored unencrypted in `platform-visualizer.db` inside `DATA_DIR` (`data/` locally, `/data` in the container), readable by the owner only. To keep a secret out of it, enter `env:NAME` and set that environment variable.
 - The access audit shows who your administrators are. Everyone who can open the map can read it.
 - Environment variables of containers and Terraform state often hold passwords. Only host names, ports and variable names are kept from them.
+- `GET /healthz` returns `{"ok":true}` without user authentication for container health checks and Kubernetes probes.
 
 | Variable | Default | |
 | --- | --- | --- |
 | `PORT` | `4680` | |
-| `HOST` | `127.0.0.1` | Another address requires `PLATFORM_PASSWORD` or `AUTH_MODE=proxy` |
+| `HOST` | `127.0.0.1` (`0.0.0.0` in Docker) | Another address requires `PLATFORM_PASSWORD` or `AUTH_MODE=proxy` |
 | `AUTH_MODE` | inferred | `loopback`, `password`, or `proxy`. Defaults to `password` when `PLATFORM_PASSWORD` is set, `proxy` when `AUTH_PROXY_HEADER` is set, or `loopback` otherwise |
 | `PLATFORM_PASSWORD` | | Sign in with any user name and this password |
 | `AUTH_PROXY_HEADER` | | HTTP header that an auth proxy sets on authenticated requests, such as `X-Forwarded-User` or `X-Auth-Request-User` |
-| `DATA_DIR` | `data` | Settings, last results and your own connectors |
+| `DATA_DIR` | `data` (`/data` in Docker) | Settings, last results and your own connectors |
 
-## Container and Kubernetes
+## Deploy in production
 
-Run locally with Docker Compose:
+Run behind `oauth2-proxy` in Docker (with Platform Visualizer on a private network and no published port):
 
 ```sh
-PLATFORM_PASSWORD='change-me' docker compose up -d --build
+docker compose -f deploy/docker/compose.auth-proxy.yaml up -d --build
 ```
 
-For Docker behind `oauth2-proxy`, Kubernetes manifests (`kubectl apply -k deploy/k8s`), and production auth proxy configuration, see [docs/deployment.md](docs/deployment.md).
+Deploy to Kubernetes with Kustomize (`AUTH_MODE=proxy`, `AUTH_PROXY_HEADER=X-Auth-Request-User`, non-root read-only container, single replica with PVC):
+
+```sh
+kubectl apply -k deploy/k8s
+```
+
+See [docs/deployment.md](docs/deployment.md) for environment variables, the example nginx auth-proxy Ingress (`deploy/k8s/ingress-auth-proxy.yaml`), network isolation, SSE buffering, and configuration for `oauth2-proxy`, Authelia, Authentik, Cloudflare Access, nginx, and Traefik.
 
 ## Development
 
