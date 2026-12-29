@@ -1,0 +1,21 @@
+services:
+  platform-visualizer:
+    build: .
+    image: platform-visualizer:local
+    ports:
+      - "127.0.0.1:4680:4680"
+    environment:
+      PLATFORM_PASSWORD: ${PLATFORM_PASSWORD:-}
+    volumes:
+      - pv-data:/data
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  pv-data:

@@ -5,12 +5,13 @@ import { bodyLimit } from 'hono/body-limit';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import { advisorConfigInputSchema, analyzeRequestSchema } from '../shared/advisor.ts';
+import type { AuthConfig } from './auth.ts';
 import { messageOf } from './connectors/contract.ts';
 import { inventorySnapshot } from './connectors/inventory.ts';
 import { InputError, type Platform } from './platform.ts';
 
 export interface AppOptions {
-  password?: string;
+  auth?: AuthConfig;
   webRoot?: string;
 }
 
@@ -36,11 +37,14 @@ const same = (a: string, b: string) => {
  * apart. Sec-Fetch-Site settles it but is only sent over HTTPS and to this machine. Origin is sent
  * with every change, and is missing only when no browser is involved.
  */
-function fromAnotherSite(c: Context): boolean {
+function fromAnotherSite(c: Context, trustForwardedHost: boolean): boolean {
   const site = c.req.header('sec-fetch-site');
   if (site) return site !== 'same-origin';
   const origin = c.req.header('origin');
-  return origin !== undefined && !(URL.canParse(origin) && new URL(origin).host === c.req.header('host')?.toLowerCase());
+  if (origin === undefined) return false;
+  const forwardedHost = trustForwardedHost ? c.req.header('x-forwarded-host')?.split(',')[0]?.trim().toLowerCase() : undefined;
+  const expectedHost = forwardedHost || c.req.header('host')?.toLowerCase();
+  return !(URL.canParse(origin) && new URL(origin).host === expectedHost);
 }
 
 async function readBody<T>(c: Context, schema: z.ZodType<T>): Promise<T> {
@@ -49,7 +53,7 @@ async function readBody<T>(c: Context, schema: z.ZodType<T>): Promise<T> {
   return parsed.data;
 }
 
-export function createApp(platform: Platform, { password, webRoot }: AppOptions) {
+export function createApp(platform: Platform, { auth = { mode: 'loopback' }, webRoot }: AppOptions) {
   const app = new Hono();
 
   app.onError((error, c) => {
@@ -57,6 +61,8 @@ export function createApp(platform: Platform, { password, webRoot }: AppOptions)
     console.error(error);
     return c.json({ error: 'Something went wrong on the server. Its log has the details.' }, 500);
   });
+
+  app.get('/healthz', (c) => c.json({ ok: true }));
 
   app.use('/api/*', bodyLimit({ maxSize: 20 * 1024 * 1024 }));
 
@@ -76,17 +82,33 @@ export function createApp(platform: Platform, { password, webRoot }: AppOptions)
   });
 
   app.use(async (c, next) => {
-    if (password) {
-      const encoded = /^Basic (.+)$/.exec(c.req.header('authorization') ?? '')?.[1] ?? '';
-      const given = Buffer.from(encoded, 'base64').toString('utf8');
-      if (!same(given.slice(given.indexOf(':') + 1), password)) {
-        return c.text('Sign in with any user name and the password in PLATFORM_PASSWORD.', 401, { 'www-authenticate': 'Basic realm="Platform Visualizer", charset="UTF-8"' });
+    switch (auth.mode) {
+      case 'password': {
+        const encoded = /^Basic (.+)$/.exec(c.req.header('authorization') ?? '')?.[1] ?? '';
+        const given = Buffer.from(encoded, 'base64').toString('utf8');
+        if (!same(given.slice(given.indexOf(':') + 1), auth.password)) {
+          return c.text('Sign in with any user name and the password in PLATFORM_PASSWORD.', 401, { 'www-authenticate': 'Basic realm="Platform Visualizer", charset="UTF-8"' });
+        }
+        break;
       }
-    } else if (!LOOPBACK_HOST.test(c.req.header('host') ?? '')) {
-      // Without a password only this machine may ask, including through a rebound DNS name.
-      return c.text('Set PLATFORM_PASSWORD to use Platform Visualizer from another address.', 403);
+      case 'loopback': {
+        if (!LOOPBACK_HOST.test(c.req.header('host') ?? '')) {
+          return c.text('Set PLATFORM_PASSWORD to use Platform Visualizer from another address.', 403);
+        }
+        break;
+      }
+      case 'proxy': {
+        if (auth.userHeader && !c.req.header(auth.userHeader)?.trim()) {
+          return c.text(`Authentication required. Expected the ${auth.userHeader} header from the auth proxy.`, 401);
+        }
+        break;
+      }
+      default: {
+        const _exhaustive: never = auth;
+        throw new Error(`Unhandled auth mode: ${JSON.stringify(_exhaustive)}`);
+      }
     }
-    if (c.req.method !== 'GET' && fromAnotherSite(c)) return c.json({ error: 'Requests from other sites are not allowed' }, 403);
+    if (c.req.method !== 'GET' && fromAnotherSite(c, auth.mode === 'proxy')) return c.json({ error: 'Requests from other sites are not allowed' }, 403);
     await next();
     c.header('x-content-type-options', 'nosniff');
     c.header('x-frame-options', 'DENY');
@@ -123,8 +145,9 @@ export function createApp(platform: Platform, { password, webRoot }: AppOptions)
     return c.body(null, 202);
   });
 
-  app.get('/api/events', (c) =>
-    streamSSE(c, async (stream) => {
+  app.get('/api/events', (c) => {
+    c.header('x-accel-buffering', 'no');
+    return streamSSE(c, async (stream) => {
       let wake = () => {};
       let changed = true;
       const onChange = () => {
@@ -144,8 +167,8 @@ export function createApp(platform: Platform, { password, webRoot }: AppOptions)
           setTimeout(resolve, 25_000).unref();
         });
       }
-    }),
-  );
+    });
+  });
 
   app.all('/api/*', (c) => c.json({ error: 'Not found' }, 404));
   if (webRoot) {
