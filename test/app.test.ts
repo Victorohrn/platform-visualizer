@@ -106,7 +106,7 @@ describe('access', () => {
   });
 
   test('with a password every page and call needs it', async () => {
-    app = createApp(platform, { password: 'open sesame' });
+    app = createApp(platform, { auth: { mode: 'password', password: 'open sesame' } });
     const as = (password: string) => ({ host: 'viz.example', authorization: `Basic ${Buffer.from(`me:${password}`).toString('base64')}` });
     assert.equal((await call('/api/topology', 'GET', undefined, { host: 'viz.example' })).status, 401);
     assert.equal((await call('/api/topology', 'GET', undefined, as('wrong'))).status, 401);
@@ -119,13 +119,78 @@ describe('access', () => {
   });
 
   test('other websites cannot change anything over plain HTTP either, where browsers only send Origin', async () => {
-    app = createApp(platform, { password: 'open sesame' });
-    const from = (origin?: string) => call('/api/sync', 'POST', undefined, { host: 'viz.lan:4680', authorization: `Basic ${Buffer.from('me:open sesame').toString('base64')}`, ...(origin ? { origin } : {}) });
+    app = createApp(platform, { auth: { mode: 'password', password: 'open sesame' } });
+    const from = (origin?: string, extra: Record<string, string> = {}) =>
+      call('/api/sync', 'POST', undefined, {
+        host: 'viz.lan:4680',
+        authorization: `Basic ${Buffer.from('me:open sesame').toString('base64')}`,
+        ...(origin ? { origin } : {}),
+        ...extra,
+      });
     assert.equal((await from('http://evil.example')).status, 403);
+    assert.equal((await from('http://evil.example', { 'x-forwarded-host': 'evil.example' })).status, 403);
     assert.equal((await from('http://viz.lan:8080')).status, 403, 'another port is another site');
     assert.equal((await from('null')).status, 403);
     assert.equal((await from('http://viz.lan:4680')).status, 202);
     assert.equal((await from()).status, 202, 'scripts send no Origin');
+  });
+
+  test('healthz responds without auth in loopback, password, and proxy modes', async () => {
+    const loopback = await call('/healthz', 'GET', undefined, { host: '10.244.0.5:4680' });
+    assert.equal(loopback.status, 200);
+    assert.deepEqual(await loopback.json(), { ok: true });
+
+    app = createApp(platform, { auth: { mode: 'password', password: 'open sesame' } });
+    const password = await call('/healthz', 'GET', undefined, { host: 'viz.example' });
+    assert.equal(password.status, 200);
+    assert.deepEqual(await password.json(), { ok: true });
+
+    app = createApp(platform, { auth: { mode: 'proxy', userHeader: 'x-forwarded-user' } });
+    const proxy = await call('/healthz', 'GET', undefined, { host: 'viz.example' });
+    assert.equal(proxy.status, 200);
+    assert.deepEqual(await proxy.json(), { ok: true });
+  });
+
+  test('proxy mode with a user header rejects missing or blank headers and still allows push tokens', async () => {
+    const { id } = await add({ token: 'a-long-enough-token' }, 'push');
+    app = createApp(platform, { auth: { mode: 'proxy', userHeader: 'x-forwarded-user' } });
+
+    const missing = await call('/api/topology', 'GET', undefined, { host: 'viz.example' });
+    assert.equal(missing.status, 401);
+    assert.match(await missing.text(), /x-forwarded-user/);
+
+    const blank = await call('/api/topology', 'GET', undefined, { host: 'viz.example', 'x-forwarded-user': '   ' });
+    assert.equal(blank.status, 401);
+
+    const allowed = await call('/api/topology', 'GET', undefined, { host: 'viz.example', 'x-forwarded-user': 'alice@corp.example' });
+    assert.equal(allowed.status, 200);
+
+    const pushed = await call(`/api/push/${id}`, 'PUT', { entities: [] }, { host: 'viz.example', authorization: 'Bearer a-long-enough-token' });
+    assert.equal(pushed.status, 200);
+  });
+
+  test('proxy mode without a user header allows requests with any Host header', async () => {
+    app = createApp(platform, { auth: { mode: 'proxy' } });
+    assert.equal((await call('/api/topology', 'GET', undefined, { host: 'viz.internal:4680' })).status, 200);
+  });
+
+  test('proxy mode compares Origin against X-Forwarded-Host when present', async () => {
+    app = createApp(platform, { auth: { mode: 'proxy', userHeader: 'x-forwarded-user' } });
+    const send = (headers: Record<string, string>) =>
+      call('/api/sync', 'POST', undefined, { host: 'platform-visualizer:4680', 'x-forwarded-user': 'alice', ...headers });
+
+    assert.equal((await send({ 'x-forwarded-host': 'viz.corp.example', origin: 'https://viz.corp.example' })).status, 202);
+    assert.equal((await send({ 'x-forwarded-host': 'viz.corp.example, proxy.internal', origin: 'https://viz.corp.example' })).status, 202);
+    assert.equal((await send({ 'x-forwarded-host': 'viz.corp.example', origin: 'https://evil.example' })).status, 403);
+    assert.equal((await send({ origin: 'http://platform-visualizer:4680' })).status, 202);
+    assert.equal((await send({ origin: 'http://evil.example' })).status, 403);
+  });
+
+  test('SSE events disable proxy buffering', async () => {
+    const response = await call('/api/events');
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('x-accel-buffering'), 'no');
+    await response.body?.cancel();
   });
 
   test('the push API needs the token of its own connector', async () => {
@@ -139,7 +204,7 @@ describe('access', () => {
 
   test('the push API does not ask for the password of the map', async () => {
     const { id } = await add({ token: 'a-long-enough-token' }, 'push');
-    app = createApp(platform, { password: 'open sesame' });
+    app = createApp(platform, { auth: { mode: 'password', password: 'open sesame' } });
     assert.equal((await call(`/api/push/${id}`, 'PUT', { entities: [] }, { authorization: 'Bearer a-long-enough-token' })).status, 200);
   });
 
