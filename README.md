@@ -4,6 +4,8 @@
 
 One map of your applications, servers and networks, and what depends on what. Connectors read the systems you already run, so nothing has to be drawn by hand.
 
+![Platform Visualizer demo showing dependency tracing, failure simulation, dark and light themes, access audit, and connectors](assets/demo.gif)
+
 - **Dependencies:** select anything to see what it needs and what needs it, all the way down.
 - **If this fails:** see what goes down with it and what is only at risk because a working replica or a second network remains.
 - **Who has access:** search a user or a resource, see every permission and how it was given, and which ones look excessive.
