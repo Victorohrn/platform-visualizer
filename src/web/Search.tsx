@@ -82,6 +82,7 @@ export function Search({ entities, onSelect }: { entities: Entity[]; onSelect(id
           e.preventDefault();
         }}
       />
+      {query === '' && <kbd className="kbd" aria-hidden="true">/</kbd>}
       {expanded && (
         <div className="results">
           <ul id="search-results" role="listbox" aria-label="Search results">

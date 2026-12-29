@@ -197,10 +197,12 @@ export function AdvisorPage({ entities, access, connectors }: Props) {
           </p>
         </div>
         <div className="advisor-actions">
-          <button type="button" className="button" disabled={loading} onClick={() => setConfiguring(true)}>
-            <SlidersHorizontal size={15} aria-hidden />
-            Configure AI
-          </button>
+          {(config?.configured || report) && (
+            <button type="button" className="button" disabled={loading} onClick={() => setConfiguring(true)}>
+              <SlidersHorizontal size={15} aria-hidden />
+              Configure AI
+            </button>
+          )}
           <button type="button" className="button primary" disabled={!canAnalyze} onClick={() => void runAnalysis()}>
             {analyzing ? (
               <RefreshCw size={15} aria-hidden className="spinning" />
@@ -223,12 +225,7 @@ export function AdvisorPage({ entities, access, connectors }: Props) {
               <code>{config.model}</code>
             </>
           ) : (
-            <>
-              <span>AI provider not configured.</span>
-              <button type="button" className="text-button" onClick={() => setConfiguring(true)}>
-                Configure AI
-              </button>
-            </>
+            'AI provider not configured.'
           )}
         </span>
         <span className="advisor-status-item">

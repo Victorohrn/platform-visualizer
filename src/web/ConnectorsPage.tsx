@@ -1,11 +1,25 @@
 import { useEffect, useState } from 'react';
-import { Pencil, RefreshCw, Trash2 } from 'lucide-react';
+import {
+  Boxes, Cloud, CloudCog, CloudUpload, Container, FileStack, Globe, HardDrive, Hexagon, Layers, Network,
+  Pencil, Plug, Plus, Radio, RefreshCw, Server, Terminal, Trash2, type LucideIcon,
+} from 'lucide-react';
 import type { ConnectorCategory, ConnectorInfo, ConnectorTypeInfo } from '../shared/model.ts';
 import { api } from './api.ts';
 import { ConnectorDialog } from './ConnectorDialog.tsx';
 import { Suggestions } from './Suggestions.tsx';
 
 const CATEGORIES: ConnectorCategory[] = ['Servers and containers', 'Networks', 'Clouds', 'Everything else'];
+
+const CONNECTOR_ICONS: Record<string, LucideIcon> = {
+  linux: Terminal, docker: Container, kubernetes: Boxes, proxmox: HardDrive, vsphere: Server,
+  tailscale: Network, unifi: Radio, cloudflare: Globe, aws: Cloud, azure: CloudCog, gcp: Hexagon,
+  inventory: FileStack, terraform: Layers, push: CloudUpload,
+};
+
+function ConnectorIcon({ type }: { type: string }) {
+  const Icon = CONNECTOR_ICONS[type] ?? Plug;
+  return <span className="connector-icon"><Icon size={19} strokeWidth={1.75} aria-hidden /></span>;
+}
 
 type Editing = { type: ConnectorTypeInfo; connector?: ConnectorInfo };
 
@@ -36,8 +50,9 @@ export function ConnectorsPage({ connectors }: { connectors: ConnectorInfo[] }) 
             <ul>
               {members.map((type) => (
                 <li key={type.type}>
-                  <span><strong>{type.name}</strong><small>{type.summary}</small></span>
-                  <button type="button" className="button" onClick={() => setEditing({ type })} aria-label={`Add ${type.name}`}>Add</button>
+                  <ConnectorIcon type={type.type} />
+                  <div className="connection-main"><strong>{type.name}</strong><small>{type.summary}</small></div>
+                  <button type="button" className="button" onClick={() => setEditing({ type })} aria-label={`Add ${type.name}`}><Plus size={14} aria-hidden />Add</button>
                 </li>
               ))}
             </ul>
@@ -55,10 +70,12 @@ function Connection({ connector, type, onEdit }: { connector: ConnectorInfo; typ
   const attempt = (action: Promise<unknown>) => void action.then(() => setError(undefined), (e: Error) => setError(e.message));
   const { id, name, state, enabled } = connector;
   const isPush = connector.type === 'push';
+  const status = state === 'ok' && connector.warnings.length > 0 ? 'warning' : state;
   return (
     <li className={enabled ? undefined : 'paused'}>
+      <ConnectorIcon type={connector.type} />
       <div className="connection-main">
-        <strong>{name}</strong>
+        <strong>{enabled && <span className="connector-dot" data-state={status} aria-hidden />}{name}</strong>
         <small>{type?.name ?? connector.type} · <State connector={connector} /></small>
         {enabled && connector.lastError && <p className="error">{connector.lastError}</p>}
         {enabled && !connector.lastError && connector.warnings.map((w) => <p key={w} className="warning">{w}</p>)}
@@ -74,7 +91,7 @@ function Connection({ connector, type, onEdit }: { connector: ConnectorInfo; typ
           </>
         ) : (
           <>
-            <label className="check"><input type="checkbox" checked={enabled} onChange={(e) => attempt(api.update(id, { enabled: e.target.checked }))} />On</label>
+            <label className="check"><input className="toggle" type="checkbox" checked={enabled} onChange={(e) => attempt(api.update(id, { enabled: e.target.checked }))} />On</label>
             {!isPush && <button type="button" className="icon-button" disabled={!enabled || state === 'running'} onClick={() => attempt(api.sync(id))} aria-label={`Sync ${name}`} title="Sync now"><RefreshCw size={16} aria-hidden className={state === 'running' ? 'spinning' : undefined} /></button>}
             <button type="button" className="icon-button" onClick={onEdit} aria-label={`Edit ${name}`} title="Edit"><Pencil size={16} aria-hidden /></button>
             <button type="button" className="icon-button" onClick={() => setConfirming(true)} aria-label={`Remove ${name}`} title="Remove"><Trash2 size={16} aria-hidden /></button>

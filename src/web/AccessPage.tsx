@@ -159,6 +159,7 @@ function Results({ view, entries, selected, query, onQuery, nothing }: ResultsPr
       <div className="search">
         <SearchIcon size={15} aria-hidden />
         <input ref={input} type="search" aria-label={`Search ${noun} by ${hint.toLowerCase()}`} aria-controls="audit-results" placeholder={hint} value={query} onChange={(e) => onQuery(e.target.value)} onKeyDown={onInputKey} />
+        {query === '' && <kbd className="kbd" aria-hidden="true">/</kbd>}
       </div>
       <p className="quiet" role="status">
         {typed

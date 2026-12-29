@@ -33,7 +33,7 @@ export function Row({ href, Icon, name, note, current, children }: RowProps) {
   );
 }
 
-export const TONES: Record<Severity, string> = { high: 'down', medium: 'at-risk', low: '' };
+export const TONES: Record<Severity, string> = { high: 'down', medium: 'at-risk', low: 'low' };
 const SEVERITY_WORDS: Record<Severity, string> = { high: 'High', medium: 'Medium', low: 'Low' };
 
 export const SeverityTag = ({ severity }: { severity: Severity }) => (

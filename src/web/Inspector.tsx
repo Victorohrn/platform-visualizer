@@ -55,7 +55,7 @@ export function Inspector({ entity, entities, index, highlight, connectors, hasA
         <button type="button" aria-pressed={highlight.question === 'failure'} onClick={() => onQuestion('failure')}>If this fails</button>
       </div>
       <label className="check">
-        <input type="checkbox" checked={isolated} onChange={(e) => onIsolate(e.target.checked)} />
+        <input className="toggle" type="checkbox" checked={isolated} onChange={(e) => onIsolate(e.target.checked)} />
         Hide everything else on the map
       </label>
       {hasAccess && <p className="aside-link"><a href={accessHash('resource', entity.id)}>See who has access</a></p>}

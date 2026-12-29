@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { Monitor, Moon, RefreshCw, Sun } from 'lucide-react';
 import { indexLinks, simulateFailure, trace } from '../shared/analysis.ts';
 import type { Kind } from '../shared/model.ts';
 import { indexAccess } from './access-index.ts';
@@ -12,7 +12,50 @@ import { Inspector, type Question } from './Inspector.tsx';
 import { InfrastructureMap, type Highlight } from './Map.tsx';
 import { accessHash, advisorHash, mapHash, type AccessView } from './parts.tsx';
 import { Search } from './Search.tsx';
+import { useTheme } from './theme.ts';
 import { Welcome } from './Welcome.tsx';
+
+const themes = [
+  { option: 'system', label: 'System theme', Icon: Monitor },
+  { option: 'light', label: 'Light mode', Icon: Sun },
+  { option: 'dark', label: 'Dark mode', Icon: Moon },
+] as const;
+
+function ThemeSwitcher() {
+  const [theme, setTheme] = useTheme();
+  return (
+    <div data-theme-switcher role="radiogroup" aria-label="Theme">
+      {themes.map(({ option, label, Icon }, index) => (
+        <button
+          key={option}
+          type="button"
+          data-theme-option={option}
+          role="radio"
+          aria-checked={theme === option}
+          aria-label={label}
+          title={label}
+          tabIndex={theme === option ? 0 : -1}
+          onClick={() => setTheme(option)}
+          onKeyDown={(event) => {
+            let next: number;
+            switch (event.key) {
+              case 'ArrowLeft': case 'ArrowUp': next = (index + themes.length - 1) % themes.length; break;
+              case 'ArrowRight': case 'ArrowDown': next = (index + 1) % themes.length; break;
+              case 'Home': next = 0; break;
+              case 'End': next = themes.length - 1; break;
+              default: return;
+            }
+            event.preventDefault();
+            setTheme(themes[next]!.option);
+            event.currentTarget.parentElement?.querySelectorAll('button')[next]?.focus();
+          }}
+        >
+          <Icon size={16} aria-hidden />
+        </button>
+      ))}
+    </div>
+  );
+}
 
 type Route =
   | { page: 'map'; id?: string }
@@ -131,6 +174,7 @@ export function App() {
             </button>
           </div>
         )}
+        <ThemeSwitcher />
       </header>
       {offline && <p className="offline" role="alert">Lost contact with the server. Showing the last known state and trying again.</p>}
 

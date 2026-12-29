@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef } from 'react';
 import {
-  BaseEdge, Controls, Handle, MiniMap, Position, ReactFlow, ReactFlowProvider, ViewportPortal, useReactFlow,
+  BaseEdge, Controls, Handle, MiniMap, Position, ReactFlow, ReactFlowProvider, ViewportPortal, useReactFlow, useViewportStore,
   type Edge, type EdgeProps, type Node, type NodeProps,
 } from '@xyflow/react';
 import type { Impact } from '../shared/analysis.ts';
@@ -15,11 +15,12 @@ export type Highlight =
 type Tone = 'plain' | 'faded' | 'selected' | 'needs' | 'needed-by' | 'both' | 'down' | 'at-risk' | 'failed';
 
 type EntityNode = Node<{ entity: Entity; tone: Tone }, 'entity'>;
-type LinkEdge = Edge<{ link: Link; tone: Tone }, 'link'>;
+type LinkEdge = Edge<{ link: Link; tone: Tone; hop?: 'direct' | 'indirect' }, 'link'>;
 
 const READABLE_ZOOM = 0.6;
 const HEADING = 64;
 const CONTROLS = 48;
+const INSPECTOR_INSET = 396;
 
 const HANDLES = [
   { type: 'target' as const, position: Position.Left, x: 0, y: NODE_HEIGHT / 2, width: 1, height: 1 },
@@ -64,8 +65,8 @@ const EntityCard = memo(function EntityCard({ data: { entity, tone } }: NodeProp
   return (
     <>
       <Handle type="target" position={Position.Left} isConnectable={false} />
-      <button type="button" className={`card ${tone}`} title={entity.name}>
-        <Icon size={18} strokeWidth={1.75} aria-hidden />
+      <button type="button" className={`card ${tone}`} title={entity.name} value={entity.id}>
+        <span className="card-icon"><Icon size={18} strokeWidth={1.75} aria-hidden /></span>
         <span className="card-text">
           <span className="card-name">{entity.name}</span>
           <span className="card-context">{kind}{context && ` · ${context}`}</span>
@@ -79,8 +80,14 @@ const EntityCard = memo(function EntityCard({ data: { entity, tone } }: NodeProp
 });
 
 const LinkLine = memo(function LinkLine({ id, sourceX, sourceY, targetX, targetY, data }: EdgeProps<LinkEdge>) {
-  const path = routeLink(data!.link.from, data!.link.to, sourceX, sourceY, targetX, targetY);
-  return <BaseEdge id={id} path={path} interactionWidth={0} className={`link ${data!.tone} ${data!.link.evidence}`} />;
+  const { link, tone, hop } = data!;
+  const path = routeLink(link.from, link.to, sourceX, sourceY, targetX, targetY);
+  return (
+    <>
+      {hop && <path d={path} className="link-casing" />}
+      <BaseEdge id={id} path={path} interactionWidth={0} className={`link ${tone} ${link.evidence} ${hop ?? ''}`} />
+    </>
+  );
 });
 
 const nodeTypes = { entity: EntityCard };
@@ -104,6 +111,7 @@ export function InfrastructureMap(props: Props) {
 function MapView({ entities, links, highlight, onSelect }: Props) {
   const flow = useReactFlow<EntityNode, LinkEdge>();
   const layout = useMemo(() => layOut(entities, links), [entities, links]);
+  const bandWidth = useMemo(() => Math.max(...Array.from(layout.positions.values(), (p) => p.x + NODE_WIDTH), 0), [layout]);
 
   const nodes = useMemo(
     () =>
@@ -117,65 +125,77 @@ function MapView({ entities, links, highlight, onSelect }: Props) {
     () =>
       links.map((link): LinkEdge => {
         const tone = linkTone(link, highlight);
-        return { id: link.id, type: 'link', source: link.from, target: link.to, zIndex: tone === 'plain' || tone === 'faded' ? 0 : 1, data: { link, tone } };
+        const active = tone !== 'plain' && tone !== 'faded';
+        const direct = (tone === 'needs' ? link.from : link.to) === highlight?.selected;
+        const hop = active ? (direct ? 'direct' : 'indirect') : undefined;
+        return { id: link.id, type: 'link', source: link.from, target: link.to, zIndex: hop ? 1 : 0, data: { link, tone, hop } };
       }),
     [links, highlight],
   );
 
-  const map = useRef<HTMLDivElement>(null);
+  const paneWidth = useViewportStore((pane) => pane.width);
+  const paneHeight = useViewportStore((pane) => pane.height);
+  const inset = highlight && paneWidth > 820 ? INSPECTOR_INSET : 0;
+  const width = paneWidth - inset;
+  const ready = width > 0 && paneHeight > 0;
+
+  const moveTo = (x: number, y: number, zoom: number) => {
+    const duration = matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 300;
+    void flow.setViewport({ x, y, zoom }, { duration });
+  };
 
   const frame = (ids: Iterable<string>): boolean => {
-    const pane = map.current?.getBoundingClientRect();
     const points = [...ids].flatMap((id) => layout.positions.get(id) ?? []);
-    if (!pane || points.length === 0) return false;
+    if (points.length === 0) return false;
     const left = Math.min(...points.map((p) => p.x)) - GUTTER;
     const right = Math.max(...points.map((p) => p.x)) + NODE_WIDTH + GUTTER;
     const top = Math.min(...points.map((p) => p.y)) - HEADING;
     const bottom = Math.max(...points.map((p) => p.y)) + NODE_HEIGHT + ROW_GAP;
-    const height = pane.height - CONTROLS;
-    const zoom = Math.min(pane.width / (right - left), height / (bottom - top), 1.1);
+    const height = paneHeight - CONTROLS;
+    const zoom = Math.min(width / (right - left), height / (bottom - top), 1.1);
     if (zoom < READABLE_ZOOM) return false;
-    void flow.setViewport({ x: pane.width / 2 - ((left + right) / 2) * zoom, y: height / 2 - ((top + bottom) / 2) * zoom, zoom }, { duration: 300 });
+    moveTo(width / 2 - ((left + right) / 2) * zoom, height / 2 - ((top + bottom) / 2) * zoom, zoom);
     return true;
   };
 
   const centre = (id: string) => {
-    const pane = map.current?.getBoundingClientRect();
     const own = layout.positions.get(id);
-    if (!pane || !own) return;
+    if (!own) return;
     const zoom = Math.max(flow.getZoom(), READABLE_ZOOM);
-    void flow.setViewport({ x: pane.width / 2 - (own.x + NODE_WIDTH / 2) * zoom, y: pane.height / 2 - (own.y + NODE_HEIGHT / 2) * zoom, zoom }, { duration: 300 });
+    moveTo(width / 2 - (own.x + NODE_WIDTH / 2) * zoom, paneHeight / 2 - (own.y + NODE_HEIGHT / 2) * zoom, zoom);
   };
 
   const isVisible = (id: string) => {
-    const pane = map.current?.getBoundingClientRect();
     const own = layout.positions.get(id);
-    if (!pane || !own) return false;
+    if (!own) return false;
     const { x, y, zoom } = flow.getViewport();
     const left = own.x * zoom + x;
     const top = own.y * zoom + y;
-    return left >= 0 && top >= 0 && left + NODE_WIDTH * zoom <= pane.width && top + NODE_HEIGHT * zoom <= pane.height;
+    return left >= 0 && top >= 0 && left + NODE_WIDTH * zoom <= width && top + NODE_HEIGHT * zoom <= paneHeight;
   };
 
   const selected = highlight?.selected;
   const shape = [...layout.positions.keys()].join('\n');
   useEffect(() => {
-    if (frame(layout.positions.keys())) return;
+    if (!ready || frame(layout.positions.keys())) return;
     if (selected) centre(selected);
     else void flow.setViewport({ x: GUTTER * READABLE_ZOOM, y: HEADING * READABLE_ZOOM, zoom: READABLE_ZOOM });
-  }, [flow, shape]);
+  }, [flow, shape, ready]);
 
   const previous = useRef<string>(undefined);
   useEffect(() => {
+    if (!ready) return;
     const opening = previous.current === undefined;
     previous.current = selected;
     if (!selected || !highlight || (!opening && isVisible(selected))) return;
     const concerned = highlight.question === 'failure' ? highlight.impact.keys() : [...highlight.needs.keys(), ...highlight.neededBy.keys()];
     if (!frame([selected, ...concerned]) && !isVisible(selected)) centre(selected);
-  }, [flow, selected]);
+  }, [flow, selected, width, paneHeight]);
 
   return (
-    <div className="map" ref={map}>
+    <div className="map" onFocus={({ target }) => {
+      if (target instanceof HTMLButtonElement && target.matches('.card:focus-visible') && !isVisible(target.value)) centre(target.value);
+    }}>
       <ReactFlow
         aria-label="Infrastructure map"
         nodes={nodes}
@@ -196,12 +216,17 @@ function MapView({ entities, links, highlight, onSelect }: Props) {
       >
         <ViewportPortal>
           {layout.bands.map((band) => (
-            <div key={band.layer} className="band" style={{ transform: `translate(0, ${band.y - 44}px)` }}>
+            <div key={band.layer} className="band" style={{ width: bandWidth, transform: `translate(0, ${band.y - 44}px)` }}>
               <strong>{LAYER_NAMES[band.layer]}</strong> <span>{band.count}</span>
             </div>
           ))}
         </ViewportPortal>
-        <Controls showInteractive={false} position="bottom-left" orientation="horizontal" />
+        <Controls
+          showInteractive={false}
+          position="bottom-left"
+          orientation="horizontal"
+          fitViewOptions={inset ? { padding: { left: '24px', right: `${inset + 24}px`, y: '64px' } } : undefined}
+        />
         {entities.length > 60 && <MiniMap pannable zoomable position="bottom-right" nodeClassName={(node) => `mini ${(node as EntityNode).data.tone}`} />}
       </ReactFlow>
     </div>
