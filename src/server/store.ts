@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { advisorReportSchema, storedAdvisorConfigSchema, type AdvisorReport, type StoredAdvisorConfig } from '../shared/advisor.ts';
 import type { Config, Snapshot } from './connectors/contract.ts';
 
 export interface StoredConnector {
@@ -43,6 +44,16 @@ export class Store {
         last_error TEXT,
         warnings TEXT NOT NULL DEFAULT '[]',
         snapshot TEXT
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS advisor_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        config TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS advisor_reports (
+        id TEXT PRIMARY KEY,
+        generated_at TEXT NOT NULL,
+        report TEXT NOT NULL
       ) STRICT;
     `);
   }
@@ -95,6 +106,32 @@ export class Store {
       .prepare("SELECT json_array_length(snapshot, '$.entities') AS entities, json_array_length(snapshot, '$.links') AS links FROM connectors WHERE id = ?")
       .get(id) as Row | undefined;
     return { entities: Number(row?.entities ?? 0), links: Number(row?.links ?? 0) };
+  }
+
+  getAdvisorConfig(): StoredAdvisorConfig | undefined {
+    const row = this.db.prepare('SELECT config FROM advisor_config WHERE id = 1').get() as Row | undefined;
+    return row ? storedAdvisorConfigSchema.parse(JSON.parse(String(row.config))) : undefined;
+  }
+
+  saveAdvisorConfig(config: StoredAdvisorConfig): void {
+    this.db
+      .prepare('INSERT INTO advisor_config (id, config, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET config = excluded.config, updated_at = excluded.updated_at')
+      .run(JSON.stringify(config), new Date().toISOString());
+  }
+
+  getLatestAdvisorReport(): AdvisorReport | undefined {
+    const row = this.db.prepare('SELECT report FROM advisor_reports ORDER BY generated_at DESC, rowid DESC LIMIT 1').get() as Row | undefined;
+    return row ? advisorReportSchema.parse(JSON.parse(String(row.report))) : undefined;
+  }
+
+  saveAdvisorReport(report: AdvisorReport): void {
+    this.db
+      .prepare('INSERT INTO advisor_reports (id, generated_at, report) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET generated_at = excluded.generated_at, report = excluded.report')
+      .run(report.id, report.generatedAt, JSON.stringify(report));
+  }
+
+  clearAdvisorReports(): void {
+    this.db.prepare('DELETE FROM advisor_reports').run();
   }
 
   close() {
