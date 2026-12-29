@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: platform-visualizer
+  labels:
+    app.kubernetes.io/name: platform-visualizer
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: platform-visualizer
+  ports:
+    - name: http
+      port: 4680
+      targetPort: http
+      protocol: TCP

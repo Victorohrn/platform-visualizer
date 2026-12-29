@@ -1,0 +1,142 @@
+# Deploying Platform Visualizer
+
+Platform Visualizer runs as a single Node.js container and stores state in one SQLite database inside `DATA_DIR` (`/data` in the container image). Run one replica per data volume.
+
+## Authentication modes
+
+Configure request authentication with `AUTH_MODE`, `PLATFORM_PASSWORD`, and `AUTH_PROXY_HEADER`.
+
+| `AUTH_MODE` | Required and optional variables | Behavior |
+| --- | --- | --- |
+| `loopback` | None | Allows requests only when the `Host` header is `localhost`, `127.0.0.1`, or `[::1]`. Startup fails if `HOST` is not a loopback address. |
+| `password` | `PLATFORM_PASSWORD` required | Requires HTTP Basic authentication with any user name and `PLATFORM_PASSWORD`. |
+| `proxy` | `AUTH_PROXY_HEADER` optional | Trusts an authenticating reverse proxy in front of the app. When `AUTH_PROXY_HEADER` is set, requests without a non-empty value in that header receive `401`. |
+
+When `AUTH_MODE` is unset, Platform Visualizer picks `password` if `PLATFORM_PASSWORD` is set, `proxy` if `AUTH_PROXY_HEADER` is set, or `loopback` otherwise. Setting both `PLATFORM_PASSWORD` and `AUTH_PROXY_HEADER` fails at startup.
+
+Two routes bypass user authentication:
+
+- `GET /healthz` returns `200` with `{"ok":true}` for container health checks and Kubernetes probes.
+- `PUT /api/push/:id` authenticates with the connector's own `Authorization: Bearer` token.
+
+## Docker
+
+Build the image from the repository root:
+
+```sh
+docker build -t platform-visualizer:local .
+```
+
+The container listens on `0.0.0.0:4680`, writes data to `/data`, and runs as user `node` (UID `1000`, GID `1000`). Start it with a named volume and a password:
+
+```sh
+docker run -d \
+  --name platform-visualizer \
+  -p 127.0.0.1:4680:4680 \
+  -e PLATFORM_PASSWORD='change-me' \
+  -v pv-data:/data \
+  --read-only \
+  --tmpfs /tmp \
+  --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  platform-visualizer:local
+```
+
+The runtime image includes `ca-certificates` and `openssh-client` so connectors can reach HTTPS endpoints and SSH targets. Pass connector secrets with environment variables referenced as `env:NAME` in connector settings, or mount files such as SSH keys or kubeconfigs read-only so UID `1000` can read them.
+
+## Docker Compose
+
+### Standalone with a password
+
+Start Platform Visualizer on `127.0.0.1:4680` using `compose.yaml`:
+
+```sh
+PLATFORM_PASSWORD='change-me' docker compose up -d --build
+```
+
+Put a TLS-terminating reverse proxy in front of `127.0.0.1:4680` before exposing it on a network.
+
+### Behind oauth2-proxy
+
+`deploy/docker/compose.auth-proxy.yaml` runs Platform Visualizer on a private Docker bridge network with no published ports, behind `oauth2-proxy` listening on `127.0.0.1:4180`. Platform Visualizer uses `AUTH_MODE=proxy` and requires `X-Forwarded-User`.
+
+Generate a 32-byte cookie secret:
+
+```sh
+openssl rand -base64 32 | tr '+/' '-_'
+```
+
+Set the required variables in your shell or an `.env` file, then start the stack:
+
+```sh
+docker compose -f deploy/docker/compose.auth-proxy.yaml up -d --build
+```
+
+Configure the identity provider with these variables:
+
+- **OIDC (default):** set `OAUTH2_PROXY_PROVIDER=oidc`, `OAUTH2_PROXY_OIDC_ISSUER_URL`, `OAUTH2_PROXY_CLIENT_ID`, `OAUTH2_PROXY_CLIENT_SECRET`, `OAUTH2_PROXY_COOKIE_SECRET`, `OAUTH2_PROXY_REDIRECT_URL`, and `OAUTH2_PROXY_EMAIL_DOMAINS`.
+- **GitHub:** set `OAUTH2_PROXY_PROVIDER=github`, `OAUTH2_PROXY_GITHUB_ORG` (optional organization restriction), `OAUTH2_PROXY_CLIENT_ID`, `OAUTH2_PROXY_CLIENT_SECRET`, `OAUTH2_PROXY_COOKIE_SECRET`, `OAUTH2_PROXY_REDIRECT_URL`, and `OAUTH2_PROXY_EMAIL_DOMAINS`.
+- **Google:** set `OAUTH2_PROXY_PROVIDER=google`, `OAUTH2_PROXY_CLIENT_ID`, `OAUTH2_PROXY_CLIENT_SECRET`, `OAUTH2_PROXY_COOKIE_SECRET`, `OAUTH2_PROXY_REDIRECT_URL`, and `OAUTH2_PROXY_EMAIL_DOMAINS` (set this to your company domain, not `*`).
+
+Put your TLS-terminating reverse proxy in front of `127.0.0.1:4180`. For local HTTP testing without TLS, set `OAUTH2_PROXY_COOKIE_SECURE=false`.
+
+## Kubernetes
+
+The manifests in `deploy/k8s/` deploy a PersistentVolumeClaim, a single-replica Deployment, and a ClusterIP Service.
+
+1. Build and push the container image to your registry.
+2. Override the image name in `deploy/k8s/deployment.yaml` or in your own Kustomize overlay.
+3. Apply the manifests:
+
+```sh
+kubectl apply -k deploy/k8s
+```
+
+The Deployment sets these defaults for production safety:
+
+- `replicas: 1` and `strategy.type: Recreate` so only one pod opens the SQLite database at a time.
+- Non-root UID and GID `1000`, `fsGroup: 1000`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, and all Linux capabilities dropped.
+- A PersistentVolumeClaim mounted at `/data` and an `emptyDir` mounted at `/tmp`.
+- Liveness and readiness probes on `GET /healthz`.
+- `AUTH_MODE=proxy` and `AUTH_PROXY_HEADER=X-Auth-Request-User`.
+
+### Exposing with an Ingress and auth proxy
+
+`deploy/k8s/ingress-auth-proxy.yaml` is an example nginx Ingress manifest. It is excluded from `deploy/k8s/kustomization.yaml` because hostnames, TLS secrets, and auth URLs differ per cluster.
+
+Update the host, `secretName`, `auth-url`, and `auth-signin` annotations before applying it:
+
+- For `oauth2-proxy`, keep `auth-url` pointed at `/oauth2/auth`, `auth-signin` at `/oauth2/start?rd=$scheme://$best_http_host$escaped_request_uri`, and `auth-response-headers: "X-Auth-Request-User"`.
+- For Authelia, point `auth-url` at `/api/authz/auth-request`, set `auth-response-headers: "Remote-User"`, and change `AUTH_PROXY_HEADER` on the Deployment to `Remote-User`.
+
+Add a Kubernetes `NetworkPolicy` that allows ingress to port `4680` only from your ingress controller or auth proxy namespace, while still allowing egress for connectors to reach your infrastructure.
+
+## Production auth proxy setup
+
+### Network isolation
+
+Do not publish port `4680` on a public or shared interface when `AUTH_MODE=proxy` is active. Any client that reaches Platform Visualizer directly can forge `AUTH_PROXY_HEADER`.
+
+In Docker, keep Platform Visualizer on a bridge network with no `ports` entry so only the auth proxy container can connect to it. Do not mark that Docker network `internal: true`, because connectors need outbound network access to reach cloud APIs, clusters, and SSH hosts. In Kubernetes, keep the Service as `ClusterIP` and restrict pod ingress with a `NetworkPolicy`.
+
+### Identity headers and CSRF checks
+
+Configure your proxy to strip incoming identity headers from external clients and set `AUTH_PROXY_HEADER` itself after authentication succeeds.
+
+On non-GET requests, Platform Visualizer checks `Sec-Fetch-Site` and `Origin` to block cross-site requests. In `proxy` mode, it compares `Origin` against the first host in `X-Forwarded-Host` and falls back to `Host`. Ensure your proxy forwards `X-Forwarded-Host` or preserves the public `Host` header.
+
+### Streaming SSE updates
+
+The browser subscribes to live updates over Server-Sent Events at `GET /api/events`. Platform Visualizer sends `X-Accel-Buffering: no` on that response. Disable proxy response buffering and increase proxy read timeouts so the stream stays open without stalling updates.
+
+### Common auth proxies
+
+| Proxy | `AUTH_PROXY_HEADER` | Key proxy settings |
+| --- | --- | --- |
+| `oauth2-proxy` (direct proxy) | `X-Forwarded-User` | `OAUTH2_PROXY_PASS_USER_HEADERS=true`, `OAUTH2_PROXY_REVERSE_PROXY=true`, `OAUTH2_PROXY_FLUSH_INTERVAL=500ms` |
+| `oauth2-proxy` (nginx `auth_request`) | `X-Auth-Request-User` | `OAUTH2_PROXY_SET_XAUTHREQUEST=true`, and copy `$upstream_http_x_auth_request_user` in nginx |
+| Authelia | `Remote-User` | Copy `Remote-User` from nginx `auth_request` or Traefik `ForwardAuth` `authResponseHeaders` |
+| Authentik | `X-authentik-username` | Use the Authentik proxy outpost or forward `X-authentik-username` via `ForwardAuth` |
+| Cloudflare Access | `Cf-Access-Authenticated-User-Email` | Route through `cloudflared` on a private network so port `4680` is unreachable outside the tunnel |
+| nginx `auth_request` | Match `auth_request_set` header | Set `proxy_buffering off;` and `proxy_read_timeout 3600s;` on `/api/events` or the whole location |
+| Traefik `ForwardAuth` | Match `authResponseHeaders` header | Forward the user header in `authResponseHeaders`, pass `X-Forwarded-Host`, and keep `flushInterval` low for SSE |

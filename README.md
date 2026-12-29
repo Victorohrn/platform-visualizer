@@ -66,7 +66,7 @@ The audit shows what was given, not what is used, and no connector sees everythi
 
 ## Security
 
-- It listens on `127.0.0.1` only. To open it to others, set `HOST` and `PLATFORM_PASSWORD`, and put it behind HTTPS. Anyone with that password can add connectors, which can read files and use the SSH keys of the account it runs as.
+- It listens on `127.0.0.1` only. To open it to others, set `HOST` with either `PLATFORM_PASSWORD` or `AUTH_MODE=proxy` behind an authenticating reverse proxy and HTTPS. Anyone who can reach the app can add connectors, which can read files and use the SSH keys of the account it runs as.
 - Settings, secrets included, are stored unencrypted in `data/platform-visualizer.db`, readable by the owner only. To keep a secret out of it, enter `env:NAME` and set that environment variable.
 - The access audit shows who your administrators are. Everyone who can open the map can read it.
 - Environment variables of containers and Terraform state often hold passwords. Only host names, ports and variable names are kept from them.
@@ -74,9 +74,21 @@ The audit shows what was given, not what is used, and no connector sees everythi
 | Variable | Default | |
 | --- | --- | --- |
 | `PORT` | `4680` | |
-| `HOST` | `127.0.0.1` | Another address requires `PLATFORM_PASSWORD` |
+| `HOST` | `127.0.0.1` | Another address requires `PLATFORM_PASSWORD` or `AUTH_MODE=proxy` |
+| `AUTH_MODE` | inferred | `loopback`, `password`, or `proxy`. Defaults to `password` when `PLATFORM_PASSWORD` is set, `proxy` when `AUTH_PROXY_HEADER` is set, or `loopback` otherwise |
 | `PLATFORM_PASSWORD` | | Sign in with any user name and this password |
+| `AUTH_PROXY_HEADER` | | HTTP header that an auth proxy sets on authenticated requests, such as `X-Forwarded-User` or `X-Auth-Request-User` |
 | `DATA_DIR` | `data` | Settings, last results and your own connectors |
+
+## Container and Kubernetes
+
+Run locally with Docker Compose:
+
+```sh
+PLATFORM_PASSWORD='change-me' docker compose up -d --build
+```
+
+For Docker behind `oauth2-proxy`, Kubernetes manifests (`kubectl apply -k deploy/k8s`), and production auth proxy configuration, see [docs/deployment.md](docs/deployment.md).
 
 ## Development
 
