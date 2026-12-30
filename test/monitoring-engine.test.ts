@@ -302,6 +302,7 @@ beforeEach(() => {
 afterEach(async () => {
   delete process.env.AUTH_PROXY_ROLE_HEADER;
   delete process.env.MONITORING_REQUIRE_SEPARATE_APPROVER;
+  delete process.env.MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN;
   await platform.stop();
   store.close();
   rmSync(directory, { recursive: true, force: true });
@@ -1485,7 +1486,7 @@ test('Fable P0-1, P0-3 & Astra P0-I: RBAC perimeter covers connectors/advisor/re
   assert.equal((await req(`/api/monitoring/incidents/${cappedInc.id}/resolve`, 'POST', undefined, operator)).status, 403);
   assert.equal((await req(`/api/monitoring/incidents/${cappedInc.id}/resolve`, 'POST', undefined, approver)).status, 200);
 
-  // Proxy mode without explicit RBAC cannot enable remediationEnabled=true (403)!
+  // Proxy mode without explicit RBAC cannot enable remediationEnabled=true (403), even with MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN=true!
   delete process.env.AUTH_PROXY_ROLE_HEADER;
   const unconfiguredRes = await req(
     '/api/monitoring/config',
@@ -1494,6 +1495,125 @@ test('Fable P0-1, P0-3 & Astra P0-I: RBAC perimeter covers connectors/advisor/re
     { 'x-user': 'alice' },
   );
   assert.equal(unconfiguredRes.status, 403);
+
+  process.env.MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN = 'true';
+  const legacyAdminUnconfiguredRes = await req(
+    '/api/monitoring/config',
+    'PUT',
+    { enabled: true, remediationEnabled: true, cooldownMinutes: 15, autoResolveOnRecovery: true },
+    { 'x-user': 'alice' },
+  );
+  assert.equal(legacyAdminUnconfiguredRes.status, 403);
+  delete process.env.MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN;
+});
+
+test('runtime remediation execution fails closed in proxy mode without RBAC even when remediationEnabled=true is persisted in SQLite', async () => {
+  // Persist remediationEnabled=true in SQLite (simulating DB state carried over into unconfigured proxy mode)
+  enableRemediation();
+  makeAutonomousPlaybooks();
+  currentSnapshot = {
+    entities: [{ id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } }],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+
+  // Construct a Platform wired with proxy auth and NO explicit RBAC env vars
+  delete process.env.AUTH_PROXY_ROLE_HEADER;
+  const proxyAuth = { mode: 'proxy', userHeader: 'x-user' } as const;
+  const mockK8sConnector: ConnectorDefinition = {
+    ...kubernetes,
+    collect: async () => currentSnapshot,
+  };
+  const proxyPlatform = new Platform(store, new Map([['kubernetes', mockK8sConnector]]), {
+    auth: proxyAuth,
+    monitoring: {
+      k8sClientFactory: async () => k8sOps,
+      now: () => new Date(clockMs),
+      verifyOptions: { timeoutMs: 50, pollIntervalMs: 5 },
+    },
+  });
+  const proxyApp = createApp(proxyPlatform, { auth: proxyAuth });
+
+  try {
+    const entityId = proxyPlatform.topology().entities[0]!.id;
+
+    // 1. Autonomous run with persisted remediationEnabled=true plans ZERO remediations and executes ZERO K8s writes
+    const autoInc = await proxyPlatform.triggerTroubleshooting({ entityId, mode: 'autonomous' });
+    assert.equal(autoInc.status, 'investigated');
+    assert.equal(autoInc.plannedRemediations.length, 0);
+    assert.ok(autoInc.timeline.some((t) => /AUTH_MODE=proxy/.test(t.detail)));
+    assert.ok(!k8sCalls.some((c) => c.startsWith('rollbackDeployment') || c.startsWith('restartWorkload')));
+    await proxyPlatform.resolveIncident(autoInc.id);
+
+    // 2. Pre-existing awaiting_approval incident cannot be approved/executed in proxy mode without RBAC (even with MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN=true!)
+    const pausedIncident: Incident = {
+      id: 'inc-persisted-approval',
+      version: 1,
+      entityId,
+      canonicalTargetKey: `k8s:conn:${connectorId}:prod:Deployment:api`,
+      correlatedEntityIds: [],
+      entityName: 'api',
+      entityKind: 'workload',
+      group: 'prod',
+      connectorId,
+      connectorType: 'kubernetes',
+      playbookId: BUILTIN_PLAYBOOKS[0]!.id,
+      playbookName: BUILTIN_PLAYBOOKS[0]!.name,
+      mode: 'approval_required',
+      status: 'awaiting_approval',
+      severity: 'high',
+      triggerReason: 'Persisted before proxy RBAC removed',
+      attemptCount: 0,
+      openedAt: new Date(clockMs).toISOString(),
+      updatedAt: new Date(clockMs).toISOString(),
+      restored: false,
+      timeline: [],
+      plannedRemediations: [
+        {
+          stepId: 'rollback-deployment',
+          action: 'k8s_rollback_deployment',
+          title: 'Rollback deployment',
+          target: 'prod/api',
+          rationale: 'Bad rollout',
+          status: 'pending_approval',
+          executionPlan: {
+            operationId: 'op-persisted-1',
+            clusterName: 'Prod Cluster',
+            connectorId,
+            namespace: 'prod',
+            resourceKind: 'Deployment',
+            resourceName: 'api',
+            resourceUid: 'dep-uid-api',
+            expectedGeneration: 2,
+            expectedResourceVersion: '100',
+            currentRevision: 2,
+            targetRevision: 1,
+            targetReplicaSetUid: 'rs-1',
+            targetTemplateHash: 'hash-rev-1',
+            restoredImages: ['api:v1'],
+            diffSummary: [],
+            capturedAt: new Date(clockMs).toISOString(),
+            expiresAt: new Date(clockMs + 60 * 60_000).toISOString(),
+            playbookId: BUILTIN_PLAYBOOKS[0]!.id,
+          },
+        },
+      ],
+    };
+    store.saveIncident(pausedIncident);
+
+    process.env.MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN = 'true';
+    const approveRes = await proxyApp.request(`http://localhost/api/monitoring/incidents/${pausedIncident.id}/approve`, {
+      method: 'POST',
+      headers: { host: 'localhost', 'content-type': 'application/json', 'x-user': 'alice' },
+      body: JSON.stringify({ decision: 'approve' }),
+    });
+    assert.equal(approveRes.status, 403);
+    assert.match(await approveRes.text(), /AUTH_MODE=proxy/);
+    assert.ok(!k8sCalls.some((c) => c.startsWith('rollbackDeployment') || c.startsWith('restartWorkload')));
+  } finally {
+    delete process.env.MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN;
+    await proxyPlatform.stop();
+  }
 });
 
 test('Astra P0-J & P1: deleted no-RCA playbook never generates RCA on skip, explicit targetRevision is honored, and AI prompt only sends allowlisted telemetry', async () => {

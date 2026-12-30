@@ -82,24 +82,7 @@ const adapters: Record<AiProviderId, Adapter> = {
   },
 };
 
-const FORBIDDEN_ENV_PATTERNS: readonly RegExp[] = [
-  /^PLATFORM_PASSWORD$/i,
-  /^AUTH_PROXY_/i,
-  /^MONITORING_/i,
-  /^KUBECONFIG$/i,
-  /^DATABASE_URL$/i,
-  /^AWS_SECRET_/i,
-  /^AWS_SESSION_TOKEN$/i,
-  /^GOOGLE_APPLICATION_CREDENTIALS$/i,
-  /^SSH_/i,
-  /^HOME$/i,
-  /^PATH$/i,
-  /^USER$/i,
-];
-
-function isForbiddenEnvVar(name: string): boolean {
-  return FORBIDDEN_ENV_PATTERNS.some((pattern) => pattern.test(name));
-}
+const ALLOWED_AI_ENV_VAR = /^PV_[A-Z0-9_]+$/;
 
 export function usesDefaultProviderOrigin(baseUrl: string, defaultBaseUrl: string): boolean {
   const trimmed = baseUrl.trim();
@@ -112,11 +95,20 @@ export function usesDefaultProviderOrigin(baseUrl: string, defaultBaseUrl: strin
   }
 }
 
+function isAllowedAiEnvVar(name: string, config: StoredAdvisorConfig): boolean {
+  if (ALLOWED_AI_ENV_VAR.test(name)) return true;
+  const meta = AI_PROVIDERS[config.provider];
+  return name === meta.envKey && usesDefaultProviderOrigin(config.baseUrl, meta.defaultBaseUrl);
+}
+
 export function resolveAiKey(config: StoredAdvisorConfig): string {
-  const name = /^env:([A-Za-z_][A-Za-z0-9_]*)$/.exec(config.apiKey)?.[1];
+  const name = /^env:([A-Za-z_][A-Za-z0-9_]*)$/.exec(config.apiKey.trim())?.[1];
   if (name) {
-    if (isForbiddenEnvVar(name)) {
-      throw new AiError(`Environment variable ${name} cannot be referenced by AI provider config.`);
+    if (!isAllowedAiEnvVar(name, config)) {
+      const meta = AI_PROVIDERS[config.provider];
+      throw new AiError(
+        `Environment variable ${name} cannot be referenced by AI provider config. Use a PV_* variable or ${meta.envKey} with the default provider origin.`,
+      );
     }
     const value = process.env[name]?.trim();
     if (!value) throw new AiError(`The environment variable ${name} is not set`);

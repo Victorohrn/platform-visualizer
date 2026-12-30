@@ -82,13 +82,59 @@ describe('connectors', () => {
     assert.deepEqual(await (await call('/api/topology')).json(), { entities: [], links: [] });
   });
 
-  test('env:NAME is read at sync time and a missing variable is named', async () => {
+  test('env:NAME is read at sync time for PV_* variables, rejects non-PV_* names, and names missing variables', async () => {
     process.env.PV_TEST_SECRET = 'from-env';
     const { id } = await add({ url: 'https://x', password: 'env:PV_TEST_SECRET' });
     await settled(id);
     assert.equal(received.at(-1)!.password, 'from-env');
     delete process.env.PV_TEST_SECRET;
     assert.match((await settled(id)).lastError!, /PV_TEST_SECRET is not set/);
+
+    const savedVars = {
+      GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+      AZURE_CLIENT_SECRET: process.env.AZURE_CLIENT_SECRET,
+      PLATFORM_PASSWORD: process.env.PLATFORM_PASSWORD,
+      ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+    };
+    process.env.GITHUB_TOKEN = 'ghp_host_secret';
+    process.env.AZURE_CLIENT_SECRET = 'az_host_secret';
+    process.env.PLATFORM_PASSWORD = 'platform_secret';
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-host';
+    try {
+      for (const disallowed of [
+        'env:GITHUB_TOKEN',
+        'env:AZURE_CLIENT_SECRET',
+        'env:PLATFORM_PASSWORD',
+        'env:ANTHROPIC_API_KEY',
+        'env:KUBECONFIG',
+        'env:HOME',
+      ]) {
+        const res = await call('/api/connectors', 'POST', {
+          type: 'fake',
+          name: 'blocked',
+          config: { url: 'https://x', password: disallowed },
+        });
+        assert.equal(res.status, 400, `expected 400 for ${disallowed}`);
+        assert.match(await res.text(), /Only PV_\* environment variables are allowed/);
+      }
+
+      // Pre-existing DB row with a disallowed env: ref also fails closed at sync time
+      const legacyId = store.create({
+        type: 'fake',
+        name: 'legacy',
+        enabled: true,
+        intervalMinutes: 15,
+        config: { url: 'https://x', password: 'env:GITHUB_TOKEN' },
+      });
+      await platform.sync(legacyId);
+      const legacy = store.get(legacyId)!;
+      assert.match(legacy.lastError ?? '', /Only PV_\* environment variables are allowed/);
+    } finally {
+      for (const [k, v] of Object.entries(savedVars)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 
   test('missing settings and unknown types are refused', async () => {
@@ -175,15 +221,22 @@ describe('access', () => {
   });
 
   test('proxy mode compares Origin against X-Forwarded-Host when present', async () => {
-    app = createApp(platform, { auth: { mode: 'proxy', userHeader: 'x-forwarded-user' } });
-    const send = (headers: Record<string, string>) =>
-      call('/api/sync', 'POST', undefined, { host: 'platform-visualizer:4680', 'x-forwarded-user': 'alice', ...headers });
+    const prevOperatorUsers = process.env.MONITORING_OPERATOR_USERS;
+    process.env.MONITORING_OPERATOR_USERS = 'alice';
+    try {
+      app = createApp(platform, { auth: { mode: 'proxy', userHeader: 'x-forwarded-user' } });
+      const send = (headers: Record<string, string>) =>
+        call('/api/sync', 'POST', undefined, { host: 'platform-visualizer:4680', 'x-forwarded-user': 'alice', ...headers });
 
-    assert.equal((await send({ 'x-forwarded-host': 'viz.corp.example', origin: 'https://viz.corp.example' })).status, 202);
-    assert.equal((await send({ 'x-forwarded-host': 'viz.corp.example, proxy.internal', origin: 'https://viz.corp.example' })).status, 202);
-    assert.equal((await send({ 'x-forwarded-host': 'viz.corp.example', origin: 'https://evil.example' })).status, 403);
-    assert.equal((await send({ origin: 'http://platform-visualizer:4680' })).status, 202);
-    assert.equal((await send({ origin: 'http://evil.example' })).status, 403);
+      assert.equal((await send({ 'x-forwarded-host': 'viz.corp.example', origin: 'https://viz.corp.example' })).status, 202);
+      assert.equal((await send({ 'x-forwarded-host': 'viz.corp.example, proxy.internal', origin: 'https://viz.corp.example' })).status, 202);
+      assert.equal((await send({ 'x-forwarded-host': 'viz.corp.example', origin: 'https://evil.example' })).status, 403);
+      assert.equal((await send({ origin: 'http://platform-visualizer:4680' })).status, 202);
+      assert.equal((await send({ origin: 'http://evil.example' })).status, 403);
+    } finally {
+      if (prevOperatorUsers === undefined) delete process.env.MONITORING_OPERATOR_USERS;
+      else process.env.MONITORING_OPERATOR_USERS = prevOperatorUsers;
+    }
   });
 
   test('SSE events disable proxy buffering', async () => {

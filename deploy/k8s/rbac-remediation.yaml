@@ -21,14 +21,10 @@ rules:
   - apiGroups: ["apps"]
     resources: ["replicasets", "controllerrevisions"]
     verbs: ["get", "list"]
-  # Inspect and patch workloads for rollback (Deployments) and rolling restart.
+  # Inspect and patch workloads for rollback (Deployments), scaling (Deployments/StatefulSets), and rolling restart.
   - apiGroups: ["apps"]
     resources: ["deployments", "statefulsets", "daemonsets"]
     verbs: ["get", "list", "patch"]
-  # Scale up Deployments and StatefulSets when no HPA owns the workload.
-  - apiGroups: ["apps"]
-    resources: ["deployments/scale", "statefulsets/scale"]
-    verbs: ["get", "patch"]
   # Read HPAs so automated scaling refuses to fight an active autoscaler.
   - apiGroups: ["autoscaling"]
     resources: ["horizontalpodautoscalers"]

@@ -86,6 +86,11 @@ export async function readKubeconfig(
         'Kubeconfig exec credential plugins are disabled by MONITORING_DISALLOW_EXEC_KUBECONFIG=true.',
       );
     }
+    if (options?.inlineSource === true && process.env.KUBECONFIG_ALLOW_EXEC !== 'true') {
+      throw new Error(
+        'Kubeconfig exec credential plugins are disabled for inline kubeconfigs by default. Set KUBECONFIG_ALLOW_EXEC=true to allow them, or use a file-based kubeconfig.',
+      );
+    }
     const env = Object.fromEntries((user.exec.env ?? []).map((e: { name: string; value: string }) => [e.name, e.value]));
     const execInfo = JSON.stringify({ apiVersion: user.exec.apiVersion, kind: 'ExecCredential', spec: { interactive: false } });
     const { status } = parseJson<{ status?: Record<string, string> }>(`The answer of "${user.exec.command}"`, await run(user.exec.command, user.exec.args ?? [], { signal, env: { ...env, KUBERNETES_EXEC_INFO: execInfo } }));

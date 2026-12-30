@@ -1,0 +1,40 @@
+# Reference NetworkPolicy for Platform Visualizer.
+# Restricts ingress to the HTTP port (4680) and egress to DNS, the Kubernetes API,
+# and outbound HTTPS (443). Narrow the ingress `from` and egress `to` selectors to
+# your cluster's auth proxy / ingress controller, API server CIDR, and allowed cloud
+# or AI provider endpoints before applying to production.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: platform-visualizer
+  labels:
+    app.kubernetes.io/name: platform-visualizer
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: platform-visualizer
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Restrict `from` to your auth proxy or ingress controller namespace/pods.
+    - ports:
+        - protocol: TCP
+          port: 4680
+  egress:
+    # Cluster DNS resolution (optionally narrow `to` to kube-system CoreDNS pods).
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Kubernetes API server (6443 is standard; managed clusters may serve on 443).
+    # Narrow `to` with an ipBlock matching your cluster's API server CIDR.
+    - ports:
+        - protocol: TCP
+          port: 6443
+    # Outbound HTTPS for cloud connectors, AI providers, and HTTPS Kubernetes APIs.
+    # Narrow `to` to specific CIDRs or an egress proxy in restricted environments.
+    - ports:
+        - protocol: TCP
+          port: 443

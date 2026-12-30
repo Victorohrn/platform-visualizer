@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { serve } from '@hono/node-server';
 import { createApp } from './app.ts';
-import { parseAuthConfig, type AuthConfig } from './auth.ts';
+import { assertStartupRemediationAuthPolicy, parseAuthConfig, type AuthConfig } from './auth.ts';
 import { loadConnectors } from './connectors/index.ts';
 import { Platform } from './platform.ts';
 import { Store } from './store.ts';
@@ -22,7 +22,14 @@ try {
 }
 
 const store = new Store(dataDirectory);
-const platform = new Platform(store, await loadConnectors(dataDirectory));
+try {
+  assertStartupRemediationAuthPolicy(auth, store.getMonitoringConfig().remediationEnabled, process.env);
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  store.close();
+  process.exit(1);
+}
+const platform = new Platform(store, await loadConnectors(dataDirectory), { auth });
 const app = createApp(platform, { auth, webRoot: existsSync(webRoot) ? webRoot : undefined });
 
 const server = serve({ fetch: app.fetch, hostname: host, port }, () => {

@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { hasExplicitRbacConfig, isLoopbackHost, parseAuthConfig, resolveActor } from '../src/server/auth.ts';
+import {
+  assertStartupRemediationAuthPolicy,
+  hasExplicitRbacConfig,
+  isLoopbackHost,
+  parseAuthConfig,
+  remediationAuthPolicyError,
+  resolveActor,
+} from '../src/server/auth.ts';
 
 describe('isLoopbackHost', () => {
   test('recognizes loopback host values', () => {
@@ -181,7 +188,7 @@ describe('resolveActor', () => {
     );
   });
 
-  test('resolves proxy auth user, unconfigured RBAC flag, and AUTH_PROXY_ROLE_HEADER / env RBAC roles', () => {
+  test('resolves proxy auth user fail-closed to viewer unless MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN=true, and resolves RBAC roles', () => {
     assert.deepEqual(
       resolveActor(
         { mode: 'proxy', userHeader: 'x-forwarded-user' },
@@ -190,7 +197,7 @@ describe('resolveActor', () => {
       ),
       {
         actor: 'carol@example.com',
-        role: 'admin',
+        role: 'viewer',
         authMode: 'proxy',
         verifiedIdentity: true,
         roleUnconfigured: true,
@@ -200,11 +207,11 @@ describe('resolveActor', () => {
       resolveActor(
         { mode: 'proxy', userHeader: 'x-forwarded-user' },
         headersOf({ 'x-forwarded-user': 'carol@example.com' }),
-        { MONITORING_REQUIRE_RBAC: 'true' },
+        { MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN: 'true' },
       ),
       {
         actor: 'carol@example.com',
-        role: 'viewer',
+        role: 'admin',
         authMode: 'proxy',
         verifiedIdentity: true,
         roleUnconfigured: true,
@@ -225,6 +232,67 @@ describe('resolveActor', () => {
         { AUTH_PROXY_ROLE_HEADER: 'X-Roles' },
       ),
       { actor: 'guest', role: 'viewer', authMode: 'proxy', verifiedIdentity: true },
+    );
+  });
+});
+
+describe('remediationAuthPolicyError & assertStartupRemediationAuthPolicy', () => {
+  test('allows loopback and password modes regardless of RBAC env', () => {
+    assert.equal(remediationAuthPolicyError({ mode: 'loopback' }, {}), undefined);
+    assert.equal(remediationAuthPolicyError({ mode: 'password', password: 'secret' }, {}), undefined);
+    assert.doesNotThrow(() => assertStartupRemediationAuthPolicy({ mode: 'loopback' }, true, {}));
+    assert.doesNotThrow(() => assertStartupRemediationAuthPolicy({ mode: 'password', password: 'secret' }, true, {}));
+  });
+
+  test('blocks proxy mode without AUTH_PROXY_HEADER or explicit RBAC when remediation is enabled', () => {
+    assert.match(remediationAuthPolicyError({ mode: 'proxy' }, {}) ?? '', /AUTH_PROXY_HEADER/);
+    assert.match(
+      remediationAuthPolicyError({ mode: 'proxy', userHeader: 'x-user' }, {}) ?? '',
+      /explicit RBAC/,
+    );
+    assert.match(
+      remediationAuthPolicyError(
+        { mode: 'proxy', userHeader: 'x-user' },
+        { MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN: 'true' },
+      ) ?? '',
+      /explicit RBAC/,
+    );
+
+    assert.throws(
+      () => assertStartupRemediationAuthPolicy({ mode: 'proxy' }, true, {}),
+      /AUTH_MODE=proxy/,
+    );
+    assert.throws(
+      () => assertStartupRemediationAuthPolicy({ mode: 'proxy', userHeader: 'x-user' }, true, {}),
+      /explicit RBAC/,
+    );
+    assert.throws(
+      () =>
+        assertStartupRemediationAuthPolicy(
+          { mode: 'proxy', userHeader: 'x-user' },
+          true,
+          { MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN: 'true' },
+        ),
+      /explicit RBAC/,
+    );
+
+    // Persisted remediationEnabled=false is allowed even without RBAC
+    assert.doesNotThrow(() => assertStartupRemediationAuthPolicy({ mode: 'proxy' }, false, {}));
+    assert.doesNotThrow(() =>
+      assertStartupRemediationAuthPolicy({ mode: 'proxy', userHeader: 'x-user' }, false, {}),
+    );
+
+    // Explicit RBAC with AUTH_PROXY_HEADER passes
+    assert.equal(
+      remediationAuthPolicyError({ mode: 'proxy', userHeader: 'x-user' }, { AUTH_PROXY_ROLE_HEADER: 'X-Roles' }),
+      undefined,
+    );
+    assert.doesNotThrow(() =>
+      assertStartupRemediationAuthPolicy(
+        { mode: 'proxy', userHeader: 'x-user' },
+        true,
+        { MONITORING_ADMIN_USERS: 'alice' },
+      ),
     );
   });
 });

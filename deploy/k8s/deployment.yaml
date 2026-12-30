@@ -35,6 +35,16 @@ spec:
               value: proxy
             - name: AUTH_PROXY_HEADER
               value: X-Auth-Request-User
+            - name: AUTH_PROXY_ROLE_HEADER
+              value: X-Auth-Request-Groups
+            - name: MONITORING_DISALLOW_EXEC_KUBECONFIG
+              value: "true"
+            - name: KUBECONFIG_DISALLOW_FILE_REFS
+              value: "true"
+            - name: MONITORING_REQUIRE_SEPARATE_KUBECONFIG
+              value: "true"
+            - name: MONITORING_REQUIRE_SEPARATE_APPROVER
+              value: "true"
           livenessProbe:
             httpGet:
               path: /healthz

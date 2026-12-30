@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, test } from 'node:test';
 import { readKubeconfig } from '../src/server/connectors/kubernetes.ts';
+import { connectionFromConnectorConfig } from '../src/server/monitoring/kubernetes.ts';
 import { request } from '../src/server/io.ts';
 import { IncidentConflictError, Store, hasProtectedRemediation } from '../src/server/store.ts';
 import { type Entity, type Topology } from '../src/shared/model.ts';
@@ -1232,7 +1233,7 @@ test('Store migration v2 -> v3 backfills has_protected_remediation on existing r
   }
 });
 
-test('readKubeconfig enforces MONITORING_DISALLOW_EXEC_KUBECONFIG and blocks file refs on inline kubeconfigs', async () => {
+test('readKubeconfig and connectionFromConnectorConfig deny inline user.exec by default, honor KUBECONFIG_ALLOW_EXEC and MONITORING_DISALLOW_EXEC_KUBECONFIG, and block file refs on inline kubeconfigs', async () => {
   const secretFile = join(directory, 'secret.txt');
   writeFileSync(secretFile, 'top-secret-file-contents', 'utf8');
 
@@ -1243,15 +1244,50 @@ clusters: [{ name: c1, cluster: { server: "https://k8s.local:6443" } }]
 users: [{ name: u1, user: { exec: { apiVersion: client.authentication.k8s.io/v1, command: echo, args: ['{"status":{"token":"tok"}}'] } } }]
 `;
   const prevExecFlag = process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG;
-  process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG = 'true';
+  const prevAllowExec = process.env.KUBECONFIG_ALLOW_EXEC;
+  delete process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG;
+  delete process.env.KUBECONFIG_ALLOW_EXEC;
   try {
+    // Inline kubeconfig with user.exec is denied by default
+    await assert.rejects(
+      readKubeconfig(execConfig, '', directory, undefined, { inlineSource: true }),
+      /KUBECONFIG_ALLOW_EXEC=true/,
+    );
+    await assert.rejects(
+      connectionFromConnectorConfig({ kubeconfig: execConfig }, undefined, 'read'),
+      /KUBECONFIG_ALLOW_EXEC=true/,
+    );
+    await assert.rejects(
+      connectionFromConnectorConfig({ remediationKubeconfig: execConfig }, undefined, 'write'),
+      /KUBECONFIG_ALLOW_EXEC=true/,
+    );
+
+    // Explicitly setting KUBECONFIG_ALLOW_EXEC=true allows inline user.exec
+    process.env.KUBECONFIG_ALLOW_EXEC = 'true';
+    const allowedInline = await readKubeconfig(execConfig, '', directory, undefined, { inlineSource: true });
+    assert.equal(allowedInline.headers.authorization, 'Bearer tok');
+    const allowedConn = await connectionFromConnectorConfig({ kubeconfig: execConfig }, undefined, 'read');
+    assert.equal(allowedConn.headers.authorization, 'Bearer tok');
+
+    // MONITORING_DISALLOW_EXEC_KUBECONFIG=true overrides KUBECONFIG_ALLOW_EXEC=true and blocks both inline and file-based exec
+    process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG = 'true';
     await assert.rejects(
       readKubeconfig(execConfig, '', directory),
+      /MONITORING_DISALLOW_EXEC_KUBECONFIG=true/,
+    );
+    await assert.rejects(
+      readKubeconfig(execConfig, '', directory, undefined, { inlineSource: true }),
+      /MONITORING_DISALLOW_EXEC_KUBECONFIG=true/,
+    );
+    await assert.rejects(
+      connectionFromConnectorConfig({ remediationKubeconfig: execConfig }, undefined, 'write'),
       /MONITORING_DISALLOW_EXEC_KUBECONFIG=true/,
     );
   } finally {
     if (prevExecFlag === undefined) delete process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG;
     else process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG = prevExecFlag;
+    if (prevAllowExec === undefined) delete process.env.KUBECONFIG_ALLOW_EXEC;
+    else process.env.KUBECONFIG_ALLOW_EXEC = prevAllowExec;
   }
 
   const fileRefTokenConfig = `

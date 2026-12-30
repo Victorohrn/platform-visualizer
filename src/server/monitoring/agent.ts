@@ -26,7 +26,7 @@ import {
   type TimelineStatus,
 } from '../../shared/monitoring.ts';
 import { generateAiJson, prepareAiConfig, type AiPrompts } from '../ai.ts';
-import type { ActorContext } from '../auth.ts';
+import { remediationAuthPolicyError, type ActorContext, type AuthConfig } from '../auth.ts';
 import { messageOf, text, type Config } from '../connectors/contract.ts';
 import { HttpError } from '../io.ts';
 import type { Store, StoredConnector } from '../store.ts';
@@ -85,6 +85,7 @@ export interface AgentDependencies {
   now(): Date;
   signal?: AbortSignal;
   actor?: ActorContext;
+  auth?: AuthConfig;
   verifyOptions?: Pick<VerifyHealthOptions, 'timeoutMs' | 'pollIntervalMs'>;
 }
 
@@ -750,6 +751,17 @@ function buildExecutionPlan(
   };
 }
 
+function getRemediationAuthPolicyError(deps: AgentDependencies): string | undefined {
+  if (deps.auth) {
+    const err = remediationAuthPolicyError(deps.auth);
+    if (err) return err;
+  }
+  if (deps.actor?.authMode === 'proxy' && (!deps.actor.verifiedIdentity || deps.actor.roleUnconfigured)) {
+    return 'Automated remediation cannot run in AUTH_MODE=proxy without AUTH_PROXY_HEADER and explicit RBAC configuration (AUTH_PROXY_ROLE_HEADER or MONITORING_*_USERS).';
+  }
+  return undefined;
+}
+
 function planRemediations(
   playbook: Playbook,
   state: DiagnosticState,
@@ -758,6 +770,7 @@ function planRemediations(
   nowDate: Date,
   topology: Topology,
   connectors: StoredConnector[],
+  authPolicyError?: string,
 ): {
   planned: PlannedRemediation[];
   decisionSummary: string;
@@ -779,6 +792,13 @@ function planRemediations(
       planned: [],
       decisionSummary:
         'Remediation is disabled by monitoring policy (remediationEnabled=false); running diagnostics and RCA in read-only mode.',
+    };
+  }
+
+  if (authPolicyError) {
+    return {
+      planned: [],
+      decisionSummary: `Remediation blocked by auth policy: ${authPolicyError}`,
     };
   }
 
@@ -2518,6 +2538,10 @@ async function executeRemediationsAndConclude(
     if (!config.remediationEnabled) {
       throw new MonitoringConflictError('Remediation is disabled by monitoring policy (remediationEnabled=false).');
     }
+    const authPolicyError = getRemediationAuthPolicyError(deps);
+    if (authPolicyError) {
+      throw new MonitoringForbiddenError(authPolicyError);
+    }
 
     const canonicalTargetKey = incident.canonicalTargetKey ?? `entity:${incident.entityId}`;
     const actorName = deps.actor?.actor ?? incident.approvedBy ?? 'autonomous-policy';
@@ -2553,6 +2577,10 @@ async function executeRemediationsAndConclude(
       }
       if (!liveConfig.remediationEnabled) {
         throw new MonitoringConflictError('Remediation is disabled by monitoring policy (remediationEnabled=false).');
+      }
+      const liveAuthPolicyError = getRemediationAuthPolicyError(deps);
+      if (liveAuthPolicyError) {
+        throw new MonitoringForbiddenError(liveAuthPolicyError);
       }
 
       const writeK8s = await getK8sClient(incident, state, deps, k8sCache, pinnedConnectorId, 'write');
@@ -2598,10 +2626,14 @@ async function executeRemediationsAndConclude(
         throw new Error('Playbook run was cancelled');
       }
 
-      // Re-check live emergencyStop immediately prior to dispatch.
+      // Re-check live emergencyStop and auth policy immediately prior to dispatch.
       const preDispatchConfig = deps.store.getMonitoringConfig();
       if (preDispatchConfig.emergencyStop || !preDispatchConfig.remediationEnabled) {
         throw new MonitoringConflictError('Remediation blocked by live monitoring configuration before dispatch.');
+      }
+      const preDispatchAuthError = getRemediationAuthPolicyError(deps);
+      if (preDispatchAuthError) {
+        throw new MonitoringForbiddenError(preDispatchAuthError);
       }
 
       const stepNow = deps.now().toISOString();
@@ -2928,6 +2960,7 @@ export async function runPlaybookAgent(
     nowDate,
     deps.topology(),
     deps.connectors(),
+    getRemediationAuthPolicyError(deps),
   );
   incident.plannedRemediations = planned;
   incident.evidenceCapturedAt = nowDate.toISOString();
@@ -3019,6 +3052,10 @@ export async function resumePlaybookAgent(
       }
       if (!config.remediationEnabled) {
         throw new MonitoringConflictError('Remediation is disabled by monitoring policy (remediationEnabled=false).');
+      }
+      const authPolicyError = getRemediationAuthPolicyError(deps);
+      if (authPolicyError) {
+        throw new MonitoringForbiddenError(authPolicyError);
       }
       for (const rem of incident.plannedRemediations) {
         if (rem.status === 'pending_approval') {

@@ -598,8 +598,15 @@ export function normalizeClusterServerUrl(server: string): string {
   }
 }
 
-function assertExecAllowed(source: string, contextName: string): void {
-  if (process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG !== 'true') return;
+function assertExecAllowed(
+  source: string,
+  contextName: string,
+  options?: { inlineSource?: boolean },
+): void {
+  const disallowAll = process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG === 'true';
+  const disallowInline =
+    options?.inlineSource === true && process.env.KUBECONFIG_ALLOW_EXEC !== 'true';
+  if (!disallowAll && !disallowInline) return;
   const parsed = parseYaml<{
     'current-context'?: string;
     contexts?: { name: string; context: { user: string } }[];
@@ -610,7 +617,12 @@ function assertExecAllowed(source: string, contextName: string): void {
   const ctx = parsed.contexts?.find((c) => c.name === wanted)?.context;
   const user = ctx ? parsed.users?.find((u) => u.name === ctx.user)?.user : undefined;
   if (user?.exec) {
-    throw new Error('Kubeconfig exec credential plugins are disabled by MONITORING_DISALLOW_EXEC_KUBECONFIG=true.');
+    if (disallowAll) {
+      throw new Error('Kubeconfig exec credential plugins are disabled by MONITORING_DISALLOW_EXEC_KUBECONFIG=true.');
+    }
+    throw new Error(
+      'Kubeconfig exec credential plugins are disabled for inline kubeconfigs by default. Set KUBECONFIG_ALLOW_EXEC=true to allow them, or use a file-based kubeconfig.',
+    );
   }
 }
 
@@ -623,7 +635,7 @@ export async function connectionFromConnectorConfig(
     const remediationKubeconfig = text(config, 'remediationKubeconfig');
     const remediationContext = text(config, 'remediationContext');
     if (remediationKubeconfig) {
-      assertExecAllowed(remediationKubeconfig, remediationContext);
+      assertExecAllowed(remediationKubeconfig, remediationContext, { inlineSource: true });
       try {
         return await readKubeconfig(
           remediationKubeconfig,
@@ -644,13 +656,14 @@ export async function connectionFromConnectorConfig(
   }
 
   const inlineKubeconfig = text(config, 'kubeconfig');
+  const inlineSource = Boolean(inlineKubeconfig);
   const path = (text(config, 'path') || DEFAULT_KUBECONFIG).replace(/^~(?=\/)/, homedir());
   const source = inlineKubeconfig || (await readFile(path, 'utf8'));
   const contextName = text(config, 'context');
-  assertExecAllowed(source, contextName);
+  assertExecAllowed(source, contextName, { inlineSource });
   try {
     return await readKubeconfig(source, contextName, dirname(path), signal, {
-      inlineSource: Boolean(inlineKubeconfig),
+      inlineSource,
     });
   } catch (error) {
     throw new Error(redactText(messageOf(error)));

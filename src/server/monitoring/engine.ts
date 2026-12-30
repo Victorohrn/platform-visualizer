@@ -24,7 +24,7 @@ import {
   type ScanResponse,
   type TriggerTroubleshootingInput,
 } from '../../shared/monitoring.ts';
-import type { ActorContext } from '../auth.ts';
+import { remediationAuthPolicyError, type ActorContext, type AuthConfig } from '../auth.ts';
 import { messageOf, type Config } from '../connectors/contract.ts';
 import {
   IncidentConflictError,
@@ -64,6 +64,7 @@ export interface MonitorEngineHost {
 }
 
 export interface MonitorEngineOptions {
+  auth?: AuthConfig;
   fetch?: typeof fetch;
   k8sClientFactory?: K8sClientFactory;
   now?: () => Date;
@@ -90,6 +91,7 @@ function entityPriority(entity: Entity): number {
 export class MonitorEngine {
   private readonly store: Store;
   private readonly host: MonitorEngineHost;
+  private readonly auth: AuthConfig;
   private readonly fetchImpl: typeof fetch;
   private readonly k8sClientFactory: K8sClientFactory;
   private readonly nowFn: () => Date;
@@ -106,6 +108,7 @@ export class MonitorEngine {
   constructor(store: Store, host: MonitorEngineHost, options: MonitorEngineOptions = {}) {
     this.store = store;
     this.host = host;
+    this.auth = options.auth ?? { mode: 'loopback' };
     this.fetchImpl = options.fetch ?? fetch;
     this.k8sClientFactory = options.k8sClientFactory ?? defaultK8sClientFactory;
     this.nowFn = options.now ?? (() => new Date());
@@ -254,22 +257,23 @@ export class MonitorEngine {
   }
 
   saveConfig(input: MonitoringConfigInput, actor: ActorContext = LOCAL_ACTOR): MonitoringConfig {
-    if (
-      input.remediationEnabled === true &&
-      actor.authMode === 'proxy' &&
-      (!actor.verifiedIdentity || actor.roleUnconfigured)
-    ) {
-      this.recordAudit(
-        actor,
-        'monitoring.config.update',
-        'monitoring_config',
-        'default',
-        'denied',
-        'Refused enabling remediation in proxy mode without verified AUTH_PROXY_HEADER identity and explicit RBAC configuration',
-      );
-      throw new MonitoringForbiddenError(
-        'Cannot enable automated remediation in proxy mode without AUTH_PROXY_HEADER and explicit RBAC configuration (AUTH_PROXY_ROLE_HEADER or MONITORING_ADMIN_USERS).',
-      );
+    if (input.remediationEnabled === true) {
+      const policyError =
+        remediationAuthPolicyError(this.auth) ??
+        (actor.authMode === 'proxy' && (!actor.verifiedIdentity || actor.roleUnconfigured)
+          ? 'Cannot enable automated remediation in proxy mode without AUTH_PROXY_HEADER and explicit RBAC configuration (AUTH_PROXY_ROLE_HEADER or MONITORING_*_USERS).'
+          : undefined);
+      if (policyError) {
+        this.recordAudit(
+          actor,
+          'monitoring.config.update',
+          'monitoring_config',
+          'default',
+          'denied',
+          policyError,
+        );
+        throw new MonitoringForbiddenError(policyError);
+      }
     }
 
     const current = this.store.getMonitoringConfig();
@@ -1003,6 +1007,25 @@ export class MonitorEngine {
       );
     }
 
+    if (input.decision === 'approve') {
+      const authPolicyError =
+        remediationAuthPolicyError(this.auth) ??
+        (actor.authMode === 'proxy' && (!actor.verifiedIdentity || actor.roleUnconfigured)
+          ? 'Automated remediation cannot run in AUTH_MODE=proxy without AUTH_PROXY_HEADER and explicit RBAC configuration (AUTH_PROXY_ROLE_HEADER or MONITORING_*_USERS).'
+          : undefined);
+      if (authPolicyError) {
+        this.recordAudit(
+          actor,
+          'monitoring.incident.approve',
+          'incident',
+          incidentId,
+          'denied',
+          authPolicyError,
+        );
+        throw new MonitoringForbiddenError(authPolicyError);
+      }
+    }
+
     if (
       input.decision === 'approve' &&
       process.env.MONITORING_REQUIRE_SEPARATE_APPROVER === 'true' &&
@@ -1067,14 +1090,14 @@ export class MonitorEngine {
             );
             return result;
           } catch (error) {
-            if (error instanceof MonitoringConflictError) {
+            if (error instanceof MonitoringConflictError || error instanceof MonitoringForbiddenError) {
               this.recordAudit(
                 actor,
                 `monitoring.incident.${input.decision}.outcome`,
                 'incident',
                 incidentId,
-                'failed',
-                `Remediation conflict on ${incidentId}: ${messageOf(error)}`,
+                error instanceof MonitoringForbiddenError ? 'denied' : 'failed',
+                `Remediation blocked on ${incidentId}: ${messageOf(error)}`,
               );
               throw error;
             }
@@ -1179,6 +1202,7 @@ export class MonitorEngine {
       now: this.nowFn,
       signal,
       actor,
+      auth: this.auth,
       ...(this.verifyOptions ? { verifyOptions: this.verifyOptions } : {}),
     };
   }

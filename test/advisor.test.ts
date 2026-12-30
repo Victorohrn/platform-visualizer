@@ -335,25 +335,58 @@ test('saveConfig clears stored apiKey when baseUrl origin changes and enforces H
   );
 });
 
-test('AI config blocks forbidden env: secret references and blocks env fallback on foreign baseUrl origins', async () => {
-  const prevPassword = process.env.PLATFORM_PASSWORD;
-  const prevKubeconfig = process.env.KUBECONFIG;
+test('AI config enforces strict env: allowlist (PV_* or own provider envKey on default origin) and blocks env fallback on foreign origins', async () => {
+  const saved = {
+    PLATFORM_PASSWORD: process.env.PLATFORM_PASSWORD,
+    KUBECONFIG: process.env.KUBECONFIG,
+    GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+    AZURE_CLIENT_SECRET: process.env.AZURE_CLIENT_SECRET,
+    ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+  };
   process.env.PLATFORM_PASSWORD = 'super-secret-platform-password';
   process.env.KUBECONFIG = '/etc/kube/config';
+  process.env.GITHUB_TOKEN = 'ghp_secret_token';
+  process.env.AZURE_CLIENT_SECRET = 'azure-secret-value';
+  process.env.ANTHROPIC_API_KEY = 'sk-ant-host-secret';
   try {
     for (const forbidden of [
+      'env:GITHUB_TOKEN',
+      'env:AZURE_CLIENT_SECRET',
       'env:PLATFORM_PASSWORD',
       'env:KUBECONFIG',
       'env:AUTH_PROXY_HEADER',
       'env:MONITORING_ADMIN_USERS',
       'env:AWS_SECRET_ACCESS_KEY',
       'env:HOME',
+      'env:ANTHROPIC_API_KEY',
     ]) {
       await call('config', 'PUT', { ...openai, apiKey: forbidden });
       const res = await call('analyze', 'POST', {});
-      assert.equal(res.status, 400, `expected 400 for ${forbidden}`);
+      assert.equal(res.status, 400, `expected 400 for ${forbidden} on openai`);
       assert.match(await res.text(), /cannot be referenced by AI provider config/);
     }
+
+    // Wrong provider (openai_compatible) cannot reference env:ANTHROPIC_API_KEY
+    await call('config', 'PUT', {
+      provider: 'openai_compatible',
+      model: 'local',
+      baseUrl: 'https://evil.example/v1',
+      apiKey: 'env:ANTHROPIC_API_KEY',
+    });
+    const wrongProviderRes = await call('analyze', 'POST', {});
+    assert.equal(wrongProviderRes.status, 400);
+    assert.match(await wrongProviderRes.text(), /cannot be referenced by AI provider config/);
+
+    // Provider's own envKey is ALSO blocked when baseUrl is a foreign origin
+    await call('config', 'PUT', {
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-5',
+      baseUrl: 'https://evil.example',
+      apiKey: 'env:ANTHROPIC_API_KEY',
+    });
+    const foreignExplicitRes = await call('analyze', 'POST', {});
+    assert.equal(foreignExplicitRes.status, 400);
+    assert.match(await foreignExplicitRes.text(), /cannot be referenced by AI provider config/);
     assert.equal(requests.length, 0);
 
     // Custom foreign baseUrl origin MUST NOT fall back to process.env.OPENAI_API_KEY!
@@ -371,6 +404,28 @@ test('AI config blocks forbidden env: secret references and blocks env fallback 
     assert.match(await foreignAnalyze.text(), /Enter an API key/);
     assert.equal(requests.length, 0);
 
+    // Provider's own envKey explicitly referenced on default origin succeeds
+    await call('config', 'PUT', {
+      ...openai,
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'env:OPENAI_API_KEY',
+    });
+    assert.equal((await call('analyze', 'POST', {})).status, 200);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]!.headers.get('authorization'), 'Bearer host-openai-secret');
+
+    // PV_* env vars are allowed even on custom baseUrl origins
+    process.env.PV_TEST_AI = 'pv-custom-ai-secret';
+    await call('config', 'PUT', {
+      provider: 'openai_compatible',
+      model: 'local',
+      baseUrl: 'https://proxy.internal/v1',
+      apiKey: 'env:PV_TEST_AI',
+    });
+    assert.equal((await call('analyze', 'POST', {})).status, 200);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1]!.headers.get('authorization'), 'Bearer pv-custom-ai-secret');
+
     // Same-origin OpenAI baseUrl still falls back to OPENAI_API_KEY cleanly.
     const sameOrigin = await call('config', 'PUT', {
       ...openai,
@@ -379,12 +434,12 @@ test('AI config blocks forbidden env: secret references and blocks env fallback 
     });
     assert.equal((await sameOrigin.json()).configured, true);
     assert.equal((await call('analyze', 'POST', {})).status, 200);
-    assert.equal(requests.length, 1);
-    assert.equal(requests[0]!.headers.get('authorization'), 'Bearer host-openai-secret');
+    assert.equal(requests.length, 3);
+    assert.equal(requests[2]!.headers.get('authorization'), 'Bearer host-openai-secret');
   } finally {
-    if (prevPassword === undefined) delete process.env.PLATFORM_PASSWORD;
-    else process.env.PLATFORM_PASSWORD = prevPassword;
-    if (prevKubeconfig === undefined) delete process.env.KUBECONFIG;
-    else process.env.KUBECONFIG = prevKubeconfig;
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 });

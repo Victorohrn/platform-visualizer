@@ -11,7 +11,7 @@ import type {
   TriggerTroubleshootingInput,
 } from '../shared/monitoring.ts';
 import { Advisor, AdvisorError } from './advisor.ts';
-import type { ActorContext } from './auth.ts';
+import type { ActorContext, AuthConfig } from './auth.ts';
 import { messageOf, snapshotSchema, type Config, type ConnectorDefinition, type Snapshot } from './connectors/contract.ts';
 import type { K8sClientFactory } from './monitoring/agent.ts';
 import {
@@ -35,6 +35,7 @@ export class ForbiddenError extends Error {}
 export class ConflictError extends Error {}
 
 export interface PlatformOptions {
+  auth?: AuthConfig;
   advisorFetch?: typeof fetch;
   monitoring?: {
     fetch?: typeof fetch;
@@ -79,6 +80,7 @@ export class Platform {
         },
       },
       {
+        auth: options.auth,
         fetch: options.monitoring?.fetch ?? options.advisorFetch,
         k8sClientFactory: options.monitoring?.k8sClientFactory,
         now: options.monitoring?.now,
@@ -350,6 +352,7 @@ export class Platform {
       if (typeof value !== (field.type === 'boolean' ? 'boolean' : 'string')) throw new InputError(`"${field.label}" has the wrong type`);
       if (field.required && String(value).trim() === '') throw new InputError(`"${field.label}" is required`);
       if (field.options && value !== '' && !field.options.some((o) => o.value === value)) throw new InputError(`"${field.label}" is not one of its options`);
+      parseAllowedConnectorEnvRef(value);
       checked[field.key] = value;
     }
     if (type === 'push') {
@@ -441,10 +444,25 @@ function readPushToken(config: Config): string {
   return token;
 }
 
+const ENV_REF_PATTERN = /^env:([A-Za-z_][A-Za-z0-9_]*)$/;
+const ALLOWED_CONNECTOR_ENV_VAR = /^PV_[A-Z0-9_]+$/;
+
+function parseAllowedConnectorEnvRef(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const name = ENV_REF_PATTERN.exec(value.trim())?.[1];
+  if (!name) return undefined;
+  if (!ALLOWED_CONNECTOR_ENV_VAR.test(name)) {
+    throw new InputError(
+      `Environment variable ${name} cannot be referenced by connector config. Only PV_* environment variables are allowed.`,
+    );
+  }
+  return name;
+}
+
 function withEnvironment(config: Config): Config {
   return Object.fromEntries(
     Object.entries(config).map(([key, value]) => {
-      const name = typeof value === 'string' ? /^env:([A-Za-z_][A-Za-z0-9_]*)$/.exec(value.trim())?.[1] : undefined;
+      const name = parseAllowedConnectorEnvRef(value);
       if (!name) return [key, value];
       const fromEnvironment = process.env[name];
       if (!fromEnvironment) throw new Error(`The environment variable ${name} is not set`);

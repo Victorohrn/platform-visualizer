@@ -44,13 +44,37 @@ function parseUserList(raw: string | undefined): Set<string> {
 }
 
 export function hasExplicitRbacConfig(env: NodeJS.ProcessEnv = process.env): boolean {
-  if (env.AUTH_PROXY_ROLE_HEADER?.trim()) return true;
+  const roleHeader = env.AUTH_PROXY_ROLE_HEADER?.trim();
+  if (roleHeader && HEADER_NAME.test(roleHeader)) return true;
   return (
     parseUserList(env.MONITORING_ADMIN_USERS).size > 0 ||
     parseUserList(env.MONITORING_APPROVER_USERS).size > 0 ||
     parseUserList(env.MONITORING_OPERATOR_USERS).size > 0 ||
     parseUserList(env.MONITORING_VIEWER_USERS).size > 0
   );
+}
+
+export function remediationAuthPolicyError(
+  auth: AuthConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  if (auth.mode !== 'proxy') return undefined;
+  if (!auth.userHeader || !hasExplicitRbacConfig(env)) {
+    return 'Automated remediation cannot run in AUTH_MODE=proxy without AUTH_PROXY_HEADER and explicit RBAC configuration (AUTH_PROXY_ROLE_HEADER or MONITORING_*_USERS).';
+  }
+  return undefined;
+}
+
+export function assertStartupRemediationAuthPolicy(
+  auth: AuthConfig,
+  remediationEnabled: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  if (!remediationEnabled) return;
+  const error = remediationAuthPolicyError(auth, env);
+  if (error) {
+    throw new Error(error);
+  }
 }
 
 export function parseAuthConfig(env: NodeJS.ProcessEnv, host: string): AuthConfig {
@@ -189,10 +213,11 @@ export function resolveActor(
         const role: MonitoringRole = higherRole(headerRole.role, envRole.role) ?? 'viewer';
         return { actor, role, authMode: 'proxy', verifiedIdentity: true };
       }
-      const requireRbac = env.MONITORING_REQUIRE_RBAC?.trim().toLowerCase() === 'true';
+      const allowUnconfiguredProxyAdmin =
+        env.MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN?.trim().toLowerCase() === 'true';
       return {
         actor,
-        role: requireRbac ? 'viewer' : 'admin',
+        role: allowUnconfiguredProxyAdmin ? 'admin' : 'viewer',
         authMode: 'proxy',
         verifiedIdentity: true,
         roleUnconfigured: true,

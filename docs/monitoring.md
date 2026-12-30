@@ -6,7 +6,7 @@ Platform Visualizer watches topology changes across connectors, debounces outage
 
 Monitoring starts in a **read-only** posture:
 
-- `remediationEnabled` is **`false`** by default. Playbooks run diagnostics, correlate changes, and generate RCA reports without mutating cluster resources until an admin explicitly opts in. In `AUTH_MODE=proxy`, enabling remediation also requires a verified `AUTH_PROXY_HEADER` identity and explicit RBAC configuration (`AUTH_PROXY_ROLE_HEADER` or `MONITORING_*_USERS`).
+- `remediationEnabled` is **`false`** by default. Playbooks run diagnostics, correlate changes, and generate RCA reports without mutating cluster resources until an admin explicitly opts in. In `AUTH_MODE=proxy`, enabling or running automated remediation requires a verified `AUTH_PROXY_HEADER` identity and explicit RBAC configuration (`AUTH_PROXY_ROLE_HEADER` or `MONITORING_*_USERS`). The server refuses to start if `remediationEnabled=true` is persisted in SQLite without them, and execution-time checks fail closed as well.
 - `collectPodLogs` is **`false`** by default. Enable it only when you want redacted container log excerpts stored on incidents.
 - `sendTelemetryToAi` is **`false`** by default. Even when an AI Advisor provider is configured, incident telemetry is never sent externally unless `sendTelemetryToAi` is enabled. When enabled, only an explicit allowlist of redacted summary fields is sent, and AI is strictly advisory: it may only refine prose `summary`, `rootCause`, and `preventiveActions`, never deterministic evidence, impact, change correlation, or restoration records.
 - `deniedNamespaces` blocks `kube-system`, `kube-public`, and `kube-node-lease` by default. Setting `allowedNamespaces` switches to an explicit allowlist.
@@ -79,13 +79,19 @@ Configure roles and security guardrails via environment variables:
 | `MONITORING_APPROVER_USERS` | Comma-separated usernames granted `approver`. |
 | `MONITORING_OPERATOR_USERS` | Comma-separated usernames granted `operator`. |
 | `MONITORING_VIEWER_USERS` | Comma-separated usernames granted `viewer`. |
-| `MONITORING_REQUIRE_RBAC` | Set to `true` to default authenticated proxy users to `viewer` when no role header or user list is configured. |
+| `MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN` | Authenticated proxy users default to `viewer` when no role header or user list is configured (fail-closed). Set to `true` only to opt into legacy `admin` access for non-remediation routes without explicit RBAC (automated remediation remains blocked). |
 | `MONITORING_REQUIRE_SEPARATE_APPROVER` | Set to `true` (with `AUTH_MODE=proxy` + `AUTH_PROXY_HEADER`) to enforce four-eyes approval (approver must differ from `triggeredBy`). |
 | `MONITORING_REQUIRE_SEPARATE_KUBECONFIG` | Set to `true` to require a dedicated `remediationKubeconfig` on Kubernetes connectors before executing cluster mutations. |
-| `MONITORING_DISALLOW_EXEC_KUBECONFIG` | Set to `true` to block kubeconfigs that invoke external `exec` credential plugins. |
+| `MONITORING_DISALLOW_EXEC_KUBECONFIG` | Set to `true` to unconditionally block all kubeconfigs that invoke external `exec` credential plugins (overrides `KUBECONFIG_ALLOW_EXEC`). |
+| `KUBECONFIG_ALLOW_EXEC` | Inline kubeconfigs deny `user.exec` credential plugins by default. Set to `true` only if inline kubeconfigs must execute credential plugins (still denied when `MONITORING_DISALLOW_EXEC_KUBECONFIG=true`). |
 | `KUBECONFIG_DISALLOW_FILE_REFS` | Set to `true` to block local file path references (`certificate-authority`, `client-certificate`, `client-key`, `tokenFile`) in kubeconfigs; inline kubeconfigs always block file references by default. |
 
-In loopback mode (`127.0.0.1`), local access runs as `local-operator` (`admin`). Headerless `AUTH_MODE=proxy` (without `AUTH_PROXY_HEADER`) fails closed to `anonymous-proxy` (`viewer`).
+In loopback mode (`127.0.0.1`), local access runs as `local-operator` (`admin`). Headerless `AUTH_MODE=proxy` (without `AUTH_PROXY_HEADER`) and authenticated proxy users without explicit RBAC configuration both fail closed to `viewer`.
+
+## Environment Variable References (`env:NAME`)
+
+- **Connectors**: `env:NAME` references in connector configuration only allow variables matching `PV_*` (`/^PV_[A-Z0-9_]+$/`). All other host environment variables are rejected.
+- **AI providers**: `env:NAME` references in AI Advisor configuration only allow `PV_*` variables, or the selected provider's own default environment variable (for example `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`) when using that provider's default origin.
 
 ## Immutable Audit Log
 
@@ -93,4 +99,4 @@ Every connector mutation, sync trigger, AI advisor configuration/analysis action
 
 ## Kubernetes Permissions and Credential Separation
 
-Platform Visualizer never reads Kubernetes `Secret` objects. Keep the discovery `kubeconfig` strictly read-only and supply a separate least-privilege **`remediationKubeconfig`** (and optional `remediationContext`) on the Kubernetes connector for remediation writes. Set `MONITORING_REQUIRE_SEPARATE_KUBECONFIG=true` to refuse writes when `remediationKubeconfig` is not configured. For namespace-scoped remediation, apply the least-privilege manifest in [`deploy/k8s/rbac-remediation.yaml`](../deploy/k8s/rbac-remediation.yaml) to each target application namespace instead of granting cluster-wide admin roles.
+Platform Visualizer never reads Kubernetes `Secret` objects. Keep the discovery `kubeconfig` strictly read-only and supply a separate least-privilege **`remediationKubeconfig`** (and optional `remediationContext`) on the Kubernetes connector for remediation writes. Set `MONITORING_REQUIRE_SEPARATE_KUBECONFIG=true` to refuse writes when `remediationKubeconfig` is not configured. For Kubernetes deployments, use the hardened defaults in [`deploy/k8s/deployment.yaml`](../deploy/k8s/deployment.yaml), apply the least-privilege namespace-scoped manifest in [`deploy/k8s/rbac-remediation.yaml`](../deploy/k8s/rbac-remediation.yaml) to each target application namespace instead of granting cluster-wide admin roles, and restrict pod ingress/egress with [`deploy/k8s/networkpolicy.yaml`](../deploy/k8s/networkpolicy.yaml).
