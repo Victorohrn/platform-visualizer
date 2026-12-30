@@ -9,6 +9,7 @@ One map of your applications, servers and networks, and what depends on what. Co
 - **Dependencies:** select anything to see what it needs and what needs it, all the way down.
 - **If this fails:** see what goes down with it and what is only at risk because a working replica or a second network remains.
 - **Who has access:** search a user or a resource, see every permission and how it was given, and which ones look excessive.
+- **Monitoring and playbooks:** watch topology state changes, investigate outages with structured RCA, and optionally run approval-gated Kubernetes rollbacks, restarts, scaling, or node cordoning ([docs/monitoring.md](docs/monitoring.md)).
 - **One entity per real thing:** a VM that Proxmox, Tailscale and SSH all report is drawn once, with everything they know about it.
 
 ## Start

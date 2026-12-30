@@ -34,11 +34,19 @@ server.on('error', (error: NodeJS.ErrnoException) => {
   process.exit(1);
 });
 
+const SHUTDOWN_TIMEOUT_MS = 12_000;
+
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, async () => {
+    const forceExit = setTimeout(() => {
+      console.error(`Shutdown timed out after ${SHUTDOWN_TIMEOUT_MS / 1000}s; forcing exit.`);
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS);
+    forceExit.unref();
     server.close();
     await platform.stop();
     store.close();
+    clearTimeout(forceExit);
     process.exit(0);
   });
 }

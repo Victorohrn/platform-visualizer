@@ -4,16 +4,25 @@ import type { AdvisorConfigInput, AnalyzeRequest } from '../shared/advisor.ts';
 import type { ConnectorInfo, ConnectorSuggestion, ConnectorTypeInfo, Topology } from '../shared/model.ts';
 import type {
   ApproveRemediationInput,
+  AuditEvent,
   MonitoringConfigInput,
   NormalizedPlaybookInput,
   TriggerTroubleshootingInput,
 } from '../shared/monitoring.ts';
 import { Advisor, AdvisorError } from './advisor.ts';
+import type { ActorContext } from './auth.ts';
 import { messageOf, snapshotSchema, type Config, type ConnectorDefinition, type Snapshot } from './connectors/contract.ts';
 import type { K8sClientFactory } from './monitoring/agent.ts';
-import { MonitorEngine, MonitoringInputError, MonitoringNotFoundError } from './monitoring/engine.ts';
+import {
+  MonitorEngine,
+  MonitoringConflictError,
+  MonitoringForbiddenError,
+  MonitoringInputError,
+  MonitoringNotFoundError,
+} from './monitoring/engine.ts';
+import type { VerifyHealthOptions } from './monitoring/kubernetes.ts';
 import { resolveSources, type Resolved } from './resolve.ts';
-import type { ConnectorSettings, Store, StoredConnector } from './store.ts';
+import { IncidentConflictError, type ConnectorSettings, type Store, type StoredConnector } from './store.ts';
 
 const SYNC_TIMEOUT_MS = 5 * 60_000;
 const SCHEDULER_TICK_MS = 15_000;
@@ -21,6 +30,8 @@ const DETECT_TIMEOUT_MS = 800;
 
 export class InputError extends Error {}
 export class NotFoundError extends Error {}
+export class ForbiddenError extends Error {}
+export class ConflictError extends Error {}
 
 export interface PlatformOptions {
   advisorFetch?: typeof fetch;
@@ -28,6 +39,7 @@ export interface PlatformOptions {
     fetch?: typeof fetch;
     k8sClientFactory?: K8sClientFactory;
     now?: () => Date;
+    verifyOptions?: Pick<VerifyHealthOptions, 'timeoutMs' | 'pollIntervalMs'>;
   };
 }
 
@@ -45,6 +57,7 @@ export class Platform {
   private readonly types: Map<string, ConnectorDefinition>;
   private cached: Resolved | undefined;
   private timer: NodeJS.Timeout | undefined;
+  private stopping = false;
 
   constructor(store: Store, types: Map<string, ConnectorDefinition>, options: PlatformOptions = {}) {
     this.store = store;
@@ -57,6 +70,7 @@ export class Platform {
         connectors: () => this.store.list(),
         resolveConnectorConfig: (connector) => withEnvironment(connector.config),
         triggerSync: (connectorId) => {
+          if (this.stopping) return;
           void this.sync(connectorId);
         },
         onChange: () => {
@@ -67,18 +81,21 @@ export class Platform {
         fetch: options.monitoring?.fetch ?? options.advisorFetch,
         k8sClientFactory: options.monitoring?.k8sClientFactory,
         now: options.monitoring?.now,
+        verifyOptions: options.monitoring?.verifyOptions,
       },
     );
     this.events.setMaxListeners(0);
   }
 
   start() {
+    this.stopping = false;
     this.monitor.start();
     this.syncDue();
     this.timer = setInterval(() => this.syncDue(), SCHEDULER_TICK_MS);
   }
 
   async stop() {
+    this.stopping = true;
     clearInterval(this.timer);
     for (const run of this.runs.values()) run.abort.abort();
     await Promise.all([...this.runs.values()].map((r) => r.done));
@@ -126,8 +143,8 @@ export class Platform {
     return this.monitor.getConfig();
   }
 
-  saveMonitoringConfig(input: MonitoringConfigInput) {
-    return this.monitor.saveConfig(input);
+  saveMonitoringConfig(input: MonitoringConfigInput, actor?: ActorContext) {
+    return this.monitor.saveConfig(input, actor);
   }
 
   playbooks() {
@@ -138,16 +155,16 @@ export class Platform {
     return this.monitor.getPlaybook(id);
   }
 
-  createPlaybook(input: NormalizedPlaybookInput) {
-    return this.monitor.createPlaybook(input);
+  createPlaybook(input: NormalizedPlaybookInput, actor?: ActorContext) {
+    return this.monitor.createPlaybook(input, actor);
   }
 
-  updatePlaybook(id: string, input: NormalizedPlaybookInput) {
-    return this.monitor.updatePlaybook(id, input);
+  updatePlaybook(id: string, input: NormalizedPlaybookInput, actor?: ActorContext) {
+    return this.monitor.updatePlaybook(id, input, actor);
   }
 
-  deletePlaybook(id: string) {
-    return this.monitor.deletePlaybook(id);
+  deletePlaybook(id: string, actor?: ActorContext) {
+    return this.monitor.deletePlaybook(id, actor);
   }
 
   incidents(limit?: number) {
@@ -158,44 +175,76 @@ export class Platform {
     return this.monitor.getIncident(id);
   }
 
-  deleteIncident(id: string) {
-    return this.monitor.deleteIncident(id);
+  async deleteIncident(id: string, actor?: ActorContext) {
+    try {
+      return await this.monitor.deleteIncident(id, actor);
+    } catch (error) {
+      this.rethrowMonitoringError(error);
+    }
   }
 
-  resolveIncident(id: string) {
-    return this.monitor.resolveIncident(id);
+  async resolveIncident(id: string, actor?: ActorContext) {
+    try {
+      return await this.monitor.resolveIncident(id, actor);
+    } catch (error) {
+      this.rethrowMonitoringError(error);
+    }
   }
 
   entityChanges(options?: { entityId?: string; limit?: number }) {
     return this.monitor.listChanges(options);
   }
 
-  scanMonitoring() {
-    return this.monitor.scan();
+  auditEvents(limit?: number): AuditEvent[] {
+    return this.monitor.listAuditEvents(limit);
+  }
+
+  recordMonitoringAccessDenied(
+    actor: ActorContext,
+    action: string,
+    targetType: string,
+    targetId: string,
+    detail: string,
+  ): void {
+    this.monitor.recordAudit(actor, action, targetType, targetId, 'denied', detail);
+  }
+
+  async scanMonitoring(actor?: ActorContext) {
+    try {
+      return await this.monitor.scan(actor);
+    } catch (error) {
+      this.rethrowMonitoringError(error);
+    }
   }
 
   waitForMonitoringIdle() {
     return this.monitor.waitForIdle();
   }
 
-  async triggerTroubleshooting(input: TriggerTroubleshootingInput) {
+  async triggerTroubleshooting(input: TriggerTroubleshootingInput, actor?: ActorContext) {
     try {
-      return await this.monitor.triggerTroubleshooting(input);
+      return await this.monitor.triggerTroubleshooting(input, actor);
     } catch (error) {
-      if (error instanceof MonitoringNotFoundError) throw new NotFoundError(error.message);
-      if (error instanceof MonitoringInputError) throw new InputError(error.message);
-      throw error;
+      this.rethrowMonitoringError(error);
     }
   }
 
-  async approveRemediation(incidentId: string, input: ApproveRemediationInput) {
+  async approveRemediation(incidentId: string, input: ApproveRemediationInput, actor?: ActorContext) {
     try {
-      return await this.monitor.approveRemediation(incidentId, input);
+      return await this.monitor.approveRemediation(incidentId, input, actor);
     } catch (error) {
-      if (error instanceof MonitoringNotFoundError) throw new NotFoundError(error.message);
-      if (error instanceof MonitoringInputError) throw new InputError(error.message);
-      throw error;
+      this.rethrowMonitoringError(error);
     }
+  }
+
+  private rethrowMonitoringError(error: unknown): never {
+    if (error instanceof MonitoringNotFoundError) throw new NotFoundError(error.message);
+    if (error instanceof MonitoringInputError) throw new InputError(error.message);
+    if (error instanceof MonitoringForbiddenError) throw new ForbiddenError(error.message);
+    if (error instanceof MonitoringConflictError || error instanceof IncidentConflictError) {
+      throw new ConflictError(error.message);
+    }
+    throw error;
   }
 
   connectorTypes(): ConnectorTypeInfo[] {
@@ -297,6 +346,7 @@ export class Platform {
   }
 
   private syncDue() {
+    if (this.stopping) return;
     for (const connector of this.store.list()) {
       const last = connector.lastAttemptAt ? Date.parse(connector.lastAttemptAt) : 0;
       if (connector.enabled && Date.now() - last >= connector.intervalMinutes * 60_000) void this.sync(connector.id);
@@ -304,6 +354,7 @@ export class Platform {
   }
 
   sync(id: string): Promise<void> {
+    if (this.stopping) return Promise.resolve();
     const running = this.runs.get(id);
     if (running) return running.done;
     const connector = this.store.get(id);
@@ -331,13 +382,13 @@ export class Platform {
         warn: (message) => warnings.add(message),
       });
       const snapshot = snapshotSchema.parse(found);
-      if (!cancelled.aborted) {
+      if (!cancelled.aborted && !this.stopping) {
         this.store.recordSuccess(connector.id, snapshot, [...warnings]);
         this.cached = undefined;
         void this.monitor.onTopologyChanged();
       }
     } catch (error) {
-      if (cancelled.aborted) return;
+      if (cancelled.aborted || this.stopping) return;
       this.store.recordFailure(connector.id, timeout.aborted ? `Gave up after ${SYNC_TIMEOUT_MS / 60_000} minutes` : messageOf(error));
     }
   }
@@ -345,7 +396,9 @@ export class Platform {
   receive(id: string, snapshot: Snapshot) {
     this.store.recordSuccess(id, snapshot, []);
     this.changed();
-    void this.monitor.onTopologyChanged();
+    if (!this.stopping) {
+      void this.monitor.onTopologyChanged();
+    }
   }
 
   pushToken(id: string): string | undefined {

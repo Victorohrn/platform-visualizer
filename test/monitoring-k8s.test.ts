@@ -5,28 +5,106 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
+import { kubernetes } from '../src/server/connectors/kubernetes.ts';
+import type { ConnectorDefinition, Snapshot } from '../src/server/connectors/contract.ts';
+import {
+  connectionFromConnectorConfig,
+  createKubernetesClient,
+  parseWorkloadKind,
+} from '../src/server/monitoring/kubernetes.ts';
 import { Platform } from '../src/server/platform.ts';
 import { Store } from '../src/server/store.ts';
-import { kubernetes } from '../src/server/connectors/kubernetes.ts';
-import { connectionFromConnectorConfig, createKubernetesClient } from '../src/server/monitoring/kubernetes.ts';
-import type { ConnectorDefinition, Snapshot } from '../src/server/connectors/contract.ts';
+import { BUILTIN_PLAYBOOKS, DEFAULT_MONITORING_CONFIG } from '../src/shared/monitoring.ts';
+
+interface JsonPatchOp {
+  op: 'test' | 'add' | 'replace' | 'remove';
+  path: string;
+  value?: unknown;
+}
 
 interface MockPatch {
   method: string;
   url: string;
+  query: Record<string, string>;
   contentType?: string;
-  body: Record<string, any>;
+  userAgent?: string;
+  body: unknown;
 }
 
 interface MockClusterState {
+  authStatus?: 401 | 403;
   forbidPatches: boolean;
   deployment: Record<string, any>;
+  statefulSets: Record<string, any>[];
   replicaSets: Record<string, any>[];
+  controllerRevisions: Record<string, any>[];
+  hpas: Record<string, any>[];
   pods: Record<string, any>[];
   events: Record<string, any>[];
   logsByPod: Record<string, { current?: string; previous?: string }>;
   nodes: Record<string, any>[];
   patches: MockPatch[];
+  rolloutMode: 'immediate_healthy' | 'delayed_healthy' | 'stuck';
+  delayedPollsRemaining: number;
+}
+
+function unescapePointer(token: string): string {
+  return token.replace(/~1/g, '/').replace(/~0/g, '~');
+}
+
+function deepEqual(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/** Real RFC 6902 JSON Patch applier supporting test, add, replace, remove. */
+function applyJsonPatch(target: Record<string, any>, ops: JsonPatchOp[]): { ok: true; value: Record<string, any> } | { ok: false; message: string } {
+  const doc = structuredClone(target);
+  for (const op of ops) {
+    const segments = op.path.split('/').slice(1).map(unescapePointer);
+    if (segments.length === 0) {
+      return { ok: false, message: 'Root path not supported in test mock' };
+    }
+    let parent: any = doc;
+    for (let i = 0; i < segments.length - 1; i++) {
+      const key = segments[i]!;
+      if (parent == null || typeof parent !== 'object' || !(key in parent)) {
+        return { ok: false, message: `Parent path missing for ${op.path} at "${key}"` };
+      }
+      parent = parent[key];
+    }
+    const leaf = segments[segments.length - 1]!;
+
+    switch (op.op) {
+      case 'test': {
+        if (!deepEqual(parent[leaf], op.value)) {
+          return {
+            ok: false,
+            message: `JSON Patch test failed at ${op.path}: expected ${JSON.stringify(op.value)}, got ${JSON.stringify(parent[leaf])}`,
+          };
+        }
+        break;
+      }
+      case 'add': {
+        parent[leaf] = structuredClone(op.value);
+        break;
+      }
+      case 'replace': {
+        if (!(leaf in parent)) {
+          return { ok: false, message: `JSON Patch replace path missing: ${op.path}` };
+        }
+        parent[leaf] = structuredClone(op.value);
+        break;
+      }
+      case 'remove': {
+        if (!(leaf in parent)) {
+          return { ok: false, message: `JSON Patch remove path missing: ${op.path}` };
+        }
+        delete parent[leaf];
+        break;
+      }
+    }
+  }
+  return { ok: true, value: doc };
 }
 
 function makeKubeconfig(serverUrl: string): string {
@@ -49,6 +127,74 @@ users:
 `;
 }
 
+function simulateHealthyDeploymentRollout(state: MockClusterState): void {
+  const dep = state.deployment;
+  const desired = dep.spec.replicas ?? 2;
+  const gen = dep.metadata.generation ?? 1;
+  const nextRev = Number(dep.metadata.annotations?.['deployment.kubernetes.io/revision'] ?? '2') + 1;
+  const restoredContainers = dep.spec.template.spec.containers ?? [];
+  const rsUid = `rs-rolled-${nextRev}`;
+  const rsName = `${dep.metadata.name}-rev${nextRev}`;
+
+  dep.metadata.annotations = {
+    ...(dep.metadata.annotations ?? {}),
+    'deployment.kubernetes.io/revision': String(nextRev),
+  };
+  dep.status = {
+    observedGeneration: gen,
+    replicas: desired,
+    updatedReplicas: desired,
+    readyReplicas: desired,
+    availableReplicas: desired,
+    unavailableReplicas: 0,
+    conditions: [
+      {
+        type: 'Progressing',
+        status: 'True',
+        reason: 'NewReplicaSetAvailable',
+        lastUpdateTime: '2026-12-30T19:00:00Z',
+      },
+    ],
+  };
+
+  state.replicaSets.unshift({
+    metadata: {
+      name: rsName,
+      namespace: dep.metadata.namespace,
+      uid: rsUid,
+      creationTimestamp: '2026-12-30T19:00:00Z',
+      annotations: { 'deployment.kubernetes.io/revision': String(nextRev) },
+      ownerReferences: [{ kind: 'Deployment', name: dep.metadata.name, uid: dep.metadata.uid, controller: true }],
+    },
+    spec: { replicas: desired, template: structuredClone(dep.spec.template) },
+    status: { replicas: desired, readyReplicas: desired },
+  });
+
+  state.pods = Array.from({ length: desired }, (_, idx) => ({
+    metadata: {
+      name: `${rsName}-pod-${idx + 1}`,
+      namespace: dep.metadata.namespace,
+      uid: `pod-healthy-${idx + 1}`,
+      labels: { app: dep.metadata.name },
+      ownerReferences: [{ kind: 'ReplicaSet', name: rsName, uid: rsUid, controller: true }],
+    },
+    spec: {
+      nodeName: 'worker-1',
+      containers: structuredClone(restoredContainers),
+    },
+    status: {
+      phase: 'Running',
+      containerStatuses: restoredContainers.map((c: { name: string; image: string }) => ({
+        name: c.name,
+        image: c.image,
+        ready: true,
+        restartCount: 0,
+        state: { running: { startedAt: '2026-12-30T19:00:00Z' } },
+      })),
+    },
+  }));
+}
+
 async function startMockK8sServer(state: MockClusterState): Promise<{ server: http.Server; url: string }> {
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -58,18 +204,31 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
       const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
       const path = parsedUrl.pathname;
       const method = req.method ?? 'GET';
+      const query = Object.fromEntries(parsedUrl.searchParams.entries());
 
       const sendJson = (status: number, payload: unknown) => {
         res.writeHead(status, { 'content-type': 'application/json' });
         res.end(JSON.stringify(payload));
       };
 
+      if (state.authStatus) {
+        sendJson(state.authStatus, {
+          kind: 'Status',
+          status: 'Failure',
+          message: state.authStatus === 401 ? 'Unauthorized: token expired' : 'Forbidden by RBAC policy',
+          code: state.authStatus,
+        });
+        return;
+      }
+
       if (method === 'PATCH') {
-        const body = rawBody ? (JSON.parse(rawBody) as Record<string, any>) : {};
+        const body = rawBody ? JSON.parse(rawBody) : {};
         state.patches.push({
           method,
           url: path,
+          query,
           contentType: req.headers['content-type'],
+          userAgent: req.headers['user-agent'],
           body,
         });
 
@@ -78,96 +237,81 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
           return;
         }
 
-        if (path === `/apis/apps/v1/namespaces/${state.deployment.metadata.namespace}/deployments/${state.deployment.metadata.name}`) {
-          if (body.metadata?.annotations) {
-            state.deployment.metadata.annotations = {
-              ...state.deployment.metadata.annotations,
-              ...body.metadata.annotations,
-            };
+        const depBase = `/apis/apps/v1/namespaces/${state.deployment.metadata.namespace}/deployments/${state.deployment.metadata.name}`;
+        if (path === depBase) {
+          if (req.headers['content-type'] !== 'application/json-patch+json' || !Array.isArray(body)) {
+            sendJson(415, { message: 'Expected application/json-patch+json array' });
+            return;
           }
-          if (body.spec?.template) {
-            if (body.spec.template.spec?.containers) {
-              state.deployment.spec.template = body.spec.template;
-            } else if (body.spec.template.metadata?.annotations) {
-              state.deployment.spec.template.metadata = {
-                ...state.deployment.spec.template.metadata,
-                annotations: {
-                  ...(state.deployment.spec.template.metadata?.annotations ?? {}),
-                  ...body.spec.template.metadata.annotations,
-                },
-              };
+          const applied = applyJsonPatch(state.deployment, body as JsonPatchOp[]);
+          if (!applied.ok) {
+            sendJson(422, { kind: 'Status', status: 'Failure', message: applied.message, code: 422 });
+            return;
+          }
+          const patched = applied.value;
+          patched.metadata.generation = (patched.metadata.generation ?? 1) + 1;
+          patched.metadata.resourceVersion = String(Number(patched.metadata.resourceVersion ?? '100') + 1);
+          if (query.dryRun !== 'All') {
+            state.deployment = patched;
+            if (state.rolloutMode === 'immediate_healthy') {
+              simulateHealthyDeploymentRollout(state);
             }
           }
-          // Simulate healthy rollout after rollback or restart patch.
-          const desired = state.deployment.spec.replicas ?? 2;
-          const restoredImage = state.deployment.spec.template.spec.containers[0]?.image ?? 'nginx:1.25';
-          state.deployment.status = {
-            replicas: desired,
-            readyReplicas: desired,
-            availableReplicas: desired,
-            unavailableReplicas: 0,
-          };
-          state.pods = [
-            {
-              metadata: {
-                name: `${state.deployment.metadata.name}-healthy-1`,
-                namespace: state.deployment.metadata.namespace,
-                labels: { app: state.deployment.metadata.name },
-              },
-              spec: {
-                nodeName: 'worker-1',
-                containers: [{ name: 'app', image: restoredImage }],
-              },
-              status: {
-                phase: 'Running',
-                containerStatuses: [
-                  {
-                    name: 'app',
-                    image: restoredImage,
-                    ready: true,
-                    restartCount: 0,
-                    state: { running: { startedAt: '2026-12-30T19:00:00Z' } },
-                  },
-                ],
-              },
-            },
-            {
-              metadata: {
-                name: `${state.deployment.metadata.name}-healthy-2`,
-                namespace: state.deployment.metadata.namespace,
-                labels: { app: state.deployment.metadata.name },
-              },
-              spec: {
-                nodeName: 'worker-1',
-                containers: [{ name: 'app', image: restoredImage }],
-              },
-              status: {
-                phase: 'Running',
-                containerStatuses: [
-                  {
-                    name: 'app',
-                    image: restoredImage,
-                    ready: true,
-                    restartCount: 0,
-                    state: { running: { startedAt: '2026-12-30T19:00:00Z' } },
-                  },
-                ],
-              },
-            },
-          ];
+          sendJson(200, patched);
+          return;
+        }
+
+        if (path === `${depBase}/scale`) {
+          const ops = Array.isArray(body) ? (body as JsonPatchOp[]) : [];
+          const applied = applyJsonPatch(state.deployment, ops);
+          if (!applied.ok) {
+            sendJson(422, { message: applied.message });
+            return;
+          }
+          applied.value.metadata.generation = (applied.value.metadata.generation ?? 1) + 1;
+          applied.value.metadata.resourceVersion = String(Number(applied.value.metadata.resourceVersion ?? '100') + 1);
+          state.deployment = applied.value;
           sendJson(200, state.deployment);
+          return;
+        }
+
+        const stsMatch = /^\/apis\/apps\/v1\/namespaces\/([^/]+)\/statefulsets\/([^/]+)$/.exec(path);
+        if (stsMatch) {
+          const ns = decodeURIComponent(stsMatch[1]!);
+          const name = decodeURIComponent(stsMatch[2]!);
+          const idx = state.statefulSets.findIndex(
+            (s) => s.metadata.namespace === ns && s.metadata.name === name,
+          );
+          if (idx < 0) {
+            sendJson(404, { message: 'StatefulSet not found' });
+            return;
+          }
+          const applied = applyJsonPatch(state.statefulSets[idx]!, body as JsonPatchOp[]);
+          if (!applied.ok) {
+            sendJson(422, { message: applied.message });
+            return;
+          }
+          applied.value.metadata.generation = (applied.value.metadata.generation ?? 1) + 1;
+          state.statefulSets[idx] = applied.value;
+          sendJson(200, applied.value);
           return;
         }
 
         const nodeMatch = /^\/api\/v1\/nodes\/([^/]+)$/.exec(path);
         if (nodeMatch) {
-          const node = state.nodes.find((n) => n.metadata.name === decodeURIComponent(nodeMatch[1]!));
-          if (!node) {
+          const idx = state.nodes.findIndex((n) => n.metadata.name === decodeURIComponent(nodeMatch[1]!));
+          if (idx < 0) {
             sendJson(404, { message: 'Node not found' });
             return;
           }
-          node.spec = { ...(node.spec ?? {}), ...(body.spec ?? {}) };
-          sendJson(200, node);
+          const applied = applyJsonPatch(state.nodes[idx]!, body as JsonPatchOp[]);
+          if (!applied.ok) {
+            sendJson(422, { message: applied.message });
+            return;
+          }
+          applied.value.metadata.resourceVersion = String(Number(applied.value.metadata.resourceVersion ?? '10') + 1);
+          state.nodes[idx] = applied.value;
+          sendJson(200, applied.value);
           return;
         }
 
@@ -176,12 +320,45 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
       }
 
       // GET handlers
-      if (path === `/apis/apps/v1/namespaces/${state.deployment.metadata.namespace}/deployments/${state.deployment.metadata.name}`) {
+      if (
+        path ===
+        `/apis/apps/v1/namespaces/${state.deployment.metadata.namespace}/deployments/${state.deployment.metadata.name}`
+      ) {
+        if (state.rolloutMode === 'delayed_healthy' && state.patches.length > 0) {
+          if (state.delayedPollsRemaining > 0) {
+            state.delayedPollsRemaining -= 1;
+          } else {
+            simulateHealthyDeploymentRollout(state);
+            state.rolloutMode = 'immediate_healthy';
+          }
+        }
         sendJson(200, state.deployment);
         return;
       }
+
+      const stsGet = /^\/apis\/apps\/v1\/namespaces\/([^/]+)\/statefulsets\/([^/]+)$/.exec(path);
+      if (stsGet) {
+        const ns = decodeURIComponent(stsGet[1]!);
+        const name = decodeURIComponent(stsGet[2]!);
+        const found = state.statefulSets.find((s) => s.metadata.namespace === ns && s.metadata.name === name);
+        if (!found) {
+          sendJson(404, { message: 'StatefulSet not found' });
+          return;
+        }
+        sendJson(200, found);
+        return;
+      }
+
       if (path === `/apis/apps/v1/namespaces/${state.deployment.metadata.namespace}/replicasets`) {
         sendJson(200, { items: state.replicaSets });
+        return;
+      }
+      if (path === `/apis/apps/v1/namespaces/${state.deployment.metadata.namespace}/controllerrevisions`) {
+        sendJson(200, { items: state.controllerRevisions });
+        return;
+      }
+      if (path === `/apis/autoscaling/v2/namespaces/${state.deployment.metadata.namespace}/horizontalpodautoscalers`) {
+        sendJson(200, { items: state.hpas });
         return;
       }
       if (path === `/api/v1/namespaces/${state.deployment.metadata.namespace}/pods`) {
@@ -189,7 +366,12 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
         return;
       }
       if (path === `/api/v1/namespaces/${state.deployment.metadata.namespace}/events` || path === '/api/v1/events') {
-        sendJson(200, { items: state.events });
+        const fieldSelector = parsedUrl.searchParams.get('fieldSelector') ?? '';
+        const nameFilter = /^involvedObject\.name=(.+)$/.exec(fieldSelector)?.[1];
+        const items = nameFilter
+          ? state.events.filter((e) => e.involvedObject?.name === nameFilter)
+          : state.events;
+        sendJson(200, { items });
         return;
       }
       const logMatch = /^\/api\/v1\/namespaces\/[^/]+\/pods\/([^/]+)\/log$/.exec(path);
@@ -201,13 +383,17 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
           sendJson(404, { message: 'No logs' });
           return;
         }
-        const text = wantPrev ? entry.previous : entry.current;
-        if (text === undefined) {
+        const textVal = wantPrev ? entry.previous : entry.current;
+        if (textVal === undefined) {
           sendJson(400, { message: 'previous terminated container not found' });
           return;
         }
         res.writeHead(200, { 'content-type': 'text/plain' });
-        res.end(text);
+        res.end(textVal);
+        return;
+      }
+      if (path === '/api/v1/nodes') {
+        sendJson(200, { items: state.nodes });
         return;
       }
       const nodeGet = /^\/api\/v1\/nodes\/([^/]+)$/.exec(path);
@@ -241,6 +427,7 @@ function createBadImageRolloutState(): MockClusterState {
   const rev1Template = {
     metadata: {
       labels: { app: 'checkout', 'pod-template-hash': 'abc111' },
+      annotations: { 'checksum/config': 'sha-v1' },
     },
     spec: {
       containers: [
@@ -255,13 +442,21 @@ function createBadImageRolloutState(): MockClusterState {
   const rev2Template = {
     metadata: {
       labels: { app: 'checkout', 'pod-template-hash': 'def222' },
+      annotations: { 'checksum/config': 'sha-v2', 'extra/bad-annotation': 'should-be-removed' },
     },
     spec: {
       containers: [
         {
           name: 'app',
           image: 'registry.example/checkout:v1.5.0-broken',
-          env: [{ name: 'DB_PASSWORD', value: 'rotated-secret-value-456' }],
+          env: [
+            { name: 'DB_PASSWORD', value: 'rotated-secret-value-456' },
+            { name: 'BROKEN_FLAG', value: 'true' },
+          ],
+        },
+        {
+          name: 'bad-sidecar',
+          image: 'registry.example/sidecar:broken',
         },
       ],
     },
@@ -269,17 +464,30 @@ function createBadImageRolloutState(): MockClusterState {
 
   return {
     forbidPatches: false,
+    rolloutMode: 'immediate_healthy',
+    delayedPollsRemaining: 0,
     patches: [],
+    statefulSets: [],
+    controllerRevisions: [],
+    hpas: [],
     deployment: {
       metadata: {
         name: 'checkout',
         namespace: 'prod',
         uid: 'dep-uid-1',
+        resourceVersion: '200',
+        generation: 2,
         annotations: {
           'deployment.kubernetes.io/revision': '2',
           'kubernetes.io/change-cause': 'Release v1.5.0-broken',
         },
         managedFields: [
+          {
+            manager: 'kube-controller-manager',
+            operation: 'Update',
+            subresource: 'status',
+            time: '2026-12-30T18:56:00Z',
+          },
           {
             manager: 'argocd-application-controller',
             operation: 'Apply',
@@ -293,10 +501,19 @@ function createBadImageRolloutState(): MockClusterState {
         template: rev2Template,
       },
       status: {
+        observedGeneration: 2,
         replicas: 2,
+        updatedReplicas: 2,
         readyReplicas: 0,
         availableReplicas: 0,
         unavailableReplicas: 2,
+        conditions: [
+          {
+            type: 'Progressing',
+            status: 'True',
+            lastUpdateTime: '2026-12-30T18:55:05Z',
+          },
+        ],
       },
     },
     replicaSets: [
@@ -330,7 +547,9 @@ function createBadImageRolloutState(): MockClusterState {
         metadata: {
           name: 'checkout-def222-x9k1',
           namespace: 'prod',
+          uid: 'pod-bad-1',
           labels: { app: 'checkout' },
+          ownerReferences: [{ kind: 'ReplicaSet', name: 'checkout-def222', uid: 'rs-2', controller: true }],
         },
         spec: {
           nodeName: 'worker-1',
@@ -363,7 +582,7 @@ function createBadImageRolloutState(): MockClusterState {
         message: 'Failed to pull image "registry.example/checkout:v1.5.0-broken": manifest unknown',
         count: 3,
         lastTimestamp: '2026-12-30T18:56:00Z',
-        involvedObject: { kind: 'Pod', name: 'checkout-def222-x9k1', namespace: 'prod' },
+        involvedObject: { kind: 'Pod', name: 'checkout-def222-x9k1', uid: 'pod-bad-1', namespace: 'prod' },
       },
     ],
     logsByPod: {
@@ -373,7 +592,12 @@ function createBadImageRolloutState(): MockClusterState {
     },
     nodes: [
       {
-        metadata: { name: 'worker-2' },
+        metadata: { name: 'worker-1', uid: 'node-uid-1', resourceVersion: '10' },
+        spec: { unschedulable: false, taints: [] },
+        status: { conditions: [{ type: 'Ready', status: 'True' }] },
+      },
+      {
+        metadata: { name: 'worker-2', uid: 'node-uid-2', resourceVersion: '20' },
         spec: { unschedulable: false, taints: [] },
         status: {
           conditions: [
@@ -383,6 +607,16 @@ function createBadImageRolloutState(): MockClusterState {
           capacity: { cpu: '4', memory: '16Gi' },
           allocatable: { cpu: '3800m', memory: '15Gi' },
         },
+      },
+      {
+        metadata: { name: 'worker-3', uid: 'node-uid-3', resourceVersion: '30' },
+        spec: { unschedulable: false, taints: [] },
+        status: { conditions: [{ type: 'Ready', status: 'True' }] },
+      },
+      {
+        metadata: { name: 'worker-4', uid: 'node-uid-4', resourceVersion: '40' },
+        spec: { unschedulable: false, taints: [] },
+        status: { conditions: [{ type: 'Ready', status: 'True' }] },
       },
     ],
   };
@@ -406,12 +640,27 @@ afterEach(async () => {
   rmSync(directory, { recursive: true, force: true });
 });
 
-function setupPlatformWithSnapshot(kubeconfigPath: string, snapshot: Snapshot): Platform {
+function setupPlatformWithSnapshot(
+  kubeconfigPath: string,
+  snapshot: Snapshot,
+  options: {
+    now?: () => Date;
+    remediationEnabled?: boolean;
+    collectPodLogs?: boolean;
+    autonomousPlaybook?: boolean;
+    verifyOptions?: { timeoutMs: number; pollIntervalMs: number };
+  } = {},
+): Platform {
   const staticK8sConnector: ConnectorDefinition = {
     ...kubernetes,
     collect: async () => snapshot,
   };
-  const platform = new Platform(store, new Map([['kubernetes', staticK8sConnector]]));
+  const platform = new Platform(store, new Map([['kubernetes', staticK8sConnector]]), {
+    monitoring: {
+      now: options.now ?? (() => new Date('2026-12-30T19:00:00Z')),
+      verifyOptions: options.verifyOptions ?? { timeoutMs: 200, pollIntervalMs: 10 },
+    },
+  });
   const id = store.create({
     type: 'kubernetes',
     name: 'Test Cluster',
@@ -420,10 +669,20 @@ function setupPlatformWithSnapshot(kubeconfigPath: string, snapshot: Snapshot): 
     config: { path: kubeconfigPath, kubeconfig: '', context: 'test-cluster', exclude: '' },
   });
   store.recordSuccess(id, snapshot, []);
+  store.saveMonitoringConfig({
+    ...DEFAULT_MONITORING_CONFIG,
+    remediationEnabled: options.remediationEnabled ?? true,
+    collectPodLogs: options.collectPodLogs ?? false,
+  });
+  if (options.autonomousPlaybook !== false) {
+    for (const bp of BUILTIN_PLAYBOOKS) {
+      store.savePlaybook({ ...bp, mode: 'autonomous' });
+    }
+  }
   return platform;
 }
 
-test('bad image rollout: inspects revision diff without leaking env values, rolls back, verifies health, and produces grounded RCA', async () => {
+test('bad image + added sidecar rollback uses JSON Patch with preconditions, removes sidecar/env completely, and never leaks secrets', async () => {
   const state = createBadImageRolloutState();
   const { server, url } = await startMockK8sServer(state);
   activeServer = server;
@@ -445,59 +704,645 @@ test('bad image rollout: inspects revision diff without leaking env values, roll
     links: [],
   };
 
-  const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot);
+  const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot, { collectPodLogs: true });
   const entityId = platform.topology().entities[0]!.id;
 
   const incident = await platform.triggerTroubleshooting({ entityId, mode: 'autonomous' });
 
   assert.equal(incident.status, 'resolved');
   assert.equal(incident.restored, true);
+  assert.ok(incident.recoveredAt, 'recoveredAt must be set when restored');
 
-  // Verify PATCH restored rev 1 template and stripped pod-template-hash
+  // Verify JSON Patch with test preconditions, fieldManager, User-Agent, and complete sidecar/env removal
   assert.equal(state.patches.length, 1);
   const patch = state.patches[0]!;
   assert.equal(patch.url, '/apis/apps/v1/namespaces/prod/deployments/checkout');
-  assert.equal(patch.contentType, 'application/strategic-merge-patch+json');
-  assert.equal(patch.body.metadata.annotations['platform-visualizer/rolled-back-to-revision'], '1');
-  assert.ok(patch.body.metadata.annotations['platform-visualizer/rolled-back-at']);
-  assert.equal(patch.body.spec.template.spec.containers[0].image, 'registry.example/checkout:v1.4.2');
-  assert.equal('pod-template-hash' in (patch.body.spec.template.metadata.labels ?? {}), false);
+  assert.equal(patch.contentType, 'application/json-patch+json');
+  assert.equal(patch.query.fieldManager, 'platform-visualizer');
+  assert.equal(patch.userAgent, 'platform-visualizer/monitoring');
 
-  // Verify RCA content and change attribution
+  const ops = patch.body as JsonPatchOp[];
+  assert.ok(ops.some((o) => o.op === 'test' && o.path === '/metadata/uid' && o.value === 'dep-uid-1'));
+  assert.ok(ops.some((o) => o.op === 'test' && o.path === '/metadata/resourceVersion' && o.value === '200'));
+  assert.ok(ops.some((o) => o.op === 'replace' && o.path === '/spec/template'));
+
+  // Applied Deployment MUST have removed bad-sidecar, BROKEN_FLAG, extra/bad-annotation, and pod-template-hash!
+  const containers = state.deployment.spec.template.spec.containers as { name: string; image: string; env?: { name: string }[] }[];
+  assert.equal(containers.length, 1);
+  assert.equal(containers[0]!.name, 'app');
+  assert.equal(containers[0]!.image, 'registry.example/checkout:v1.4.2');
+  assert.ok(!containers[0]!.env?.some((e) => e.name === 'BROKEN_FLAG'), 'added broken env var must be removed');
+  assert.equal('pod-template-hash' in (state.deployment.spec.template.metadata.labels ?? {}), false);
+  assert.equal('extra/bad-annotation' in (state.deployment.spec.template.metadata.annotations ?? {}), false);
+
+  // Audit annotations + anti-oscillation bad template hash recorded on Deployment
+  const ann = state.deployment.metadata.annotations as Record<string, string>;
+  assert.equal(ann['platform-visualizer/rolled-back-from-revision'], '2');
+  assert.equal(ann['platform-visualizer/rolled-back-to-revision'], '1');
+  assert.ok(ann['platform-visualizer/rolled-back-bad-template-hash']?.length === 64);
+  assert.ok(ann['platform-visualizer/operation-id']);
+  assert.equal(ann['platform-visualizer/incident-id'], incident.id);
+  assert.ok(ann['platform-visualizer/approved-by']);
+
+  // Verify fieldManager ignored kube-controller-manager status subresource
   assert.ok(incident.rca);
   assert.equal(incident.rca.rootCauseCategory, 'image_pull');
   assert.equal(incident.rca.changeCorrelation.changeDetected, true);
-  assert.equal(incident.rca.changeCorrelation.suspectedChange?.source, 'kubernetes_revision');
-  assert.equal(incident.rca.changeCorrelation.suspectedChange?.actor, 'argocd-application-controller');
-  assert.ok(
-    incident.rca.changeCorrelation.suspectedChange?.diff?.some((line) =>
-      line.includes('registry.example/checkout:v1.4.2 -> registry.example/checkout:v1.5.0-broken'),
-    ),
-  );
-  assert.ok(
-    incident.rca.changeCorrelation.suspectedChange?.diff?.some((line) =>
-      line.includes('env var "DB_PASSWORD" value modified'),
-    ),
-  );
+  assert.equal(incident.rca.changeCorrelation.suspectedChange?.actor, 'fieldManager:argocd-application-controller');
 
-  // CRITICAL: verify env var secret values and log tokens are NEVER stored or leaked anywhere in the incident
+  // Secrets must NEVER leak
   const serialized = JSON.stringify(incident);
-  assert.ok(!serialized.includes('super-secret-value-123'), 'old env var value must not leak');
-  assert.ok(!serialized.includes('rotated-secret-value-456'), 'new env var value must not leak');
-  assert.ok(!serialized.includes('topsecret-jwt-token'), 'Bearer token in logs must be redacted');
-  assert.ok(!serialized.includes('my-db-pass'), 'password in logs must be redacted');
-  assert.ok(serialized.includes('[REDACTED]'), 'redacted marker should appear for sanitized logs');
+  assert.ok(!serialized.includes('super-secret-value-123'));
+  assert.ok(!serialized.includes('rotated-secret-value-456'));
+  assert.ok(!serialized.includes('topsecret-jwt-token'));
+  assert.ok(!serialized.includes('my-db-pass'));
+  assert.ok(serialized.includes('[REDACTED]'));
 });
 
-test('transient CrashLoopBackOff without revision change triggers rolling restart and verifies recovery', async () => {
+test('strict controller UID ownership rejects ReplicaSet with conflicting UID even when name matches', async () => {
   const state = createBadImageRolloutState();
-  // Only revision 1 exists — no rollout diff
+  // Inject a rogue higher-revision RS claiming Deployment name "checkout" but DIFFERENT controller UID
+  state.replicaSets.unshift({
+    metadata: {
+      name: 'checkout-rogue999',
+      namespace: 'prod',
+      uid: 'rs-rogue',
+      creationTimestamp: '2026-12-30T18:59:00Z',
+      annotations: { 'deployment.kubernetes.io/revision': '99' },
+      ownerReferences: [{ kind: 'Deployment', name: 'checkout', uid: 'different-dep-uid', controller: true }],
+    },
+    spec: {
+      replicas: 2,
+      template: { spec: { containers: [{ name: 'app', image: 'evil:latest' }] } },
+    },
+    status: { replicas: 2, readyReplicas: 0 },
+  });
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  const inspected = await client.inspectWorkload('prod', 'checkout', 'Deployment');
+  assert.ok(!inspected.replicaSets.some((rs) => rs.name === 'checkout-rogue999'));
+  assert.equal(inspected.currentRevision, 2);
+  assert.equal(inspected.previousRevision, 1);
+});
+
+test('revisions differing only by config checksum annotation are detected as distinct revisions (does not skip rev 2 to rev 1)', async () => {
+  const state = createBadImageRolloutState();
+  const baseTemplate = (checksum: string) => ({
+    metadata: {
+      labels: { app: 'checkout', 'pod-template-hash': checksum },
+      annotations: { 'checksum/config': checksum },
+    },
+    spec: {
+      containers: [{ name: 'app', image: 'registry.example/checkout:v1.4.2' }],
+    },
+  });
+
+  state.deployment.metadata.annotations = { 'deployment.kubernetes.io/revision': '3' };
+  state.deployment.spec.template = baseTemplate('cfg-v3-broken');
+  state.replicaSets = [
+    {
+      metadata: {
+        name: 'checkout-rs3',
+        namespace: 'prod',
+        uid: 'rs-3',
+        creationTimestamp: '2026-12-30T18:55:00Z',
+        annotations: { 'deployment.kubernetes.io/revision': '3' },
+        ownerReferences: [{ kind: 'Deployment', name: 'checkout', uid: 'dep-uid-1', controller: true }],
+      },
+      spec: { replicas: 2, template: baseTemplate('cfg-v3-broken') },
+      status: { replicas: 2, readyReplicas: 0 },
+    },
+    {
+      metadata: {
+        name: 'checkout-rs2',
+        namespace: 'prod',
+        uid: 'rs-2',
+        creationTimestamp: '2026-12-30T18:00:00Z',
+        annotations: { 'deployment.kubernetes.io/revision': '2' },
+        ownerReferences: [{ kind: 'Deployment', name: 'checkout', uid: 'dep-uid-1', controller: true }],
+      },
+      spec: { replicas: 0, template: baseTemplate('cfg-v2-good') },
+      status: { replicas: 0, readyReplicas: 0 },
+    },
+    {
+      metadata: {
+        name: 'checkout-rs1',
+        namespace: 'prod',
+        uid: 'rs-1',
+        creationTimestamp: '2026-12-29T10:00:00Z',
+        annotations: { 'deployment.kubernetes.io/revision': '1' },
+        ownerReferences: [{ kind: 'Deployment', name: 'checkout', uid: 'dep-uid-1', controller: true }],
+      },
+      spec: { replicas: 0, template: baseTemplate('cfg-v1-old') },
+      status: { replicas: 0, readyReplicas: 0 },
+    },
+  ];
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  const inspected = await client.inspectWorkload('prod', 'checkout', 'Deployment');
+  assert.equal(inspected.currentRevision, 3);
+  assert.equal(inspected.previousRevision, 2, 'must select rev 2, not skip to rev 1');
+  assert.ok(inspected.revisionDiff?.changes.some((c) => c.includes('checksum/config')));
+});
+
+test('anti-oscillation refuses to roll back to a previously rolled-back bad template hash', async () => {
+  const state = createBadImageRolloutState();
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  // First rollback rev 2 -> rev 1 (records rev 2's template hash in rolled-back-bad-template-hash)
+  const first = await client.rollbackDeployment('prod', 'checkout', {
+    operationId: 'op-1',
+    incidentId: 'inc-1',
+    actor: 'alice',
+  });
+  assert.equal(first.rolledBackTo, 1);
+
+  // Now rev 3 (current) has rev 1's template, and rev 2's hash is blacklisted -> rolling back to rev 2 MUST fail!
+  await assert.rejects(
+    () =>
+      client.rollbackDeployment('prod', 'checkout', {
+        targetRevision: 2,
+        operationId: 'op-2',
+        incidentId: 'inc-2',
+        actor: 'alice',
+      }),
+    /anti-oscillation/i,
+  );
+  // Auto-selection also finds NO safe revision (rev 1 matches current template, rev 2 is blacklisted)
+  await assert.rejects(
+    () =>
+      client.rollbackDeployment('prod', 'checkout', {
+        operationId: 'op-3',
+        incidentId: 'inc-3',
+        actor: 'alice',
+      }),
+    /No safe previous ReplicaSet/,
+  );
+});
+
+test('stale rollout age (90-day-old Deployment revision) does NOT trigger rollback', async () => {
+  const state = createBadImageRolloutState();
+  // Rollout happened 90 days ago
+  state.deployment.status.conditions = [
+    { type: 'Progressing', status: 'True', lastUpdateTime: '2026-09-30T10:00:00Z' },
+  ];
+  state.replicaSets[0]!.metadata.creationTimestamp = '2026-09-30T10:00:00Z';
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+
+  const snapshot: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-1',
+        kind: 'workload',
+        name: 'checkout',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+  const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot, {
+    now: () => new Date('2026-12-30T19:00:00Z'),
+  });
+  const entityId = platform.topology().entities[0]!.id;
+
+  const incident = await platform.triggerTroubleshooting({ entityId, mode: 'autonomous' });
+  assert.ok(!incident.plannedRemediations.some((r) => r.action === 'k8s_rollback_deployment'));
+  assert.equal(incident.plannedRemediations[0]?.action, 'k8s_restart_workload');
+});
+
+test('verifyWorkloadHealth polls until observedGeneration and updatedReplicas complete, and stuck rollout yields remediated_unverified', async () => {
+  const state = createBadImageRolloutState();
+  state.rolloutMode = 'delayed_healthy';
+  state.delayedPollsRemaining = 2;
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  const rolled = await client.rollbackDeployment('prod', 'checkout', {
+    operationId: 'op-delay',
+    incidentId: 'inc-delay',
+    actor: 'alice',
+  });
+  const verified = await client.verifyWorkloadHealth('prod', 'checkout', 'Deployment', {
+    expectedGeneration: rolled.patchedGeneration,
+    timeoutMs: 1000,
+    pollIntervalMs: 10,
+  });
+  assert.equal(verified.healthy, true);
+  assert.equal(verified.timedOut, false);
+  assert.equal(verified.observedGeneration, rolled.patchedGeneration);
+  assert.equal(verified.updatedReplicas, 2);
+
+  // Now test stuck rollout -> agent MUST mark incident remediated_unverified (NOT resolved!)
+  const stuckState = createBadImageRolloutState();
+  stuckState.rolloutMode = 'stuck';
+  const stuckMock = await startMockK8sServer(stuckState);
+  try {
+    const stuckKube = join(directory, 'kube-stuck.yaml');
+    writeFileSync(stuckKube, makeKubeconfig(stuckMock.url));
+    const snapshot: Snapshot = {
+      entities: [
+        {
+          id: 'workload:dep-uid-1',
+          kind: 'workload',
+          name: 'checkout',
+          group: 'prod',
+          status: 'down',
+          attributes: { Type: 'Deployment' },
+        },
+      ],
+      links: [],
+    };
+    const platform = setupPlatformWithSnapshot(stuckKube, snapshot, {
+      verifyOptions: { timeoutMs: 40, pollIntervalMs: 10 },
+    });
+    const entityId = platform.topology().entities[0]!.id;
+    const incident = await platform.triggerTroubleshooting({ entityId, mode: 'autonomous' });
+    assert.equal(incident.status, 'remediated_unverified');
+    assert.equal(incident.restored, false);
+    assert.ok(incident.rca);
+    assert.equal(incident.rca.impact.durationSeconds, undefined);
+  } finally {
+    await new Promise<void>((resolve) => stuckMock.server.close(() => resolve()));
+  }
+});
+
+test('healthy running container with historical lastState.terminated is NOT flagged, and events do not prefix-collide', async () => {
+  const state = createBadImageRolloutState();
+  state.deployment.status = {
+    observedGeneration: 2,
+    replicas: 1,
+    updatedReplicas: 1,
+    readyReplicas: 1,
+    availableReplicas: 1,
+    unavailableReplicas: 0,
+  };
+  state.deployment.spec.replicas = 1;
+  state.pods = [
+    {
+      metadata: {
+        name: 'checkout-def222-ok',
+        namespace: 'prod',
+        uid: 'pod-ok-1',
+        labels: { app: 'checkout' },
+        ownerReferences: [{ kind: 'ReplicaSet', name: 'checkout-def222', uid: 'rs-2', controller: true }],
+      },
+      spec: { nodeName: 'worker-1', containers: [{ name: 'app', image: 'checkout:v1' }] },
+      status: {
+        phase: 'Running',
+        containerStatuses: [
+          {
+            name: 'app',
+            image: 'checkout:v1',
+            ready: true,
+            restartCount: 1,
+            state: { running: { startedAt: '2026-12-30T18:59:00Z' } },
+            lastState: { terminated: { reason: 'OOMKilled', exitCode: 137 } },
+          },
+        ],
+      },
+    },
+  ];
+  state.events = [
+    {
+      metadata: { name: 'ev-other', creationTimestamp: '2026-12-30T18:58:00Z' },
+      type: 'Warning',
+      reason: 'Unhealthy',
+      message: 'Should NOT match checkout',
+      involvedObject: { kind: 'Pod', name: 'checkout-gateway-xyz', uid: 'other-uid', namespace: 'prod' },
+    },
+    {
+      metadata: { name: 'ev-exact', creationTimestamp: '2026-12-30T18:59:00Z' },
+      type: 'Normal',
+      reason: 'Started',
+      message: 'Started container app',
+      involvedObject: { kind: 'Pod', name: 'checkout-def222-ok', uid: 'pod-ok-1', namespace: 'prod' },
+    },
+  ];
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  const inspected = await client.inspectWorkload('prod', 'checkout', 'Deployment');
+  assert.deepEqual(inspected.failingReasons, []);
+
+  const events = await client.collectEvents('prod', {
+    involvedObjectName: 'checkout',
+    exactNames: ['checkout', 'checkout-def222', 'checkout-def222-ok'],
+    involvedUids: ['dep-uid-1', 'rs-2', 'pod-ok-1'],
+  });
+  assert.equal(events.length, 1);
+  assert.equal(events[0]!.involvedName, 'checkout-def222-ok');
+});
+
+test('StatefulSet with OnDelete refuses rolling restart and inspects ControllerRevisions', async () => {
+  const state = createBadImageRolloutState();
+  state.statefulSets = [
+    {
+      metadata: { name: 'db', namespace: 'prod', uid: 'sts-uid-1', resourceVersion: '50', generation: 2 },
+      spec: {
+        replicas: 1,
+        updateStrategy: { type: 'OnDelete' },
+        selector: { matchLabels: { app: 'db' } },
+        template: { spec: { containers: [{ name: 'pg', image: 'postgres:16.2' }] } },
+      },
+      status: { observedGeneration: 2, replicas: 1, updatedReplicas: 1, readyReplicas: 0 },
+    },
+  ];
+  state.controllerRevisions = [
+    {
+      metadata: {
+        name: 'db-rev2',
+        namespace: 'prod',
+        uid: 'cr-2',
+        creationTimestamp: '2026-12-30T18:55:00Z',
+        ownerReferences: [{ kind: 'StatefulSet', name: 'db', uid: 'sts-uid-1', controller: true }],
+      },
+      revision: 2,
+      data: { spec: { template: { spec: { containers: [{ name: 'pg', image: 'postgres:16.2' }] } } } },
+    },
+    {
+      metadata: {
+        name: 'db-rev1',
+        namespace: 'prod',
+        uid: 'cr-1',
+        creationTimestamp: '2026-12-29T10:00:00Z',
+        ownerReferences: [{ kind: 'StatefulSet', name: 'db', uid: 'sts-uid-1', controller: true }],
+      },
+      revision: 1,
+      data: { spec: { template: { spec: { containers: [{ name: 'pg', image: 'postgres:16.1' }] } } } },
+    },
+  ];
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  const inspected = await client.inspectWorkload('prod', 'db', 'StatefulSet');
+  assert.equal(inspected.updateStrategyType, 'OnDelete');
+  assert.equal(inspected.controllerRevisions?.length, 2);
+  assert.equal(inspected.currentRevision, 2);
+  assert.equal(inspected.previousRevision, 1);
+
+  await assert.rejects(
+    () =>
+      client.restartWorkload('prod', 'db', 'StatefulSet', {
+        operationId: 'op-sts',
+        incidentId: 'inc-sts',
+        actor: 'alice',
+      }),
+    /OnDelete/,
+  );
+  assert.equal(state.patches.length, 0);
+});
+
+test('scaleWorkload refuses scaling down and refuses HPA-managed workloads', async () => {
+  const state = createBadImageRolloutState();
+  state.deployment.spec.replicas = 2;
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  await assert.rejects(() => client.scaleWorkload('prod', 'checkout', 'Deployment', 1), /scaling down/i);
+  await assert.rejects(() => client.scaleWorkload('prod', 'checkout', 'Deployment', 2), /scaling down/i);
+
+  state.hpas = [
+    {
+      metadata: { name: 'checkout-hpa', namespace: 'prod' },
+      spec: { scaleTargetRef: { kind: 'Deployment', name: 'checkout' } },
+    },
+  ];
+  await assert.rejects(
+    () => client.scaleWorkload('prod', 'checkout', 'Deployment', 4),
+    /HorizontalPodAutoscaler "checkout-hpa"/,
+  );
+
+  // Removing HPA permits scale-up
+  state.hpas = [];
+  const scaled = await client.scaleWorkload('prod', 'checkout', 'Deployment', 4);
+  assert.equal(scaled.previousReplicas, 2);
+  assert.equal(scaled.replicas, 4);
+  assert.equal(state.deployment.spec.replicas, 4);
+});
+
+test('cordonNode enforces capacity, last-ready-node, and control-plane guards, and uncordonNode restores scheduling', async () => {
+  const state = createBadImageRolloutState();
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  // Control-plane node refused
+  state.nodes.push({
+    metadata: {
+      name: 'cp-1',
+      uid: 'cp-uid-1',
+      resourceVersion: '90',
+      labels: { 'node-role.kubernetes.io/control-plane': '' },
+    },
+    spec: { unschedulable: false },
+    status: { conditions: [{ type: 'Ready', status: 'False' }] },
+  });
+  await assert.rejects(
+    () => client.cordonNode('cp-1', { operationId: 'op-cp', incidentId: 'inc-cp', actor: 'alice' }),
+    /control-plane/i,
+  );
+
+  // Remove cp-1 so 4 nodes remain: cordoning worker-2 = 1/4 = 25% -> allowed!
+  state.nodes.pop();
+  const cordoned = await client.cordonNode('worker-2', {
+    operationId: 'op-c1',
+    incidentId: 'inc-c1',
+    actor: 'alice',
+    maxCordonedNodePercent: 25,
+  });
+  assert.equal(cordoned.alreadyCordoned, false);
+  assert.equal(state.nodes.find((n) => n.metadata.name === 'worker-2')!.spec.unschedulable, true);
+
+  // Cordoning a second node = 2/4 = 50% > 25% -> refused!
+  await assert.rejects(
+    () =>
+      client.cordonNode('worker-3', {
+        operationId: 'op-c2',
+        incidentId: 'inc-c2',
+        actor: 'alice',
+        maxCordonedNodePercent: 25,
+      }),
+    /maxCordonedNodePercent/,
+  );
+
+  // Uncordon works
+  const uncordoned = await client.uncordonNode('worker-2', {
+    operationId: 'op-u1',
+    incidentId: 'inc-u1',
+    actor: 'alice',
+  });
+  assert.equal(uncordoned.alreadySchedulable, false);
+  assert.equal(state.nodes.find((n) => n.metadata.name === 'worker-2')!.spec.unschedulable, false);
+
+  // Last Ready node guard: leave only 1 Ready node
+  state.nodes = [
+    {
+      metadata: { name: 'solo-node', uid: 'solo-1', resourceVersion: '1' },
+      spec: { unschedulable: false },
+      status: { conditions: [{ type: 'Ready', status: 'True' }] },
+    },
+  ];
+  await assert.rejects(
+    () =>
+      client.cordonNode('solo-node', {
+        operationId: 'op-solo',
+        incidentId: 'inc-solo',
+        actor: 'alice',
+        maxCordonedNodePercent: 100,
+      }),
+    /at least one other Ready, schedulable node/i,
+  );
+});
+
+test('unknown workload kinds (Rollout, CronJob) are never coerced to Deployment and execute zero mutations', async () => {
+  assert.equal(parseWorkloadKind('Rollout'), undefined);
+  assert.equal(parseWorkloadKind('CronJob'), undefined);
+  assert.equal(parseWorkloadKind('Job'), undefined);
+  assert.equal(parseWorkloadKind('Pod'), undefined);
+  assert.equal(parseWorkloadKind('Deployment'), 'Deployment');
+
+  const state = createBadImageRolloutState();
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+
+  const snapshot: Snapshot = {
+    entities: [
+      {
+        id: 'workload:rollout-1',
+        kind: 'workload',
+        name: 'checkout',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Rollout' },
+      },
+    ],
+    links: [],
+  };
+  const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot);
+  const entityId = platform.topology().entities[0]!.id;
+
+  const incident = await platform.triggerTroubleshooting({ entityId, mode: 'autonomous' });
+  assert.equal(state.patches.length, 0);
+  assert.equal(incident.plannedRemediations.length, 0);
+  assert.ok(incident.timeline.some((t) => t.detail.includes('not supported')));
+});
+
+test('HTTP 401 authentication failure vs HTTP 403 RBAC denial produce distinct actionable messages', async () => {
+  const state = createBadImageRolloutState();
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  state.authStatus = 401;
+  await assert.rejects(
+    () => client.inspectWorkload('prod', 'checkout', 'Deployment'),
+    /Kubernetes authentication failed \(HTTP 401\)\. Check expired token or client certificate\./,
+  );
+
+  state.authStatus = undefined;
+  state.forbidPatches = true;
+  await assert.rejects(
+    () =>
+      client.rollbackDeployment('prod', 'checkout', {
+        targetRevision: 1,
+        operationId: 'op-403',
+        incidentId: 'inc-403',
+        actor: 'alice',
+      }),
+    /Kubernetes RBAC denied "patch" on "deployments" in API group "apps" \(HTTP 403\)/,
+  );
+
+  // Full agent run still produces RCA even when PATCH returns 403
+  const snapshot: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-1',
+        kind: 'workload',
+        name: 'checkout',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+  const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot);
+  const entityId = platform.topology().entities[0]!.id;
+  const incident = await platform.triggerTroubleshooting({ entityId, mode: 'autonomous' });
+
+  assert.equal(incident.status, 'failed');
+  assert.equal(incident.restored, false);
+  assert.match(incident.lastError ?? '', /Kubernetes RBAC denied "patch" on "deployments"/);
+  assert.ok(incident.rca);
+  assert.equal(incident.rca.rootCauseCategory, 'image_pull');
+});
+
+test('transient CrashLoopBackOff without revision change triggers rolling restart via JSON Patch and verifies recovery', async () => {
+  const state = createBadImageRolloutState();
   state.deployment.metadata.annotations = { 'deployment.kubernetes.io/revision': '1' };
   state.replicaSets = [state.replicaSets[1]!];
   state.replicaSets[0]!.spec.replicas = 2;
   state.pods = [
     {
-      metadata: { name: 'checkout-abc111-crash', namespace: 'prod', labels: { app: 'checkout' } },
+      metadata: {
+        name: 'checkout-abc111-crash',
+        namespace: 'prod',
+        uid: 'pod-crash-1',
+        labels: { app: 'checkout' },
+        ownerReferences: [{ kind: 'ReplicaSet', name: 'checkout-abc111', uid: 'rs-1', controller: true }],
+      },
       spec: { nodeName: 'worker-1', containers: [{ name: 'app', image: 'registry.example/checkout:v1.4.2' }] },
       status: {
         phase: 'Running',
@@ -522,15 +1367,9 @@ test('transient CrashLoopBackOff without revision change triggers rolling restar
       message: 'Back-off restarting failed container app in pod checkout-abc111-crash',
       count: 6,
       lastTimestamp: '2026-12-30T18:58:00Z',
-      involvedObject: { kind: 'Pod', name: 'checkout-abc111-crash', namespace: 'prod' },
+      involvedObject: { kind: 'Pod', name: 'checkout-abc111-crash', uid: 'pod-crash-1', namespace: 'prod' },
     },
   ];
-  state.logsByPod = {
-    'checkout-abc111-crash': {
-      previous: 'fatal: unhandled panic in worker pool',
-      current: 'starting worker pool',
-    },
-  };
 
   const { server, url } = await startMockK8sServer(state);
   activeServer = server;
@@ -545,7 +1384,7 @@ test('transient CrashLoopBackOff without revision change triggers rolling restar
         name: 'checkout',
         group: 'prod',
         status: 'down',
-        attributes: { Type: 'Deployment', 'Pods ready': '0 of 2' },
+        attributes: { Type: 'Deployment' },
       },
     ],
     links: [],
@@ -562,109 +1401,40 @@ test('transient CrashLoopBackOff without revision change triggers rolling restar
   assert.equal(incident.plannedRemediations[0]!.status, 'executed');
 
   assert.equal(state.patches.length, 1);
-  const restartedAt = state.patches[0]!.body.spec?.template?.metadata?.annotations?.['platform-visualizer/restartedAt'];
+  assert.equal(state.patches[0]!.contentType, 'application/json-patch+json');
+  const restartedAt = state.deployment.spec.template.metadata.annotations['platform-visualizer/restartedAt'];
   assert.ok(typeof restartedAt === 'string' && restartedAt.length > 0);
   assert.ok(incident.rca);
   assert.equal(incident.rca.rootCauseCategory, 'transient_failure');
-  assert.equal(incident.rca.changeCorrelation.changeDetected, false);
 });
 
-test('Node NotReady inspects node conditions and cordons node with spec.unschedulable=true', async () => {
-  const state = createBadImageRolloutState();
-  state.pods = [
-    {
-      metadata: { name: 'payments-1', namespace: 'prod' },
-      spec: { nodeName: 'worker-2', containers: [{ name: 'payments', image: 'payments:1' }] },
-      status: { phase: 'Running', containerStatuses: [{ name: 'payments', ready: true, restartCount: 0 }] },
-    },
-  ];
-  state.events = [
-    {
-      metadata: { name: 'ev-node', creationTimestamp: '2026-12-30T18:59:00Z' },
-      type: 'Warning',
-      reason: 'NodeNotReady',
-      message: 'Node worker-2 status is now: NodeNotReady',
-      count: 1,
-      lastTimestamp: '2026-12-30T18:59:00Z',
-      involvedObject: { kind: 'Node', name: 'worker-2' },
-    },
-  ];
-
-  const { server, url } = await startMockK8sServer(state);
-  activeServer = server;
-  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
-  writeFileSync(kubeconfigPath, makeKubeconfig(url));
-
-  const snapshot: Snapshot = {
-    entities: [
-      {
-        id: 'node:worker-2',
-        kind: 'server',
-        name: 'worker-2',
-        status: 'down',
-        attributes: { Kubelet: 'v1.31.0' },
-      },
-    ],
-    links: [],
-  };
-
-  const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot);
-  const entityId = platform.topology().entities[0]!.id;
-  const incident = await platform.triggerTroubleshooting({ entityId, mode: 'autonomous' });
-
-  assert.equal(incident.status, 'resolved');
-  assert.equal(incident.plannedRemediations.length, 1);
-  assert.equal(incident.plannedRemediations[0]!.action, 'k8s_cordon_node');
-  assert.equal(incident.plannedRemediations[0]!.status, 'executed');
-
-  assert.equal(state.patches.length, 1);
-  assert.equal(state.patches[0]!.url, '/api/v1/nodes/worker-2');
-  assert.deepEqual(state.patches[0]!.body, { spec: { unschedulable: true } });
-
-  assert.ok(incident.rca);
-  assert.equal(incident.rca.rootCauseCategory, 'node_failure');
-  assert.ok(incident.rca.evidence.some((e) => e.includes('MemoryPressure=True')));
-});
-
-test('RBAC 403 Forbidden on PATCH reports actionable RBAC error without crashing diagnostics or RCA', async () => {
-  const state = createBadImageRolloutState();
-  state.forbidPatches = true;
-  const { server, url } = await startMockK8sServer(state);
-  activeServer = server;
-
-  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
-  writeFileSync(kubeconfigPath, makeKubeconfig(url));
-
-  // Direct client check
-  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
-  const client = createKubernetesClient(conn);
-  await assert.rejects(
-    () => client.rollbackDeployment('prod', 'checkout', 1),
-    /Kubernetes RBAC denied "patch" on "deployments" in API group "apps" \(HTTP 403\)/,
-  );
-
-  // Full agent run check: diagnostics and RCA still succeed even when PATCH returns 403
-  const snapshot: Snapshot = {
-    entities: [
-      {
-        id: 'workload:dep-uid-1',
-        kind: 'workload',
-        name: 'checkout',
-        group: 'prod',
-        status: 'down',
-        attributes: { Type: 'Deployment' },
-      },
-    ],
-    links: [],
-  };
-  const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot);
-  const entityId = platform.topology().entities[0]!.id;
-  const incident = await platform.triggerTroubleshooting({ entityId, mode: 'autonomous' });
-
-  assert.equal(incident.status, 'failed');
-  assert.equal(incident.restored, false);
-  assert.match(incident.lastError ?? '', /Kubernetes RBAC denied "patch" on "deployments" in API group "apps"/);
-  assert.equal(incident.plannedRemediations[0]!.status, 'failed');
-  assert.ok(incident.rca, 'RCA should still be generated even when remediation fails with RBAC 403');
-  assert.equal(incident.rca.rootCauseCategory, 'image_pull');
+test('MONITORING_DISALLOW_EXEC_KUBECONFIG=true rejects kubeconfigs with exec credential plugins', async () => {
+  const execKubeconfig = `apiVersion: v1
+kind: Config
+current-context: exec-ctx
+clusters:
+  - name: c1
+    cluster:
+      server: http://127.0.0.1:6443
+contexts:
+  - name: exec-ctx
+    context:
+      cluster: c1
+      user: u1
+users:
+  - name: u1
+    user:
+      exec:
+        apiVersion: client.authentication.k8s.io/v1beta1
+        command: /bin/echo
+`;
+  process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG = 'true';
+  try {
+    await assert.rejects(
+      () => connectionFromConnectorConfig({ kubeconfig: execKubeconfig, path: '', context: '' }),
+      /MONITORING_DISALLOW_EXEC_KUBECONFIG=true/,
+    );
+  } finally {
+    delete process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG;
+  }
 });

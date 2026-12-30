@@ -1,0 +1,54 @@
+# Least-privilege, namespace-scoped RBAC for Platform Visualizer monitoring & remediation.
+# Apply this manifest to each application namespace where remediation is permitted.
+# Secrets are intentionally excluded; never bind cluster-admin to Platform Visualizer.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: platform-visualizer-remediator
+  namespace: default
+  labels:
+    app.kubernetes.io/name: platform-visualizer
+rules:
+  # Read-only diagnostics for pods and events (no Secrets access).
+  - apiGroups: [""]
+    resources: ["pods", "events"]
+    verbs: ["get", "list"]
+  # Optional: include pods/log only if collectPodLogs is enabled in monitoring config.
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  # Inspect rollout history for Deployments, StatefulSets, and DaemonSets.
+  - apiGroups: ["apps"]
+    resources: ["replicasets", "controllerrevisions"]
+    verbs: ["get", "list"]
+  # Inspect and patch workloads for rollback (Deployments) and rolling restart.
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["get", "list", "patch"]
+  # Scale up Deployments and StatefulSets when no HPA owns the workload.
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale", "statefulsets/scale"]
+    verbs: ["get", "patch"]
+  # Read HPAs so automated scaling refuses to fight an active autoscaler.
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: platform-visualizer-remediator
+  namespace: default
+  labels:
+    app.kubernetes.io/name: platform-visualizer
+subjects:
+  - kind: ServiceAccount
+    name: platform-visualizer
+    namespace: platform-visualizer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: platform-visualizer-remediator
+# Optional: if node cordoning/uncordoning is explicitly required, grant a minimal
+# ClusterRole with ["get", "list", "patch"] on ["nodes"] and ["list"] on ["pods"]
+# (still excluding Secrets and all other cluster-wide write permissions).

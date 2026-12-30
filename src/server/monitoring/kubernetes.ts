@@ -1,22 +1,73 @@
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { text, type Config } from '../connectors/contract.ts';
+import { messageOf, text, type Config } from '../connectors/contract.ts';
 import { readKubeconfig } from '../connectors/kubernetes.ts';
 import { HttpError, request, requestJson, type RequestOptions } from '../io.ts';
+import { parseYaml } from '../parse.ts';
+import { redactText, sha256Hex } from './redact.ts';
 
 const DEFAULT_KUBECONFIG = join(homedir(), '.kube', 'config');
 const MAX_EVENTS = 20;
 const MAX_LOG_BYTES = 4096;
+const FIELD_MANAGER = 'platform-visualizer';
+const USER_AGENT = 'platform-visualizer/monitoring';
 
 export const WORKLOAD_KINDS = ['Deployment', 'StatefulSet', 'DaemonSet'] as const;
 export type WorkloadKind = (typeof WORKLOAD_KINDS)[number];
+
+export class KubernetesConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'KubernetesConflictError';
+  }
+}
 
 export interface KubernetesConnection {
   server: string;
   tls: RequestOptions['tls'];
   headers: Record<string, string>;
   name: string;
+}
+
+export interface MutationOptions {
+  expectedUid?: string;
+  expectedResourceVersion?: string;
+  operationId: string;
+  incidentId: string;
+  actor: string;
+  dryRun?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface RollbackOptions extends MutationOptions {
+  targetRevision?: number;
+}
+
+export interface RestartOptions extends MutationOptions {}
+
+export interface ScaleOptions extends Partial<MutationOptions> {
+  signal?: AbortSignal;
+}
+
+export interface CordonOptions extends MutationOptions {
+  maxCordonedNodePercent?: number;
+  allowControlPlane?: boolean;
+}
+
+export interface UncordonOptions extends MutationOptions {}
+
+export interface VerifyHealthOptions {
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  signal?: AbortSignal;
+  expectedGeneration?: number;
+}
+
+export interface EventFilter {
+  involvedObjectName?: string;
+  involvedUids?: string[];
+  exactNames?: string[];
 }
 
 export interface ContainerStateSummary {
@@ -33,25 +84,40 @@ export interface ContainerStateSummary {
 
 export interface PodInspection {
   name: string;
+  uid?: string;
   phase: string;
   ready: boolean;
   restarts: number;
   nodeName?: string;
   createdAt?: string;
+  ownerUid?: string;
+  isCurrentRevision?: boolean;
+  terminating?: boolean;
   containers: ContainerStateSummary[];
   failingReasons: string[];
 }
 
 export interface ReplicaSetSummary {
   name: string;
+  uid?: string;
   revision: number;
   replicas: number;
   readyReplicas: number;
   createdAt?: string;
   images: string[];
+  templateHash?: string;
   changeCause?: string;
-  manager?: string;
+  fieldManager?: string;
   managedAt?: string;
+}
+
+export interface ControllerRevisionSummary {
+  name: string;
+  uid?: string;
+  revision: number;
+  createdAt?: string;
+  images: string[];
+  templateHash?: string;
 }
 
 export interface RevisionDiff {
@@ -60,6 +126,7 @@ export interface RevisionDiff {
   fromReplicaSet: string;
   toReplicaSet: string;
   changedAt?: string;
+  fieldManager?: string;
   actor?: string;
   changeCause?: string;
   changes: string[];
@@ -69,17 +136,35 @@ export interface WorkloadInspection {
   namespace: string;
   name: string;
   workloadKind: WorkloadKind;
+  uid?: string;
+  resourceVersion?: string;
+  generation?: number;
+  observedGeneration?: number;
+  updateStrategyType?: string;
+  partition?: number;
+  rolloutAt?: string;
+  currentTemplateHash?: string;
+  previousTemplateHash?: string;
+  badTemplateHashes: string[];
   desiredReplicas: number;
+  updatedReplicas: number;
   readyReplicas: number;
   availableReplicas: number;
   unavailableReplicas: number;
   currentRevision?: number;
   previousRevision?: number;
+  previousReplicaSetName?: string;
+  previousRestoredImages?: string[];
+  currentRevisionName?: string;
+  updateRevisionName?: string;
+  progressDeadlineExceeded?: boolean;
   replicaSets: ReplicaSetSummary[];
+  controllerRevisions?: ControllerRevisionSummary[];
   revisionDiff?: RevisionDiff;
   pods: PodInspection[];
   failingReasons: string[];
   images: string[];
+  fieldManager?: string;
   manager?: string;
   managedAt?: string;
   changeCause?: string;
@@ -93,6 +178,7 @@ export interface K8sEventSummary {
   count: number;
   involvedKind: string;
   involvedName: string;
+  involvedUid?: string;
   timestamp?: string;
 }
 
@@ -114,8 +200,11 @@ export interface NodeConditionSummary {
 
 export interface NodeInspection {
   name: string;
+  uid?: string;
+  resourceVersion?: string;
   ready: boolean;
   unschedulable: boolean;
+  isControlPlane: boolean;
   conditions: NodeConditionSummary[];
   failingConditions: NodeConditionSummary[];
   taints: string[];
@@ -130,6 +219,9 @@ export interface RollbackResult {
   rolledBackTo: number;
   targetReplicaSet: string;
   restoredImages: string[];
+  patchedGeneration?: number;
+  badTemplateHash?: string;
+  targetTemplateHash?: string;
   summary: string;
 }
 
@@ -138,6 +230,7 @@ export interface RestartResult {
   name: string;
   namespace: string;
   restartedAt: string;
+  patchedGeneration?: number;
   summary: string;
 }
 
@@ -147,6 +240,7 @@ export interface ScaleResult {
   namespace: string;
   previousReplicas?: number;
   replicas: number;
+  patchedGeneration?: number;
   summary: string;
 }
 
@@ -156,9 +250,19 @@ export interface CordonResult {
   summary: string;
 }
 
+export interface UncordonResult {
+  nodeName: string;
+  alreadySchedulable: boolean;
+  summary: string;
+}
+
 export interface VerifyHealthResult {
   healthy: boolean;
+  timedOut: boolean;
+  observedGeneration?: number;
+  generation?: number;
   readyReplicas: number;
+  updatedReplicas: number;
   desiredReplicas: number;
   summary: string;
   failingReasons: string[];
@@ -166,37 +270,72 @@ export interface VerifyHealthResult {
 
 export interface KubernetesOperations {
   inspectWorkload(namespace: string, name: string, workloadKind: WorkloadKind, signal?: AbortSignal): Promise<WorkloadInspection>;
-  collectEvents(namespace: string | undefined, involvedObjectName?: string, signal?: AbortSignal): Promise<K8sEventSummary[]>;
+  collectEvents(namespace: string | undefined, filter?: string | EventFilter, signal?: AbortSignal): Promise<K8sEventSummary[]>;
   collectPodLogs(
     namespace: string,
     podName: string,
     containerName?: string,
     preferPrevious?: boolean,
     signal?: AbortSignal,
+    tailLines?: number,
   ): Promise<PodLogCollection>;
   inspectNode(nodeName: string, signal?: AbortSignal): Promise<NodeInspection>;
-  rollbackDeployment(namespace: string, name: string, targetRevision?: number, signal?: AbortSignal): Promise<RollbackResult>;
-  restartWorkload(namespace: string, name: string, workloadKind: WorkloadKind, signal?: AbortSignal): Promise<RestartResult>;
-  scaleWorkload(namespace: string, name: string, workloadKind: WorkloadKind, replicas: number, signal?: AbortSignal): Promise<ScaleResult>;
-  cordonNode(nodeName: string, signal?: AbortSignal): Promise<CordonResult>;
-  verifyWorkloadHealth(namespace: string, name: string, workloadKind: WorkloadKind, signal?: AbortSignal): Promise<VerifyHealthResult>;
+  rollbackDeployment(namespace: string, name: string, options: RollbackOptions): Promise<RollbackResult>;
+  restartWorkload(namespace: string, name: string, workloadKind: WorkloadKind, options: RestartOptions): Promise<RestartResult>;
+  scaleWorkload(
+    namespace: string,
+    name: string,
+    workloadKind: WorkloadKind,
+    replicas: number,
+    options?: ScaleOptions,
+  ): Promise<ScaleResult>;
+  cordonNode(nodeName: string, options: CordonOptions): Promise<CordonResult>;
+  uncordonNode(nodeName: string, options: UncordonOptions): Promise<UncordonResult>;
+  verifyWorkloadHealth(
+    namespace: string,
+    name: string,
+    workloadKind: WorkloadKind,
+    options?: VerifyHealthOptions,
+  ): Promise<VerifyHealthResult>;
 }
 
 interface K8sManagedField {
   manager?: string;
   operation?: string;
   time?: string;
+  subresource?: string;
+}
+
+interface K8sOwnerReference {
+  kind: string;
+  name: string;
+  uid?: string;
+  controller?: boolean;
 }
 
 interface K8sMeta {
   name: string;
   namespace?: string;
   uid?: string;
+  resourceVersion?: string;
+  generation?: number;
   creationTimestamp?: string;
+  deletionTimestamp?: string;
   labels?: Record<string, string>;
   annotations?: Record<string, string>;
-  ownerReferences?: { kind: string; name: string; uid?: string; controller?: boolean }[];
+  ownerReferences?: K8sOwnerReference[];
   managedFields?: K8sManagedField[];
+}
+
+interface K8sLabelSelectorRequirement {
+  key: string;
+  operator: 'In' | 'NotIn' | 'Exists' | 'DoesNotExist';
+  values?: string[];
+}
+
+interface K8sLabelSelector {
+  matchLabels?: Record<string, string>;
+  matchExpressions?: K8sLabelSelectorRequirement[];
 }
 
 interface K8sEnvVar {
@@ -235,37 +374,65 @@ interface K8sContainerSpec {
   livenessProbe?: K8sProbe;
   readinessProbe?: K8sProbe;
   startupProbe?: K8sProbe;
+  securityContext?: Record<string, unknown>;
+  [key: string]: unknown;
 }
 
 interface K8sPodTemplateSpec {
   metadata?: {
     labels?: Record<string, string>;
     annotations?: Record<string, string>;
+    [key: string]: unknown;
   };
   spec?: {
     containers?: K8sContainerSpec[];
     initContainers?: K8sContainerSpec[];
+    ephemeralContainers?: K8sContainerSpec[];
+    volumes?: { name?: string; [key: string]: unknown }[];
+    securityContext?: Record<string, unknown>;
     [key: string]: unknown;
   };
   [key: string]: unknown;
+}
+
+interface K8sCondition {
+  type: string;
+  status: string;
+  reason?: string;
+  message?: string;
+  lastUpdateTime?: string;
+  lastTransitionTime?: string;
 }
 
 interface K8sWorkloadResource {
   metadata: K8sMeta;
   spec?: {
     replicas?: number;
-    selector?: { matchLabels?: Record<string, string> };
+    selector?: K8sLabelSelector;
     template?: K8sPodTemplateSpec;
+    updateStrategy?: {
+      type?: string;
+      rollingUpdate?: {
+        partition?: number;
+        maxUnavailable?: string | number;
+      };
+    };
   };
   status?: {
+    observedGeneration?: number;
     replicas?: number;
+    updatedReplicas?: number;
     readyReplicas?: number;
     availableReplicas?: number;
     unavailableReplicas?: number;
+    currentRevision?: string;
+    updateRevision?: string;
     desiredNumberScheduled?: number;
+    updatedNumberScheduled?: number;
     numberReady?: number;
     numberAvailable?: number;
     numberUnavailable?: number;
+    conditions?: K8sCondition[];
   };
 }
 
@@ -278,6 +445,26 @@ interface K8sReplicaSet {
   status?: {
     replicas?: number;
     readyReplicas?: number;
+  };
+}
+
+interface K8sControllerRevision {
+  metadata: K8sMeta;
+  revision: number;
+  data?: {
+    spec?: {
+      template?: K8sPodTemplateSpec;
+    };
+  };
+}
+
+interface K8sHorizontalPodAutoscaler {
+  metadata: K8sMeta;
+  spec?: {
+    scaleTargetRef?: {
+      kind?: string;
+      name?: string;
+    };
   };
 }
 
@@ -318,7 +505,7 @@ interface K8sEvent {
   eventTime?: string;
   lastTimestamp?: string;
   firstTimestamp?: string;
-  involvedObject?: { kind?: string; name?: string; namespace?: string };
+  involvedObject?: { kind?: string; name?: string; namespace?: string; uid?: string };
 }
 
 interface K8sNode {
@@ -344,18 +531,46 @@ interface K8sList<T> {
   items: T[];
 }
 
+interface JsonPatchOp {
+  op: 'test' | 'add' | 'replace' | 'remove';
+  path: string;
+  value?: unknown;
+}
+
+function assertExecAllowed(source: string, contextName: string): void {
+  if (process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG !== 'true') return;
+  const parsed = parseYaml<{
+    'current-context'?: string;
+    contexts?: { name: string; context: { user: string } }[];
+    users?: { name: string; user?: { exec?: unknown } }[];
+  } | null>('The kubeconfig', source);
+  if (!parsed) return;
+  const wanted = contextName || parsed['current-context'];
+  const ctx = parsed.contexts?.find((c) => c.name === wanted)?.context;
+  const user = ctx ? parsed.users?.find((u) => u.name === ctx.user)?.user : undefined;
+  if (user?.exec) {
+    throw new Error('Kubeconfig exec credential plugins are disabled by MONITORING_DISALLOW_EXEC_KUBECONFIG=true.');
+  }
+}
+
 export async function connectionFromConnectorConfig(
   config: Config,
   signal?: AbortSignal,
 ): Promise<KubernetesConnection> {
   const path = (text(config, 'path') || DEFAULT_KUBECONFIG).replace(/^~(?=\/)/, homedir());
   const source = text(config, 'kubeconfig') || (await readFile(path, 'utf8'));
-  return readKubeconfig(source, text(config, 'context'), dirname(path), signal);
+  const contextName = text(config, 'context');
+  assertExecAllowed(source, contextName);
+  try {
+    return await readKubeconfig(source, contextName, dirname(path), signal);
+  } catch (error) {
+    throw new Error(redactText(messageOf(error)));
+  }
 }
 
-export function parseWorkloadKind(raw: unknown): WorkloadKind {
-  if (raw === 'StatefulSet' || raw === 'DaemonSet' || raw === 'Deployment') return raw;
-  return 'Deployment';
+export function parseWorkloadKind(raw: unknown): WorkloadKind | undefined {
+  if (raw === 'Deployment' || raw === 'StatefulSet' || raw === 'DaemonSet') return raw;
+  return undefined;
 }
 
 function workloadResourcePlural(workloadKind: WorkloadKind): 'deployments' | 'statefulsets' | 'daemonsets' {
@@ -378,12 +593,45 @@ function workloadPath(namespace: string, name: string, workloadKind: WorkloadKin
   return `/apis/apps/v1/namespaces/${encodeURIComponent(namespace)}/${plural}/${encodeURIComponent(name)}`;
 }
 
-function wrapRbacError(error: unknown, verb: string, resource: string, apiGroup?: string): never {
-  if (error instanceof HttpError && (error.status === 401 || error.status === 403)) {
-    const groupText = apiGroup ? ` in API group "${apiGroup}"` : '';
-    throw new Error(
-      `Kubernetes RBAC denied "${verb}" on "${resource}"${groupText} (HTTP ${error.status}). Grant the connector ServiceAccount or user "${verb}" permission on "${resource}"${groupText}.`,
-    );
+function escapeJsonPointer(segment: string): string {
+  return segment.replace(/~/g, '~0').replace(/\//g, '~1');
+}
+
+function buildAnnotationOps(
+  existing: Record<string, string> | undefined,
+  updates: Record<string, string>,
+  basePath = '/metadata/annotations',
+): JsonPatchOp[] {
+  const ops: JsonPatchOp[] = [];
+  if (!existing) {
+    ops.push({ op: 'add', path: basePath, value: {} });
+  }
+  for (const [key, value] of Object.entries(updates)) {
+    ops.push({ op: 'add', path: `${basePath}/${escapeJsonPointer(key)}`, value });
+  }
+  return ops;
+}
+
+function wrapK8sError(error: unknown, verb: string, resource: string, apiGroup?: string): never {
+  if (error instanceof HttpError) {
+    if (error.status === 401) {
+      throw new Error('Kubernetes authentication failed (HTTP 401). Check expired token or client certificate.');
+    }
+    if (error.status === 403) {
+      const groupText = apiGroup ? ` in API group "${apiGroup}"` : '';
+      throw new Error(
+        `Kubernetes RBAC denied "${verb}" on "${resource}"${groupText} (HTTP 403). Grant the connector ServiceAccount or user "${verb}" permission on "${resource}"${groupText}.`,
+      );
+    }
+    if (error.status === 409 || error.status === 422) {
+      throw new KubernetesConflictError(
+        `Kubernetes precondition or version conflict on ${resource} (HTTP ${error.status}): ${redactText(error.message)}`,
+      );
+    }
+    throw new HttpError(error.status, redactText(error.message));
+  }
+  if (error instanceof Error) {
+    throw new Error(redactText(error.message));
   }
   throw error;
 }
@@ -394,14 +642,88 @@ function extractRevision(meta: K8sMeta | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function extractManager(meta: K8sMeta | undefined): { manager?: string; managedAt?: string } {
-  const fields = meta?.managedFields ?? [];
+function extractBadTemplateHashes(meta: K8sMeta | undefined): string[] {
+  const raw = meta?.annotations?.['platform-visualizer/rolled-back-bad-template-hash'];
+  if (!raw) return [];
+  return [...new Set(raw.split(',').map((s) => s.trim()).filter(Boolean))];
+}
+
+function extractFieldManager(meta: K8sMeta | undefined): { fieldManager?: string; managedAt?: string } {
+  const fields = (meta?.managedFields ?? []).filter(
+    (f) => f.manager && f.subresource !== 'status' && f.manager !== 'kube-controller-manager',
+  );
   if (fields.length === 0) return {};
-  const candidates = fields.filter((f) => f.manager && (f.operation === 'Update' || f.operation === 'Apply'));
-  const pool = candidates.length > 0 ? candidates : fields.filter((f) => f.manager);
+  const candidates = fields.filter((f) => f.operation === 'Update' || f.operation === 'Apply');
+  const pool = candidates.length > 0 ? candidates : fields;
   const sorted = [...pool].sort((a, b) => (b.time ?? '').localeCompare(a.time ?? ''));
   const latest = sorted[0];
-  return latest ? { manager: latest.manager, managedAt: latest.time } : {};
+  return latest ? { fieldManager: latest.manager, managedAt: latest.time } : {};
+}
+
+function canonicalValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalValue);
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) {
+        out[key] = canonicalValue(entry);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function normalizeContainerForHash(container: K8sContainerSpec): Record<string, unknown> {
+  const cloned = structuredClone(container) as Record<string, unknown>;
+  if (Array.isArray(container.env)) {
+    cloned.env = container.env.map((e) => {
+      if (e.value !== undefined) {
+        const { value, ...rest } = e;
+        return { ...rest, valueDigest: sha256Hex(value) };
+      }
+      return e;
+    });
+  }
+  return cloned;
+}
+
+function normalizeTemplateForHash(template: K8sPodTemplateSpec | undefined): unknown {
+  if (!template) return null;
+  const cloned = structuredClone(template);
+  if (cloned.metadata?.labels && 'pod-template-hash' in cloned.metadata.labels) {
+    delete cloned.metadata.labels['pod-template-hash'];
+  }
+  if (cloned.metadata?.annotations) {
+    for (const key of Object.keys(cloned.metadata.annotations)) {
+      if (key.startsWith('platform-visualizer/')) {
+        delete cloned.metadata.annotations[key];
+      }
+    }
+  }
+  if (cloned.spec) {
+    if (Array.isArray(cloned.spec.containers)) {
+      cloned.spec.containers = cloned.spec.containers.map((c) => normalizeContainerForHash(c) as unknown as K8sContainerSpec);
+    }
+    if (Array.isArray(cloned.spec.initContainers)) {
+      cloned.spec.initContainers = cloned.spec.initContainers.map(
+        (c) => normalizeContainerForHash(c) as unknown as K8sContainerSpec,
+      );
+    }
+    if (Array.isArray(cloned.spec.ephemeralContainers)) {
+      cloned.spec.ephemeralContainers = cloned.spec.ephemeralContainers.map(
+        (c) => normalizeContainerForHash(c) as unknown as K8sContainerSpec,
+      );
+    }
+  }
+  return canonicalValue(cloned);
+}
+
+export function computeNormalizedTemplateHash(template: K8sPodTemplateSpec | undefined): string {
+  return sha256Hex(JSON.stringify(normalizeTemplateForHash(template)));
 }
 
 function envSignature(env: K8sEnvVar): string {
@@ -430,39 +752,45 @@ function envChanged(prev: K8sEnvVar, curr: K8sEnvVar): boolean {
 
 function probeSignature(probe: K8sProbe | undefined): string {
   if (!probe) return '';
-  return JSON.stringify({
-    httpGet: probe.httpGet,
-    tcpSocket: probe.tcpSocket,
-    exec: probe.exec?.command ? { argc: probe.exec.command.length, cmd: probe.exec.command[0] } : undefined,
-    initialDelaySeconds: probe.initialDelaySeconds,
-    periodSeconds: probe.periodSeconds,
-    timeoutSeconds: probe.timeoutSeconds,
-    failureThreshold: probe.failureThreshold,
-    successThreshold: probe.successThreshold,
-  });
+  return JSON.stringify(
+    canonicalValue({
+      httpGet: probe.httpGet,
+      tcpSocket: probe.tcpSocket,
+      exec: probe.exec?.command ? { argc: probe.exec.command.length, cmd: probe.exec.command[0] } : undefined,
+      initialDelaySeconds: probe.initialDelaySeconds,
+      periodSeconds: probe.periodSeconds,
+      timeoutSeconds: probe.timeoutSeconds,
+      failureThreshold: probe.failureThreshold,
+      successThreshold: probe.successThreshold,
+    }),
+  );
 }
 
-function diffPodTemplates(previous: K8sPodTemplateSpec | undefined, current: K8sPodTemplateSpec | undefined): string[] {
-  const diffs: string[] = [];
-  const prevContainers = new Map((previous?.spec?.containers ?? []).map((c) => [c.name, c]));
-  const currContainers = new Map((current?.spec?.containers ?? []).map((c) => [c.name, c]));
+function diffContainerList(
+  label: string,
+  prevList: K8sContainerSpec[] | undefined,
+  currList: K8sContainerSpec[] | undefined,
+  diffs: string[],
+): void {
+  const prevContainers = new Map((prevList ?? []).map((c) => [c.name, c]));
+  const currContainers = new Map((currList ?? []).map((c) => [c.name, c]));
   const allNames = [...new Set([...prevContainers.keys(), ...currContainers.keys()])].sort();
 
   for (const name of allNames) {
     const prev = prevContainers.get(name);
     const curr = currContainers.get(name);
     if (!prev && curr) {
-      diffs.push(`Container "${name}" added (${curr.image ?? 'unknown image'})`);
+      diffs.push(`${label} "${name}" added (${curr.image ?? 'unknown image'})`);
       continue;
     }
     if (prev && !curr) {
-      diffs.push(`Container "${name}" removed`);
+      diffs.push(`${label} "${name}" removed`);
       continue;
     }
     if (!prev || !curr) continue;
 
     if ((prev.image ?? '') !== (curr.image ?? '')) {
-      diffs.push(`Container "${name}" image changed: ${prev.image ?? '(none)'} -> ${curr.image ?? '(none)'}`);
+      diffs.push(`${label} "${name}" image changed: ${prev.image ?? '(none)'} -> ${curr.image ?? '(none)'}`);
     }
 
     const prevEnvs = new Map((prev.env ?? []).map((e) => [e.name, e]));
@@ -473,18 +801,22 @@ function diffPodTemplates(previous: K8sPodTemplateSpec | undefined, current: K8s
       const cEnv = currEnvs.get(envName);
       if (!pEnv && cEnv) {
         const src = envSignature(cEnv);
-        diffs.push(`Container "${name}" env var "${envName}" added (${src === 'literal' ? 'value set' : src})`);
+        diffs.push(`${label} "${name}" env var "${envName}" added (${src === 'literal' ? 'value set' : src})`);
       } else if (pEnv && !cEnv) {
-        diffs.push(`Container "${name}" env var "${envName}" removed`);
+        diffs.push(`${label} "${name}" env var "${envName}" removed`);
       } else if (pEnv && cEnv && envChanged(pEnv, cEnv)) {
         const prevSrc = envSignature(pEnv);
         const currSrc = envSignature(cEnv);
         if (prevSrc !== currSrc) {
-          diffs.push(`Container "${name}" env var "${envName}" source changed (${prevSrc} -> ${currSrc})`);
+          diffs.push(`${label} "${name}" env var "${envName}" source changed (${prevSrc} -> ${currSrc})`);
         } else {
-          diffs.push(`Container "${name}" env var "${envName}" value modified`);
+          diffs.push(`${label} "${name}" env var "${envName}" value modified`);
         }
       }
+    }
+
+    if (JSON.stringify(canonicalValue(prev.envFrom ?? [])) !== JSON.stringify(canonicalValue(curr.envFrom ?? []))) {
+      diffs.push(`${label} "${name}" envFrom references changed`);
     }
 
     for (const section of ['limits', 'requests'] as const) {
@@ -493,7 +825,9 @@ function diffPodTemplates(previous: K8sPodTemplateSpec | undefined, current: K8s
       const keys = [...new Set([...Object.keys(prevRes), ...Object.keys(currRes)])].sort();
       for (const key of keys) {
         if (prevRes[key] !== currRes[key]) {
-          diffs.push(`Container "${name}" resources.${section}.${key} changed: ${prevRes[key] ?? 'unset'} -> ${currRes[key] ?? 'unset'}`);
+          diffs.push(
+            `${label} "${name}" resources.${section}.${key} changed: ${prevRes[key] ?? 'unset'} -> ${currRes[key] ?? 'unset'}`,
+          );
         }
       }
     }
@@ -502,18 +836,82 @@ function diffPodTemplates(previous: K8sPodTemplateSpec | undefined, current: K8s
       const prevSig = probeSignature(prev[probeKey]);
       const currSig = probeSignature(curr[probeKey]);
       if (prevSig !== currSig) {
-        if (!prevSig) diffs.push(`Container "${name}" ${probeKey} added`);
-        else if (!currSig) diffs.push(`Container "${name}" ${probeKey} removed`);
-        else diffs.push(`Container "${name}" ${probeKey} configuration changed`);
+        if (!prevSig) diffs.push(`${label} "${name}" ${probeKey} added`);
+        else if (!currSig) diffs.push(`${label} "${name}" ${probeKey} removed`);
+        else diffs.push(`${label} "${name}" ${probeKey} configuration changed`);
       }
     }
 
     if (JSON.stringify(prev.command ?? []) !== JSON.stringify(curr.command ?? [])) {
-      diffs.push(`Container "${name}" command changed`);
+      diffs.push(`${label} "${name}" command changed`);
     }
     if (JSON.stringify(prev.args ?? []) !== JSON.stringify(curr.args ?? [])) {
-      diffs.push(`Container "${name}" args changed`);
+      diffs.push(`${label} "${name}" args changed`);
     }
+    if (
+      JSON.stringify(canonicalValue(prev.securityContext ?? {})) !==
+      JSON.stringify(canonicalValue(curr.securityContext ?? {}))
+    ) {
+      diffs.push(`${label} "${name}" securityContext changed`);
+    }
+  }
+}
+
+export function diffPodTemplates(
+  previous: K8sPodTemplateSpec | undefined,
+  current: K8sPodTemplateSpec | undefined,
+): string[] {
+  const diffs: string[] = [];
+  diffContainerList('Container', previous?.spec?.containers, current?.spec?.containers, diffs);
+  diffContainerList('Init container', previous?.spec?.initContainers, current?.spec?.initContainers, diffs);
+
+  const prevAnnotations = Object.fromEntries(
+    Object.entries(previous?.metadata?.annotations ?? {}).filter(([k]) => !k.startsWith('platform-visualizer/')),
+  );
+  const currAnnotations = Object.fromEntries(
+    Object.entries(current?.metadata?.annotations ?? {}).filter(([k]) => !k.startsWith('platform-visualizer/')),
+  );
+  for (const key of [...new Set([...Object.keys(prevAnnotations), ...Object.keys(currAnnotations)])].sort()) {
+    if (prevAnnotations[key] !== currAnnotations[key]) {
+      if (!(key in prevAnnotations)) diffs.push(`Pod template annotation "${key}" added`);
+      else if (!(key in currAnnotations)) diffs.push(`Pod template annotation "${key}" removed`);
+      else diffs.push(`Pod template annotation "${key}" changed`);
+    }
+  }
+
+  const prevLabels = Object.fromEntries(
+    Object.entries(previous?.metadata?.labels ?? {}).filter(([k]) => k !== 'pod-template-hash'),
+  );
+  const currLabels = Object.fromEntries(
+    Object.entries(current?.metadata?.labels ?? {}).filter(([k]) => k !== 'pod-template-hash'),
+  );
+  for (const key of [...new Set([...Object.keys(prevLabels), ...Object.keys(currLabels)])].sort()) {
+    if (prevLabels[key] !== currLabels[key]) {
+      diffs.push(`Pod template label "${key}" changed: ${prevLabels[key] ?? 'unset'} -> ${currLabels[key] ?? 'unset'}`);
+    }
+  }
+
+  const prevVolumes = new Map((previous?.spec?.volumes ?? []).map((v, i) => [v.name ?? String(i), v]));
+  const currVolumes = new Map((current?.spec?.volumes ?? []).map((v, i) => [v.name ?? String(i), v]));
+  for (const name of [...new Set([...prevVolumes.keys(), ...currVolumes.keys()])].sort()) {
+    const pv = prevVolumes.get(name);
+    const cv = currVolumes.get(name);
+    if (!pv && cv) diffs.push(`Volume "${name}" added`);
+    else if (pv && !cv) diffs.push(`Volume "${name}" removed`);
+    else if (JSON.stringify(canonicalValue(pv)) !== JSON.stringify(canonicalValue(cv))) {
+      diffs.push(`Volume "${name}" changed`);
+    }
+  }
+
+  if (
+    JSON.stringify(canonicalValue(previous?.spec?.securityContext ?? {})) !==
+    JSON.stringify(canonicalValue(current?.spec?.securityContext ?? {}))
+  ) {
+    diffs.push('Pod securityContext changed');
+  }
+
+  if (diffs.length === 0 && computeNormalizedTemplateHash(previous) !== computeNormalizedTemplateHash(current)) {
+    diffs.push('Pod template specification changed');
   }
 
   return diffs;
@@ -554,13 +952,13 @@ function summarizeContainerStatus(
     restartCount,
     state,
     ...(reason ? { reason } : {}),
-    ...(message ? { message: redactSecrets(message).slice(0, 300) } : {}),
+    ...(message ? { message: redactText(message).slice(0, 300) } : {}),
     ...(lastTerminationReason ? { lastTerminationReason } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
   };
 }
 
-function inspectPod(pod: K8sPod): PodInspection {
+function inspectPod(pod: K8sPod, currentOwnerUid?: string): PodInspection {
   const specContainers = pod.spec?.containers ?? [];
   const statuses = [...(pod.status?.initContainerStatuses ?? []), ...(pod.status?.containerStatuses ?? [])];
   const byName = new Map(statuses.map((s) => [s.name, s]));
@@ -582,10 +980,12 @@ function inspectPod(pod: K8sPod): PodInspection {
   let restarts = 0;
   for (const container of containers) {
     restarts += container.restartCount;
+    const isCurrentlyHealthy = container.ready && container.state === 'running';
     if (container.reason && container.reason !== 'Completed') {
       failingReasons.add(container.reason);
     }
-    if (container.lastTerminationReason && container.lastTerminationReason !== 'Completed') {
+    // Do NOT flag a currently running & ready container for historical lastState.terminated reasons.
+    if (!isCurrentlyHealthy && container.lastTerminationReason && container.lastTerminationReason !== 'Completed') {
       failingReasons.add(container.lastTerminationReason);
     }
   }
@@ -595,42 +995,90 @@ function inspectPod(pod: K8sPod): PodInspection {
   const ready = phase === 'Running' && mainStatuses.length > 0 && mainStatuses.every((c) => c.ready === true);
   if (phase === 'Failed') failingReasons.add('PodFailed');
 
+  const controllerRef = (pod.metadata.ownerReferences ?? []).find((o) => o.controller === true);
+  const ownerUid = controllerRef?.uid;
+  const isCurrentRevision = currentOwnerUid ? ownerUid === currentOwnerUid : true;
+  const terminating = Boolean(pod.metadata.deletionTimestamp);
+
   return {
     name: pod.metadata.name,
+    ...(pod.metadata.uid ? { uid: pod.metadata.uid } : {}),
     phase,
     ready,
     restarts,
     ...(pod.spec?.nodeName ? { nodeName: pod.spec.nodeName } : {}),
     ...(pod.metadata.creationTimestamp ? { createdAt: pod.metadata.creationTimestamp } : {}),
+    ...(ownerUid ? { ownerUid } : {}),
+    isCurrentRevision,
+    ...(terminating ? { terminating } : {}),
     containers,
     failingReasons: [...failingReasons],
   };
 }
 
 export function redactSecrets(raw: string): string {
-  return raw
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{4,}/gi, 'Bearer [REDACTED]')
-    .replace(
-      /\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)(\s*[=:]\s*)(["']?)([^\s,"';]+)\3/gi,
-      '$1$2$3[REDACTED]$3',
-    )
-    .replace(/:\/\/[^:@/\s]+:[^@/\s]+@/g, '://[REDACTED]@');
+  return redactText(raw);
 }
 
 function truncateLogs(textValue: string): { lines: string; truncated: boolean } {
-  const sanitized = redactSecrets(textValue);
-  const bytes = Buffer.byteLength(sanitized, 'utf8');
-  if (bytes <= MAX_LOG_BYTES) return { lines: sanitized, truncated: false };
-  const tail = Buffer.from(sanitized, 'utf8').subarray(bytes - MAX_LOG_BYTES).toString('utf8');
-  return { lines: tail, truncated: true };
+  const sanitized = redactText(textValue);
+  const buf = Buffer.from(sanitized, 'utf8');
+  if (buf.byteLength <= MAX_LOG_BYTES) return { lines: sanitized, truncated: false };
+  // Keep the tail bytes without splitting a UTF-8 sequence at the start.
+  let start = buf.byteLength - MAX_LOG_BYTES;
+  while (start < buf.byteLength && (buf[start]! & 0xc0) === 0x80) {
+    start++;
+  }
+  return { lines: buf.subarray(start).toString('utf8'), truncated: true };
+}
+
+function matchesLabelSelector(labels: Record<string, string> | undefined, selector: K8sLabelSelector | undefined): boolean {
+  if (!selector) return true;
+  const map = labels ?? {};
+  if (selector.matchLabels) {
+    for (const [k, v] of Object.entries(selector.matchLabels)) {
+      if (map[k] !== v) return false;
+    }
+  }
+  if (selector.matchExpressions) {
+    for (const expr of selector.matchExpressions) {
+      const value = map[expr.key];
+      const hasKey = Object.prototype.hasOwnProperty.call(map, expr.key);
+      const values = expr.values ?? [];
+      switch (expr.operator) {
+        case 'In':
+          if (!hasKey || !values.includes(value!)) return false;
+          break;
+        case 'NotIn':
+          if (hasKey && values.includes(value!)) return false;
+          break;
+        case 'Exists':
+          if (!hasKey) return false;
+          break;
+        case 'DoesNotExist':
+          if (hasKey) return false;
+          break;
+        default:
+          return false;
+      }
+    }
+  }
+  return true;
 }
 
 function matchesOwnedReplicaSet(rs: K8sReplicaSet, deployment: K8sWorkloadResource): boolean {
-  const owners = rs.metadata.ownerReferences ?? [];
-  return owners.some(
-    (owner) =>
-      owner.kind === 'Deployment' &&
-      ((deployment.metadata.uid && owner.uid === deployment.metadata.uid) || owner.name === deployment.metadata.name),
+  const depUid = deployment.metadata.uid;
+  if (!depUid) return false;
+  return (rs.metadata.ownerReferences ?? []).some(
+    (owner) => owner.controller === true && owner.uid === depUid,
+  );
+}
+
+function matchesOwnedControllerRevision(cr: K8sControllerRevision, workload: K8sWorkloadResource): boolean {
+  const uid = workload.metadata.uid;
+  if (!uid) return false;
+  return (cr.metadata.ownerReferences ?? []).some(
+    (owner) => owner.controller === true && owner.uid === uid,
   );
 }
 
@@ -642,10 +1090,54 @@ function stripPodTemplateHash(template: K8sPodTemplateSpec): K8sPodTemplateSpec 
   return cloned;
 }
 
+function isNodeReady(node: K8sNode): boolean {
+  return node.status?.conditions?.some((c) => c.type === 'Ready' && c.status === 'True') === true;
+}
+
+function isControlPlaneNode(node: K8sNode): boolean {
+  const labels = node.metadata.labels ?? {};
+  if (
+    'node-role.kubernetes.io/control-plane' in labels ||
+    'node-role.kubernetes.io/master' in labels
+  ) {
+    return true;
+  }
+  const taints = node.spec?.taints ?? [];
+  return taints.some(
+    (t) => t.key === 'node-role.kubernetes.io/control-plane' || t.key === 'node-role.kubernetes.io/master',
+  );
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(new Error('Operation cancelled'));
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Operation cancelled'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function appendPatchQuery(path: string, dryRun?: boolean): string {
+  const sep = path.includes('?') ? '&' : '?';
+  const params = new URLSearchParams({ fieldManager: FIELD_MANAGER });
+  if (dryRun) params.set('dryRun', 'All');
+  return `${path}${sep}${params.toString()}`;
+}
+
 export function createKubernetesClient(connection: KubernetesConnection): KubernetesOperations {
+  const baseHeaders = { ...connection.headers, 'user-agent': USER_AGENT };
+
   const getJson = <T>(path: string, signal?: AbortSignal) =>
     requestJson<T>(`${connection.server}${path}`, {
-      headers: connection.headers,
+      headers: baseHeaders,
       tls: connection.tls,
       signal,
     });
@@ -653,35 +1145,74 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
   const patchJson = <T>(path: string, body: unknown, contentType: string, signal?: AbortSignal) =>
     requestJson<T>(`${connection.server}${path}`, {
       method: 'PATCH',
-      headers: { ...connection.headers, 'content-type': contentType },
+      headers: { ...baseHeaders, 'content-type': contentType },
       tls: connection.tls,
       body,
       signal,
     });
 
-  const fetchWorkloadAndReplicaSets = async (
+  const fetchWorkloadAndHistory = async (
     namespace: string,
     name: string,
     workloadKind: WorkloadKind,
     signal?: AbortSignal,
-  ): Promise<{ workload: K8sWorkloadResource; ownedReplicaSets: K8sReplicaSet[] }> => {
-    const workload = await getJson<K8sWorkloadResource>(workloadPath(namespace, name, workloadKind), signal);
-    let ownedReplicaSets: K8sReplicaSet[] = [];
-    if (workloadKind === 'Deployment') {
-      const rsList = await getJson<K8sList<K8sReplicaSet>>(
-        `/apis/apps/v1/namespaces/${encodeURIComponent(namespace)}/replicasets`,
-        signal,
-      );
-      ownedReplicaSets = rsList.items
-        .filter((rs) => matchesOwnedReplicaSet(rs, workload))
-        .sort((a, b) => extractRevision(b.metadata) - extractRevision(a.metadata));
+  ): Promise<{
+    workload: K8sWorkloadResource;
+    ownedReplicaSets: K8sReplicaSet[];
+    ownedControllerRevisions: K8sControllerRevision[];
+  }> => {
+    const plural = workloadResourcePlural(workloadKind);
+    let workload: K8sWorkloadResource;
+    try {
+      workload = await getJson<K8sWorkloadResource>(workloadPath(namespace, name, workloadKind), signal);
+    } catch (error) {
+      wrapK8sError(error, 'get', plural, 'apps');
     }
-    return { workload, ownedReplicaSets };
+
+    let ownedReplicaSets: K8sReplicaSet[] = [];
+    let ownedControllerRevisions: K8sControllerRevision[] = [];
+
+    if (workloadKind === 'Deployment') {
+      try {
+        const rsList = await getJson<K8sList<K8sReplicaSet>>(
+          `/apis/apps/v1/namespaces/${encodeURIComponent(namespace)}/replicasets`,
+          signal,
+        );
+        ownedReplicaSets = rsList.items
+          .filter((rs) => matchesOwnedReplicaSet(rs, workload))
+          .sort((a, b) => extractRevision(b.metadata) - extractRevision(a.metadata));
+      } catch (error) {
+        wrapK8sError(error, 'list', 'replicasets', 'apps');
+      }
+    } else {
+      try {
+        const crList = await getJson<K8sList<K8sControllerRevision>>(
+          `/apis/apps/v1/namespaces/${encodeURIComponent(namespace)}/controllerrevisions`,
+          signal,
+        );
+        ownedControllerRevisions = crList.items
+          .filter((cr) => matchesOwnedControllerRevision(cr, workload))
+          .sort((a, b) => b.revision - a.revision);
+      } catch (error) {
+        if (error instanceof HttpError && (error.status === 403 || error.status === 404)) {
+          ownedControllerRevisions = [];
+        } else {
+          wrapK8sError(error, 'list', 'controllerrevisions', 'apps');
+        }
+      }
+    }
+
+    return { workload, ownedReplicaSets, ownedControllerRevisions };
   };
 
   const client: KubernetesOperations = {
     async inspectWorkload(namespace, name, workloadKind, signal) {
-      const { workload, ownedReplicaSets } = await fetchWorkloadAndReplicaSets(namespace, name, workloadKind, signal);
+      const { workload, ownedReplicaSets, ownedControllerRevisions } = await fetchWorkloadAndHistory(
+        namespace,
+        name,
+        workloadKind,
+        signal,
+      );
 
       const matchLabels = workload.spec?.selector?.matchLabels;
       const selectorQuery =
@@ -692,36 +1223,53 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
                 .join(','),
             )}`
           : '';
-      const podList = await getJson<K8sList<K8sPod>>(
-        `/api/v1/namespaces/${encodeURIComponent(namespace)}/pods${selectorQuery}`,
-        signal,
-      );
 
-      let matchingPods = podList.items;
-      if (!selectorQuery) {
-        const rsNames = new Set(ownedReplicaSets.map((rs) => rs.metadata.name));
-        const rsUids = new Set(ownedReplicaSets.map((rs) => rs.metadata.uid).filter(Boolean));
-        matchingPods = podList.items.filter((pod) =>
-          (pod.metadata.ownerReferences ?? []).some(
-            (owner) =>
-              owner.name === name ||
-              (workload.metadata.uid && owner.uid === workload.metadata.uid) ||
-              rsNames.has(owner.name) ||
-              (owner.uid && rsUids.has(owner.uid)),
-          ),
+      let podList: K8sList<K8sPod>;
+      try {
+        podList = await getJson<K8sList<K8sPod>>(
+          `/api/v1/namespaces/${encodeURIComponent(namespace)}/pods${selectorQuery}`,
+          signal,
         );
+      } catch (error) {
+        wrapK8sError(error, 'list', 'pods');
       }
 
-      const pods = matchingPods.map(inspectPod);
-      const failingReasons = [...new Set(pods.flatMap((p) => p.failingReasons))];
+      const ownedRsUids = new Set(ownedReplicaSets.map((rs) => rs.metadata.uid).filter((u): u is string => Boolean(u)));
+      const currentRs = ownedReplicaSets[0];
+
+      const matchingPods = podList.items.filter((pod) => {
+        if (!matchesLabelSelector(pod.metadata.labels, workload.spec?.selector)) {
+          return false;
+        }
+        const owners = pod.metadata.ownerReferences ?? [];
+        if (workloadKind === 'Deployment') {
+          if (ownedRsUids.size > 0) {
+            return owners.some((o) => o.controller === true && o.uid !== undefined && ownedRsUids.has(o.uid));
+          }
+          return true;
+        }
+        if (workload.metadata.uid) {
+          return owners.some((o) => o.controller === true && o.uid === workload.metadata.uid);
+        }
+        return true;
+      });
+
+      const currentPodOwnerUid = workloadKind === 'Deployment' ? currentRs?.metadata.uid : workload.metadata.uid;
+      const pods = matchingPods.map((pod) => inspectPod(pod, currentPodOwnerUid));
+      const activePods = pods.filter((p) => p.isCurrentRevision !== false && !p.terminating);
+      const failureSourcePods = activePods.length > 0 ? activePods : pods.filter((p) => !p.terminating);
+      const failingReasons = [...new Set(failureSourcePods.flatMap((p) => p.failingReasons))];
 
       const isDaemonSet = workloadKind === 'DaemonSet';
       const desiredReplicas = isDaemonSet
-        ? (workload.status?.desiredNumberScheduled ?? pods.length)
+        ? (workload.status?.desiredNumberScheduled ?? activePods.length)
         : (workload.spec?.replicas ?? workload.status?.replicas ?? 0);
+      const updatedReplicas = isDaemonSet
+        ? (workload.status?.updatedNumberScheduled ?? activePods.length)
+        : (workload.status?.updatedReplicas ?? workload.status?.replicas ?? activePods.length);
       const readyReplicas = isDaemonSet
-        ? (workload.status?.numberReady ?? pods.filter((p) => p.ready).length)
-        : (workload.status?.readyReplicas ?? pods.filter((p) => p.ready).length);
+        ? (workload.status?.numberReady ?? activePods.filter((p) => p.ready).length)
+        : (workload.status?.readyReplicas ?? activePods.filter((p) => p.ready).length);
       const availableReplicas = isDaemonSet
         ? (workload.status?.numberAvailable ?? readyReplicas)
         : (workload.status?.availableReplicas ?? readyReplicas);
@@ -729,60 +1277,124 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         ? (workload.status?.numberUnavailable ?? Math.max(0, desiredReplicas - readyReplicas))
         : (workload.status?.unavailableReplicas ?? Math.max(0, desiredReplicas - readyReplicas));
 
+      const progressDeadlineExceeded =
+        workload.status?.conditions?.some(
+          (c) => c.type === 'Progressing' && c.status === 'False' && c.reason === 'ProgressDeadlineExceeded',
+        ) === true;
+
+      const badTemplateHashes = extractBadTemplateHashes(workload.metadata);
+      const badHashSet = new Set(badTemplateHashes);
+      const currentTemplateHash = computeNormalizedTemplateHash(workload.spec?.template ?? currentRs?.spec?.template);
+
       const replicaSets: ReplicaSetSummary[] = ownedReplicaSets.map((rs) => {
-        const mgr = extractManager(rs.metadata);
+        const mgr = extractFieldManager(rs.metadata);
+        const changeCause = rs.metadata.annotations?.['kubernetes.io/change-cause'];
         return {
           name: rs.metadata.name,
+          ...(rs.metadata.uid ? { uid: rs.metadata.uid } : {}),
           revision: extractRevision(rs.metadata),
           replicas: rs.spec?.replicas ?? rs.status?.replicas ?? 0,
           readyReplicas: rs.status?.readyReplicas ?? 0,
           ...(rs.metadata.creationTimestamp ? { createdAt: rs.metadata.creationTimestamp } : {}),
           images: (rs.spec?.template?.spec?.containers ?? []).map((c) => c.image).filter((img): img is string => Boolean(img)),
-          ...(rs.metadata.annotations?.['kubernetes.io/change-cause']
-            ? { changeCause: rs.metadata.annotations['kubernetes.io/change-cause'] }
-            : {}),
-          ...(mgr.manager ? { manager: mgr.manager } : {}),
+          templateHash: computeNormalizedTemplateHash(rs.spec?.template),
+          ...(changeCause ? { changeCause: redactText(changeCause) } : {}),
+          ...(mgr.fieldManager ? { fieldManager: mgr.fieldManager } : {}),
           ...(mgr.managedAt ? { managedAt: mgr.managedAt } : {}),
         };
       });
 
-      const deploymentMgr = extractManager(workload.metadata);
-      const currentRs = ownedReplicaSets[0];
-      const currentRevision =
-        workloadKind === 'Deployment'
-          ? extractRevision(workload.metadata) || (currentRs ? extractRevision(currentRs.metadata) : undefined)
-          : undefined;
-      const previousRs =
-        currentRevision !== undefined
-          ? ownedReplicaSets.find((rs) => {
-              const rev = extractRevision(rs.metadata);
-              return rev > 0 && rev < currentRevision && diffPodTemplates(rs.spec?.template, currentRs?.spec?.template).length > 0;
-            }) ?? ownedReplicaSets.find((rs) => {
-              const rev = extractRevision(rs.metadata);
-              return rev > 0 && rev < currentRevision;
-            })
-          : undefined;
+      const controllerRevisions: ControllerRevisionSummary[] = ownedControllerRevisions.map((cr) => ({
+        name: cr.metadata.name,
+        ...(cr.metadata.uid ? { uid: cr.metadata.uid } : {}),
+        revision: cr.revision,
+        ...(cr.metadata.creationTimestamp ? { createdAt: cr.metadata.creationTimestamp } : {}),
+        images: (cr.data?.spec?.template?.spec?.containers ?? [])
+          .map((c) => c.image)
+          .filter((img): img is string => Boolean(img)),
+        ...(cr.data?.spec?.template ? { templateHash: computeNormalizedTemplateHash(cr.data.spec.template) } : {}),
+      }));
 
-      const previousRevision = previousRs ? extractRevision(previousRs.metadata) : undefined;
+      const deploymentMgr = extractFieldManager(workload.metadata);
+      let currentRevision: number | undefined;
+      let previousRevision: number | undefined;
+      let previousReplicaSetName: string | undefined;
+      let previousTemplateHash: string | undefined;
+      let previousRestoredImages: string[] | undefined;
       let revisionDiff: RevisionDiff | undefined;
-      if (currentRs && previousRs && currentRevision !== undefined && previousRevision !== undefined) {
-        const changes = diffPodTemplates(previousRs.spec?.template, currentRs.spec?.template);
-        const currentRsMgr = extractManager(currentRs.metadata);
-        const actor = deploymentMgr.manager ?? currentRsMgr.manager;
-        const changedAt = currentRs.metadata.creationTimestamp ?? deploymentMgr.managedAt ?? currentRsMgr.managedAt;
-        const changeCause =
-          workload.metadata.annotations?.['kubernetes.io/change-cause'] ??
-          currentRs.metadata.annotations?.['kubernetes.io/change-cause'];
-        revisionDiff = {
-          fromRevision: previousRevision,
-          toRevision: currentRevision,
-          fromReplicaSet: previousRs.metadata.name,
-          toReplicaSet: currentRs.metadata.name,
-          ...(changedAt ? { changedAt } : {}),
-          ...(actor ? { actor } : {}),
-          ...(changeCause ? { changeCause } : {}),
-          changes,
-        };
+
+      const progressingCond = workload.status?.conditions?.find((c) => c.type === 'Progressing');
+      let rolloutAt: string | undefined =
+        progressingCond?.lastUpdateTime ??
+        progressingCond?.lastTransitionTime ??
+        currentRs?.metadata.creationTimestamp ??
+        ownedControllerRevisions[0]?.metadata.creationTimestamp;
+
+      if (workloadKind === 'Deployment') {
+        currentRevision =
+          extractRevision(workload.metadata) || (currentRs ? extractRevision(currentRs.metadata) : undefined);
+
+        const currentTemplate = currentRs?.spec?.template ?? workload.spec?.template;
+        const previousRs =
+          currentRevision !== undefined
+            ? ownedReplicaSets.find((rs) => {
+                const rev = extractRevision(rs.metadata);
+                if (rev <= 0 || rev >= currentRevision!) return false;
+                const hash = computeNormalizedTemplateHash(rs.spec?.template);
+                return hash !== currentTemplateHash && !badHashSet.has(hash);
+              })
+            : undefined;
+
+        if (previousRs) {
+          previousRevision = extractRevision(previousRs.metadata);
+          previousReplicaSetName = previousRs.metadata.name;
+          previousTemplateHash = computeNormalizedTemplateHash(previousRs.spec?.template);
+          previousRestoredImages = (previousRs.spec?.template?.spec?.containers ?? [])
+            .map((c) => c.image)
+            .filter((img): img is string => Boolean(img));
+        }
+
+        if (currentRs && previousRs && currentRevision !== undefined && previousRevision !== undefined) {
+          const changes = diffPodTemplates(previousRs.spec?.template, currentTemplate);
+          const currentRsMgr = extractFieldManager(currentRs.metadata);
+          const fieldManager = deploymentMgr.fieldManager ?? currentRsMgr.fieldManager;
+          const changedAt = rolloutAt ?? currentRs.metadata.creationTimestamp ?? deploymentMgr.managedAt ?? currentRsMgr.managedAt;
+          const rawCause =
+            workload.metadata.annotations?.['kubernetes.io/change-cause'] ??
+            currentRs.metadata.annotations?.['kubernetes.io/change-cause'];
+          const changeCause = rawCause ? redactText(rawCause) : undefined;
+          revisionDiff = {
+            fromRevision: previousRevision,
+            toRevision: currentRevision,
+            fromReplicaSet: previousRs.metadata.name,
+            toReplicaSet: currentRs.metadata.name,
+            ...(changedAt ? { changedAt } : {}),
+            ...(fieldManager ? { fieldManager, actor: fieldManager } : {}),
+            ...(changeCause ? { changeCause } : {}),
+            changes,
+          };
+        }
+      } else if (ownedControllerRevisions.length >= 2) {
+        const currCr = ownedControllerRevisions[0]!;
+        const prevCr = ownedControllerRevisions.find(
+          (cr) => cr.revision < currCr.revision && computeNormalizedTemplateHash(cr.data?.spec?.template) !== currentTemplateHash,
+        );
+        currentRevision = currCr.revision;
+        if (prevCr) {
+          previousRevision = prevCr.revision;
+          previousReplicaSetName = prevCr.metadata.name;
+          previousTemplateHash = computeNormalizedTemplateHash(prevCr.data?.spec?.template);
+          const changes = diffPodTemplates(prevCr.data?.spec?.template, currCr.data?.spec?.template ?? workload.spec?.template);
+          revisionDiff = {
+            fromRevision: prevCr.revision,
+            toRevision: currCr.revision,
+            fromReplicaSet: prevCr.metadata.name,
+            toReplicaSet: currCr.metadata.name,
+            ...(rolloutAt ? { changedAt: rolloutAt } : {}),
+            ...(deploymentMgr.fieldManager ? { fieldManager: deploymentMgr.fieldManager, actor: deploymentMgr.fieldManager } : {}),
+            changes,
+          };
+        }
       }
 
       const images = [
@@ -792,7 +1404,10 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
             .filter((img): img is string => Boolean(img)),
         ),
       ];
-      const changeCause = workload.metadata.annotations?.['kubernetes.io/change-cause'];
+      const rawChangeCause = workload.metadata.annotations?.['kubernetes.io/change-cause'];
+      const changeCause = rawChangeCause ? redactText(rawChangeCause) : undefined;
+      const updateStrategyType = workload.spec?.updateStrategy?.type;
+      const partition = workload.spec?.updateStrategy?.rollingUpdate?.partition;
       const reasonSuffix = failingReasons.length > 0 ? ` (${failingReasons.join(', ')})` : '';
       const summary = `${workloadKind} ${namespace}/${name}: ${readyReplicas}/${desiredReplicas} pods ready${reasonSuffix}`;
 
@@ -800,43 +1415,88 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         namespace,
         name,
         workloadKind,
+        ...(workload.metadata.uid ? { uid: workload.metadata.uid } : {}),
+        ...(workload.metadata.resourceVersion ? { resourceVersion: workload.metadata.resourceVersion } : {}),
+        ...(workload.metadata.generation !== undefined ? { generation: workload.metadata.generation } : {}),
+        ...(workload.status?.observedGeneration !== undefined
+          ? { observedGeneration: workload.status.observedGeneration }
+          : {}),
+        ...(updateStrategyType ? { updateStrategyType } : {}),
+        ...(partition !== undefined ? { partition } : {}),
+        ...(rolloutAt ? { rolloutAt } : {}),
+        currentTemplateHash,
+        ...(previousTemplateHash ? { previousTemplateHash } : {}),
+        badTemplateHashes,
         desiredReplicas,
+        updatedReplicas,
         readyReplicas,
         availableReplicas,
         unavailableReplicas,
         ...(currentRevision !== undefined ? { currentRevision } : {}),
         ...(previousRevision !== undefined ? { previousRevision } : {}),
+        ...(previousReplicaSetName ? { previousReplicaSetName } : {}),
+        ...(previousRestoredImages ? { previousRestoredImages } : {}),
+        ...(workload.status?.currentRevision ? { currentRevisionName: workload.status.currentRevision } : {}),
+        ...(workload.status?.updateRevision ? { updateRevisionName: workload.status.updateRevision } : {}),
+        ...(progressDeadlineExceeded ? { progressDeadlineExceeded } : {}),
         replicaSets,
+        ...(controllerRevisions.length > 0 ? { controllerRevisions } : {}),
         ...(revisionDiff ? { revisionDiff } : {}),
         pods,
         failingReasons,
         images,
-        ...(deploymentMgr.manager ? { manager: deploymentMgr.manager } : {}),
+        ...(deploymentMgr.fieldManager
+          ? { fieldManager: deploymentMgr.fieldManager, manager: deploymentMgr.fieldManager }
+          : {}),
         ...(deploymentMgr.managedAt ? { managedAt: deploymentMgr.managedAt } : {}),
         ...(changeCause ? { changeCause } : {}),
         summary,
       };
     },
 
-    async collectEvents(namespace, involvedObjectName, signal) {
-      const path = namespace
+    async collectEvents(namespace, filter, signal) {
+      const parsedFilter: EventFilter =
+        typeof filter === 'string' ? { involvedObjectName: filter, exactNames: [filter] } : (filter ?? {});
+
+      const exactNames = new Set(parsedFilter.exactNames ?? []);
+      if (parsedFilter.involvedObjectName) exactNames.add(parsedFilter.involvedObjectName);
+      const involvedUids = new Set(parsedFilter.involvedUids ?? []);
+
+      const useSingleFieldSelector = exactNames.size === 1 && involvedUids.size === 0;
+      const singleName = useSingleFieldSelector ? [...exactNames][0]! : undefined;
+      const basePath = namespace
         ? `/api/v1/namespaces/${encodeURIComponent(namespace)}/events`
         : '/api/v1/events';
-      const list = await getJson<K8sList<K8sEvent>>(path, signal);
-      const filtered = involvedObjectName
+      const path = singleName
+        ? `${basePath}?fieldSelector=${encodeURIComponent(`involvedObject.name=${singleName}`)}`
+        : basePath;
+
+      let list: K8sList<K8sEvent>;
+      try {
+        list = await getJson<K8sList<K8sEvent>>(path, signal);
+      } catch (error) {
+        wrapK8sError(error, 'list', 'events');
+      }
+
+      const hasFilter = exactNames.size > 0 || involvedUids.size > 0;
+      const filtered = hasFilter
         ? list.items.filter((event) => {
-            const target = event.involvedObject?.name ?? '';
-            return target === involvedObjectName || target.startsWith(`${involvedObjectName}-`);
+            const targetUid = event.involvedObject?.uid;
+            const targetName = event.involvedObject?.name ?? '';
+            if (targetUid && involvedUids.has(targetUid)) return true;
+            if (exactNames.has(targetName)) return true;
+            return false;
           })
         : list.items;
 
-      const withTimestamp = filtered.map((event) => ({
+      const withTimestamp: K8sEventSummary[] = filtered.map((event) => ({
         type: event.type ?? 'Normal',
         reason: event.reason ?? 'Unknown',
-        message: redactSecrets(event.message ?? ''),
+        message: redactText(event.message ?? ''),
         count: event.count ?? 1,
         involvedKind: event.involvedObject?.kind ?? 'Unknown',
         involvedName: event.involvedObject?.name ?? '',
+        ...(event.involvedObject?.uid ? { involvedUid: event.involvedObject.uid } : {}),
         timestamp: event.eventTime ?? event.lastTimestamp ?? event.metadata.creationTimestamp ?? event.firstTimestamp,
       }));
 
@@ -844,20 +1504,28 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
       return withTimestamp.slice(0, MAX_EVENTS);
     },
 
-    async collectPodLogs(namespace, podName, containerName, preferPrevious = false, signal) {
+    async collectPodLogs(namespace, podName, containerName, preferPrevious = false, signal, tailLines = 40) {
+      const clampedTail = Math.max(1, Math.min(200, Math.trunc(tailLines)));
       const fetchLog = async (previous: boolean): Promise<string> => {
-        const query = new URLSearchParams({ tailLines: '40' });
+        const query = new URLSearchParams({ tailLines: String(clampedTail) });
         if (containerName) query.set('container', containerName);
         if (previous) query.set('previous', 'true');
-        const reply = await request(
-          `${connection.server}/api/v1/namespaces/${encodeURIComponent(namespace)}/pods/${encodeURIComponent(podName)}/log?${query}`,
-          {
-            headers: { ...connection.headers, accept: 'text/plain' },
-            tls: connection.tls,
-            signal,
-          },
-        );
-        return reply.body.toString('utf8');
+        try {
+          const reply = await request(
+            `${connection.server}/api/v1/namespaces/${encodeURIComponent(namespace)}/pods/${encodeURIComponent(podName)}/log?${query}`,
+            {
+              headers: { ...baseHeaders, accept: 'text/plain' },
+              tls: connection.tls,
+              signal,
+            },
+          );
+          return reply.body.toString('utf8');
+        } catch (error) {
+          if (error instanceof HttpError && (error.status === 400 || error.status === 404)) {
+            throw error;
+          }
+          wrapK8sError(error, 'get', 'pods/log');
+        }
       };
 
       let raw = '';
@@ -888,17 +1556,28 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
     },
 
     async inspectNode(nodeName, signal) {
-      const node = await getJson<K8sNode>(`/api/v1/nodes/${encodeURIComponent(nodeName)}`, signal);
-      const podList = await getJson<K8sList<K8sPod>>(
-        `/api/v1/pods?fieldSelector=${encodeURIComponent(`spec.nodeName=${nodeName}`)}`,
-        signal,
-      );
+      let node: K8sNode;
+      try {
+        node = await getJson<K8sNode>(`/api/v1/nodes/${encodeURIComponent(nodeName)}`, signal);
+      } catch (error) {
+        wrapK8sError(error, 'get', 'nodes');
+      }
+
+      let podList: K8sList<K8sPod>;
+      try {
+        podList = await getJson<K8sList<K8sPod>>(
+          `/api/v1/pods?fieldSelector=${encodeURIComponent(`spec.nodeName=${nodeName}`)}`,
+          signal,
+        );
+      } catch (error) {
+        wrapK8sError(error, 'list', 'pods');
+      }
 
       const conditions: NodeConditionSummary[] = (node.status?.conditions ?? []).map((c) => ({
         type: c.type,
         status: c.status,
         ...(c.reason ? { reason: c.reason } : {}),
-        ...(c.message ? { message: c.message } : {}),
+        ...(c.message ? { message: redactText(c.message) } : {}),
         ...(c.lastTransitionTime ? { lastTransitionTime: c.lastTransitionTime } : {}),
       }));
 
@@ -906,6 +1585,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
       const ready = readyCondition?.status === 'True';
       const failingConditions = conditions.filter((c) => (c.type === 'Ready' ? c.status !== 'True' : c.status === 'True'));
       const unschedulable = node.spec?.unschedulable === true;
+      const isControlPlane = isControlPlaneNode(node);
       const taints = (node.spec?.taints ?? []).map((t) => `${t.key}${t.value ? `=${t.value}` : ''}:${t.effect}`);
       const pods = podList.items.map((p) => {
         const inspected = inspectPod(p);
@@ -925,8 +1605,11 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
 
       return {
         name: nodeName,
+        ...(node.metadata.uid ? { uid: node.metadata.uid } : {}),
+        ...(node.metadata.resourceVersion ? { resourceVersion: node.metadata.resourceVersion } : {}),
         ready,
         unschedulable,
+        isControlPlane,
         conditions,
         failingConditions,
         taints,
@@ -937,53 +1620,97 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
       };
     },
 
-    async rollbackDeployment(namespace, name, targetRevision, signal) {
-      const { workload, ownedReplicaSets } = await fetchWorkloadAndReplicaSets(namespace, name, 'Deployment', signal);
+    async rollbackDeployment(namespace, name, options) {
+      const { workload, ownedReplicaSets } = await fetchWorkloadAndHistory(
+        namespace,
+        name,
+        'Deployment',
+        options.signal,
+      );
+
+      const expectedUid = options.expectedUid ?? workload.metadata.uid;
+      const expectedRv = options.expectedResourceVersion ?? workload.metadata.resourceVersion;
+
+      if (options.expectedUid && workload.metadata.uid && options.expectedUid !== workload.metadata.uid) {
+        throw new KubernetesConflictError(
+          `Deployment ${namespace}/${name} UID drifted (expected ${options.expectedUid}, found ${workload.metadata.uid}).`,
+        );
+      }
+      if (
+        options.expectedResourceVersion &&
+        workload.metadata.resourceVersion &&
+        options.expectedResourceVersion !== workload.metadata.resourceVersion
+      ) {
+        throw new KubernetesConflictError(
+          `Deployment ${namespace}/${name} resourceVersion drifted (expected ${options.expectedResourceVersion}, found ${workload.metadata.resourceVersion}).`,
+        );
+      }
+
       const currentRs = ownedReplicaSets[0];
       const currentRevision = extractRevision(workload.metadata) || (currentRs ? extractRevision(currentRs.metadata) : 0);
+      const currentTemplateHash = computeNormalizedTemplateHash(workload.spec?.template ?? currentRs?.spec?.template);
+      const existingBadHashes = new Set(extractBadTemplateHashes(workload.metadata));
 
       let targetRs: K8sReplicaSet | undefined;
-      if (targetRevision !== undefined) {
-        targetRs = ownedReplicaSets.find((rs) => extractRevision(rs.metadata) === targetRevision);
+      if (options.targetRevision !== undefined) {
+        targetRs = ownedReplicaSets.find((rs) => extractRevision(rs.metadata) === options.targetRevision);
+        if (targetRs?.spec?.template) {
+          const targetHash = computeNormalizedTemplateHash(targetRs.spec.template);
+          if (targetHash === currentTemplateHash || existingBadHashes.has(targetHash)) {
+            throw new Error(
+              `Refusing to roll back Deployment ${namespace}/${name} to revision ${options.targetRevision}: target template matches the current or previously rolled-back broken revision (anti-oscillation protection).`,
+            );
+          }
+        }
       } else {
-        targetRs =
-          ownedReplicaSets.find((rs) => {
-            const rev = extractRevision(rs.metadata);
-            return rev > 0 && rev < currentRevision && diffPodTemplates(rs.spec?.template, currentRs?.spec?.template).length > 0;
-          }) ??
-          ownedReplicaSets.find((rs) => {
-            const rev = extractRevision(rs.metadata);
-            return rev > 0 && rev < currentRevision;
-          });
+        targetRs = ownedReplicaSets.find((rs) => {
+          const rev = extractRevision(rs.metadata);
+          if (rev <= 0 || rev >= currentRevision) return false;
+          const hash = computeNormalizedTemplateHash(rs.spec?.template);
+          return hash !== currentTemplateHash && !existingBadHashes.has(hash);
+        });
       }
 
       if (!targetRs?.spec?.template) {
-        throw new Error(`No previous ReplicaSet revision is available to roll back Deployment ${namespace}/${name}.`);
+        throw new Error(
+          `No safe previous ReplicaSet revision is available to roll back Deployment ${namespace}/${name}.`,
+        );
       }
 
       const targetRev = extractRevision(targetRs.metadata);
+      const targetTemplateHash = computeNormalizedTemplateHash(targetRs.spec.template);
       const restoredTemplate = stripPodTemplateHash(targetRs.spec.template);
-      const rolledBackAt = new Date().toISOString();
+      const combinedBadHashes = [...new Set([...existingBadHashes, currentTemplateHash])].join(',');
 
+      const patchOps: JsonPatchOp[] = [];
+      if (expectedUid) {
+        patchOps.push({ op: 'test', path: '/metadata/uid', value: expectedUid });
+      }
+      if (expectedRv) {
+        patchOps.push({ op: 'test', path: '/metadata/resourceVersion', value: expectedRv });
+      }
+      patchOps.push({ op: 'replace', path: '/spec/template', value: restoredTemplate });
+      patchOps.push(
+        ...buildAnnotationOps(workload.metadata.annotations, {
+          'platform-visualizer/rolled-back-from-revision': String(currentRevision),
+          'platform-visualizer/rolled-back-to-revision': String(targetRev),
+          'platform-visualizer/rolled-back-bad-template-hash': combinedBadHashes,
+          'platform-visualizer/operation-id': options.operationId,
+          'platform-visualizer/incident-id': options.incidentId,
+          'platform-visualizer/approved-by': options.actor,
+        }),
+      );
+
+      let patched: K8sWorkloadResource;
       try {
-        await patchJson(
-          workloadPath(namespace, name, 'Deployment'),
-          {
-            metadata: {
-              annotations: {
-                'platform-visualizer/rolled-back-to-revision': String(targetRev),
-                'platform-visualizer/rolled-back-at': rolledBackAt,
-              },
-            },
-            spec: {
-              template: restoredTemplate,
-            },
-          },
-          'application/strategic-merge-patch+json',
-          signal,
+        patched = await patchJson<K8sWorkloadResource>(
+          appendPatchQuery(workloadPath(namespace, name, 'Deployment'), options.dryRun),
+          patchOps,
+          'application/json-patch+json',
+          options.signal,
         );
       } catch (error) {
-        wrapRbacError(error, 'patch', 'deployments', 'apps');
+        wrapK8sError(error, 'patch', 'deployments', 'apps');
       }
 
       const restoredImages = (restoredTemplate.spec?.containers ?? [])
@@ -995,32 +1722,89 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         rolledBackTo: targetRev,
         targetReplicaSet: targetRs.metadata.name,
         restoredImages,
+        ...(patched.metadata?.generation !== undefined ? { patchedGeneration: patched.metadata.generation } : {}),
+        badTemplateHash: currentTemplateHash,
+        targetTemplateHash,
         summary: `Rolled back Deployment ${namespace}/${name} from revision ${currentRevision} to revision ${targetRev} (${restoredImages.join(', ') || targetRs.metadata.name})`,
       };
     },
 
-    async restartWorkload(namespace, name, workloadKind, signal) {
-      const restartedAt = new Date().toISOString();
+    async restartWorkload(namespace, name, workloadKind, options) {
       const plural = workloadResourcePlural(workloadKind);
+      let workload: K8sWorkloadResource;
       try {
-        await patchJson(
-          workloadPath(namespace, name, workloadKind),
+        workload = await getJson<K8sWorkloadResource>(workloadPath(namespace, name, workloadKind), options.signal);
+      } catch (error) {
+        wrapK8sError(error, 'get', plural, 'apps');
+      }
+
+      if (
+        (workloadKind === 'StatefulSet' || workloadKind === 'DaemonSet') &&
+        workload.spec?.updateStrategy?.type === 'OnDelete'
+      ) {
+        throw new Error(
+          `Cannot trigger rolling restart on ${workloadKind} ${namespace}/${name}: updateStrategy.type is OnDelete, so patching the pod template annotation will not restart existing pods.`,
+        );
+      }
+
+      const expectedUid = options.expectedUid ?? workload.metadata.uid;
+      const expectedRv = options.expectedResourceVersion ?? workload.metadata.resourceVersion;
+      if (options.expectedUid && workload.metadata.uid && options.expectedUid !== workload.metadata.uid) {
+        throw new KubernetesConflictError(
+          `${workloadKind} ${namespace}/${name} UID drifted (expected ${options.expectedUid}, found ${workload.metadata.uid}).`,
+        );
+      }
+      if (
+        options.expectedResourceVersion &&
+        workload.metadata.resourceVersion &&
+        options.expectedResourceVersion !== workload.metadata.resourceVersion
+      ) {
+        throw new KubernetesConflictError(
+          `${workloadKind} ${namespace}/${name} resourceVersion drifted (expected ${options.expectedResourceVersion}, found ${workload.metadata.resourceVersion}).`,
+        );
+      }
+
+      const restartedAt = new Date().toISOString();
+      const patchOps: JsonPatchOp[] = [];
+      if (expectedUid) {
+        patchOps.push({ op: 'test', path: '/metadata/uid', value: expectedUid });
+      }
+      if (expectedRv) {
+        patchOps.push({ op: 'test', path: '/metadata/resourceVersion', value: expectedRv });
+      }
+      if (!workload.spec?.template?.metadata) {
+        patchOps.push({ op: 'add', path: '/spec/template/metadata', value: {} });
+      }
+      patchOps.push(
+        ...buildAnnotationOps(
+          workload.spec?.template?.metadata?.annotations,
           {
-            spec: {
-              template: {
-                metadata: {
-                  annotations: {
-                    'platform-visualizer/restartedAt': restartedAt,
-                  },
-                },
-              },
-            },
+            'platform-visualizer/restartedAt': restartedAt,
+            'platform-visualizer/operation-id': options.operationId,
+            'platform-visualizer/incident-id': options.incidentId,
+            'platform-visualizer/approved-by': options.actor,
           },
-          'application/strategic-merge-patch+json',
-          signal,
+          '/spec/template/metadata/annotations',
+        ),
+      );
+      patchOps.push(
+        ...buildAnnotationOps(workload.metadata.annotations, {
+          'platform-visualizer/operation-id': options.operationId,
+          'platform-visualizer/incident-id': options.incidentId,
+          'platform-visualizer/approved-by': options.actor,
+        }),
+      );
+
+      let patched: K8sWorkloadResource;
+      try {
+        patched = await patchJson<K8sWorkloadResource>(
+          appendPatchQuery(workloadPath(namespace, name, workloadKind), options.dryRun),
+          patchOps,
+          'application/json-patch+json',
+          options.signal,
         );
       } catch (error) {
-        wrapRbacError(error, 'patch', plural, 'apps');
+        wrapK8sError(error, 'patch', plural, 'apps');
       }
 
       return {
@@ -1028,40 +1812,111 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         name,
         namespace,
         restartedAt,
+        ...(patched.metadata?.generation !== undefined ? { patchedGeneration: patched.metadata.generation } : {}),
         summary: `Triggered rolling restart of ${workloadKind} ${namespace}/${name} at ${restartedAt}`,
       };
     },
 
-    async scaleWorkload(namespace, name, workloadKind, replicas, signal) {
+    async scaleWorkload(namespace, name, workloadKind, replicas, options) {
       if (workloadKind === 'DaemonSet') {
         throw new Error(`DaemonSet ${namespace}/${name} cannot be scaled by replica count.`);
       }
+      if (!Number.isInteger(replicas) || replicas < 1 || replicas > 1000) {
+        throw new Error(`Invalid replica count ${String(replicas)}: must be an integer between 1 and 1000.`);
+      }
+
       const plural = workloadResourcePlural(workloadKind);
-      const current = await getJson<K8sWorkloadResource>(workloadPath(namespace, name, workloadKind), signal);
-      const previousReplicas = current.spec?.replicas;
+      let current: K8sWorkloadResource;
       try {
-        await patchJson(
-          `${workloadPath(namespace, name, workloadKind)}/scale`,
-          { spec: { replicas } },
-          'application/merge-patch+json',
-          signal,
+        current = await getJson<K8sWorkloadResource>(workloadPath(namespace, name, workloadKind), options?.signal);
+      } catch (error) {
+        wrapK8sError(error, 'get', plural, 'apps');
+      }
+
+      if (options?.expectedUid && current.metadata.uid && options.expectedUid !== current.metadata.uid) {
+        throw new KubernetesConflictError(
+          `${workloadKind} ${namespace}/${name} UID drifted (expected ${options.expectedUid}, found ${current.metadata.uid}).`,
+        );
+      }
+      if (
+        options?.expectedResourceVersion &&
+        current.metadata.resourceVersion &&
+        options.expectedResourceVersion !== current.metadata.resourceVersion
+      ) {
+        throw new KubernetesConflictError(
+          `${workloadKind} ${namespace}/${name} resourceVersion drifted (expected ${options.expectedResourceVersion}, found ${current.metadata.resourceVersion}).`,
+        );
+      }
+
+      const currentReplicas = current.spec?.replicas ?? 0;
+      if (replicas <= currentReplicas) {
+        throw new Error(
+          `Refusing to scale ${workloadKind} ${namespace}/${name} from ${currentReplicas} to ${replicas}: scaling down is not allowed by automated remediation.`,
+        );
+      }
+
+      // Best-effort HPA check to avoid fighting an active HorizontalPodAutoscaler.
+      try {
+        const hpaList = await getJson<K8sList<K8sHorizontalPodAutoscaler>>(
+          `/apis/autoscaling/v2/namespaces/${encodeURIComponent(namespace)}/horizontalpodautoscalers`,
+          options?.signal,
+        );
+        const matchingHpa = hpaList.items.find(
+          (hpa) => hpa.spec?.scaleTargetRef?.kind === workloadKind && hpa.spec?.scaleTargetRef?.name === name,
+        );
+        if (matchingHpa) {
+          throw new Error(
+            `Refusing to scale ${workloadKind} ${namespace}/${name}: workload is managed by HorizontalPodAutoscaler "${matchingHpa.metadata.name}".`,
+          );
+        }
+      } catch (error) {
+        if (error instanceof HttpError && (error.status === 403 || error.status === 404)) {
+          // Best-effort: continue if HPA read permission or autoscaling/v2 API is unavailable.
+        } else if (error instanceof HttpError && error.status === 401) {
+          wrapK8sError(error, 'list', 'horizontalpodautoscalers', 'autoscaling');
+        } else if (error instanceof Error && error.message.includes('HorizontalPodAutoscaler')) {
+          throw error;
+        }
+      }
+
+      const patchOps: JsonPatchOp[] = [{ op: 'replace', path: '/spec/replicas', value: replicas }];
+      let patched: K8sWorkloadResource;
+      try {
+        patched = await patchJson<K8sWorkloadResource>(
+          appendPatchQuery(`${workloadPath(namespace, name, workloadKind)}/scale`, options?.dryRun),
+          patchOps,
+          'application/json-patch+json',
+          options?.signal,
         );
       } catch (error) {
-        wrapRbacError(error, 'patch', `${plural}/scale`, 'apps');
+        wrapK8sError(error, 'patch', `${plural}/scale`, 'apps');
       }
 
       return {
         workloadKind,
         name,
         namespace,
-        ...(previousReplicas !== undefined ? { previousReplicas } : {}),
+        previousReplicas: currentReplicas,
         replicas,
-        summary: `Scaled ${workloadKind} ${namespace}/${name} from ${previousReplicas ?? '?'} to ${replicas} replica(s)`,
+        ...(patched.metadata?.generation !== undefined ? { patchedGeneration: patched.metadata.generation } : {}),
+        summary: `Scaled ${workloadKind} ${namespace}/${name} from ${currentReplicas} to ${replicas} replica(s)`,
       };
     },
 
-    async cordonNode(nodeName, signal) {
-      const node = await getJson<K8sNode>(`/api/v1/nodes/${encodeURIComponent(nodeName)}`, signal);
+    async cordonNode(nodeName, options) {
+      let node: K8sNode;
+      try {
+        node = await getJson<K8sNode>(`/api/v1/nodes/${encodeURIComponent(nodeName)}`, options.signal);
+      } catch (error) {
+        wrapK8sError(error, 'get', 'nodes');
+      }
+
+      if (isControlPlaneNode(node) && !options.allowControlPlane) {
+        throw new Error(
+          `Refusing to cordon control-plane node "${nodeName}": cordoning control-plane nodes is disabled by default.`,
+        );
+      }
+
       if (node.spec?.unschedulable === true) {
         return {
           nodeName,
@@ -1069,15 +1924,64 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
           summary: `Node ${nodeName} is already cordoned (unschedulable)`,
         };
       }
+
+      let allNodes: K8sNode[];
+      try {
+        const nodeList = await getJson<K8sList<K8sNode>>('/api/v1/nodes', options.signal);
+        allNodes = nodeList.items;
+      } catch (error) {
+        wrapK8sError(error, 'list', 'nodes');
+      }
+
+      const otherReadySchedulable = allNodes.filter(
+        (n) => n.metadata.name !== nodeName && isNodeReady(n) && n.spec?.unschedulable !== true,
+      );
+      if (otherReadySchedulable.length < 1) {
+        throw new Error(
+          `Refusing to cordon node "${nodeName}": at least one other Ready, schedulable node must remain in the cluster.`,
+        );
+      }
+
+      const totalNodes = Math.max(allNodes.length, 1);
+      const alreadyCordonedCount = allNodes.filter((n) => n.spec?.unschedulable === true).length;
+      const projectedPercent = ((alreadyCordonedCount + 1) / totalNodes) * 100;
+      const maxPercent = options.maxCordonedNodePercent ?? 25;
+      if (projectedPercent > maxPercent) {
+        throw new Error(
+          `Refusing to cordon node "${nodeName}": cordoning would make ${alreadyCordonedCount + 1}/${totalNodes} (${Math.round(projectedPercent)}%) nodes unschedulable, exceeding maxCordonedNodePercent (${maxPercent}%).`,
+        );
+      }
+
+      const expectedUid = options.expectedUid ?? node.metadata.uid;
+      const expectedRv = options.expectedResourceVersion ?? node.metadata.resourceVersion;
+      const patchOps: JsonPatchOp[] = [];
+      if (expectedUid) {
+        patchOps.push({ op: 'test', path: '/metadata/uid', value: expectedUid });
+      }
+      if (expectedRv) {
+        patchOps.push({ op: 'test', path: '/metadata/resourceVersion', value: expectedRv });
+      }
+      if (!node.spec) {
+        patchOps.push({ op: 'add', path: '/spec', value: {} });
+      }
+      patchOps.push({ op: 'add', path: '/spec/unschedulable', value: true });
+      patchOps.push(
+        ...buildAnnotationOps(node.metadata.annotations, {
+          'platform-visualizer/operation-id': options.operationId,
+          'platform-visualizer/incident-id': options.incidentId,
+          'platform-visualizer/approved-by': options.actor,
+        }),
+      );
+
       try {
         await patchJson(
-          `/api/v1/nodes/${encodeURIComponent(nodeName)}`,
-          { spec: { unschedulable: true } },
-          'application/strategic-merge-patch+json',
-          signal,
+          appendPatchQuery(`/api/v1/nodes/${encodeURIComponent(nodeName)}`, options.dryRun),
+          patchOps,
+          'application/json-patch+json',
+          options.signal,
         );
       } catch (error) {
-        wrapRbacError(error, 'patch', 'nodes');
+        wrapK8sError(error, 'patch', 'nodes');
       }
 
       return {
@@ -1087,23 +1991,157 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
       };
     },
 
-    async verifyWorkloadHealth(namespace, name, workloadKind, signal) {
-      const inspected = await client.inspectWorkload(namespace, name, workloadKind, signal);
-      const healthy =
-        inspected.desiredReplicas > 0 &&
-        inspected.readyReplicas >= inspected.desiredReplicas &&
-        inspected.unavailableReplicas === 0 &&
-        inspected.failingReasons.length === 0;
-      const summary = healthy
-        ? `${workloadKind} ${namespace}/${name} verified healthy (${inspected.readyReplicas}/${inspected.desiredReplicas} ready)`
-        : `${workloadKind} ${namespace}/${name} still unhealthy (${inspected.readyReplicas}/${inspected.desiredReplicas} ready${inspected.failingReasons.length > 0 ? `: ${inspected.failingReasons.join(', ')}` : ''})`;
+    async uncordonNode(nodeName, options) {
+      let node: K8sNode;
+      try {
+        node = await getJson<K8sNode>(`/api/v1/nodes/${encodeURIComponent(nodeName)}`, options.signal);
+      } catch (error) {
+        wrapK8sError(error, 'get', 'nodes');
+      }
+
+      if (node.spec?.unschedulable !== true) {
+        return {
+          nodeName,
+          alreadySchedulable: true,
+          summary: `Node ${nodeName} is already schedulable`,
+        };
+      }
+
+      const expectedUid = options.expectedUid ?? node.metadata.uid;
+      const expectedRv = options.expectedResourceVersion ?? node.metadata.resourceVersion;
+      const patchOps: JsonPatchOp[] = [];
+      if (expectedUid) {
+        patchOps.push({ op: 'test', path: '/metadata/uid', value: expectedUid });
+      }
+      if (expectedRv) {
+        patchOps.push({ op: 'test', path: '/metadata/resourceVersion', value: expectedRv });
+      }
+      patchOps.push({ op: 'add', path: '/spec/unschedulable', value: false });
+      patchOps.push(
+        ...buildAnnotationOps(node.metadata.annotations, {
+          'platform-visualizer/operation-id': options.operationId,
+          'platform-visualizer/incident-id': options.incidentId,
+          'platform-visualizer/approved-by': options.actor,
+        }),
+      );
+
+      try {
+        await patchJson(
+          appendPatchQuery(`/api/v1/nodes/${encodeURIComponent(nodeName)}`, options.dryRun),
+          patchOps,
+          'application/json-patch+json',
+          options.signal,
+        );
+      } catch (error) {
+        wrapK8sError(error, 'patch', 'nodes');
+      }
 
       return {
-        healthy,
+        nodeName,
+        alreadySchedulable: false,
+        summary: `Uncordoned node ${nodeName} (spec.unschedulable=false)`,
+      };
+    },
+
+    async verifyWorkloadHealth(namespace, name, workloadKind, options = {}) {
+      const timeoutMs = options.timeoutMs ?? 15_000;
+      const pollIntervalMs = options.pollIntervalMs ?? 1_500;
+      const deadline = Date.now() + Math.max(0, timeoutMs);
+
+      let lastInspected: WorkloadInspection | undefined;
+      while (true) {
+        if (options.signal?.aborted) {
+          throw new Error('Health verification cancelled');
+        }
+        const inspected = await client.inspectWorkload(namespace, name, workloadKind, options.signal);
+        lastInspected = inspected;
+
+        const targetGen = options.expectedGeneration ?? inspected.generation;
+        const generationOk =
+          targetGen === undefined ||
+          (inspected.observedGeneration !== undefined && inspected.observedGeneration >= targetGen);
+
+        let healthy = false;
+        switch (workloadKind) {
+          case 'Deployment':
+            healthy =
+              generationOk &&
+              inspected.desiredReplicas > 0 &&
+              inspected.updatedReplicas === inspected.desiredReplicas &&
+              inspected.availableReplicas === inspected.desiredReplicas &&
+              inspected.readyReplicas === inspected.desiredReplicas &&
+              inspected.unavailableReplicas === 0 &&
+              !inspected.progressDeadlineExceeded &&
+              inspected.failingReasons.length === 0;
+            break;
+          case 'StatefulSet':
+            healthy =
+              generationOk &&
+              inspected.desiredReplicas > 0 &&
+              inspected.updatedReplicas === inspected.desiredReplicas &&
+              inspected.readyReplicas === inspected.desiredReplicas &&
+              (!inspected.updateRevisionName ||
+                !inspected.currentRevisionName ||
+                inspected.currentRevisionName === inspected.updateRevisionName) &&
+              inspected.failingReasons.length === 0;
+            break;
+          case 'DaemonSet':
+            healthy =
+              generationOk &&
+              inspected.desiredReplicas > 0 &&
+              inspected.updatedReplicas === inspected.desiredReplicas &&
+              inspected.availableReplicas === inspected.desiredReplicas &&
+              inspected.unavailableReplicas === 0 &&
+              inspected.failingReasons.length === 0;
+            break;
+          default: {
+            const _exhaustive: never = workloadKind;
+            throw new Error(`Unsupported workload kind: ${String(_exhaustive)}`);
+          }
+        }
+
+        if (healthy) {
+          return {
+            healthy: true,
+            timedOut: false,
+            ...(inspected.observedGeneration !== undefined ? { observedGeneration: inspected.observedGeneration } : {}),
+            ...(inspected.generation !== undefined ? { generation: inspected.generation } : {}),
+            readyReplicas: inspected.readyReplicas,
+            updatedReplicas: inspected.updatedReplicas,
+            desiredReplicas: inspected.desiredReplicas,
+            summary: `${workloadKind} ${namespace}/${name} verified healthy (${inspected.readyReplicas}/${inspected.desiredReplicas} ready, ${inspected.updatedReplicas}/${inspected.desiredReplicas} updated)`,
+            failingReasons: [],
+          };
+        }
+
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await sleep(Math.min(pollIntervalMs, remaining), options.signal);
+      }
+
+      const inspected = lastInspected!;
+      const reasons = [...inspected.failingReasons];
+      if (inspected.progressDeadlineExceeded && !reasons.includes('ProgressDeadlineExceeded')) {
+        reasons.push('ProgressDeadlineExceeded');
+      }
+      const targetGen = options.expectedGeneration ?? inspected.generation;
+      if (
+        targetGen !== undefined &&
+        (inspected.observedGeneration === undefined || inspected.observedGeneration < targetGen)
+      ) {
+        reasons.push(`observedGeneration ${inspected.observedGeneration ?? 0} < ${targetGen}`);
+      }
+      const reasonSuffix = reasons.length > 0 ? `: ${reasons.join(', ')}` : '';
+      return {
+        healthy: false,
+        timedOut: true,
+        ...(inspected.observedGeneration !== undefined ? { observedGeneration: inspected.observedGeneration } : {}),
+        ...(inspected.generation !== undefined ? { generation: inspected.generation } : {}),
         readyReplicas: inspected.readyReplicas,
+        updatedReplicas: inspected.updatedReplicas,
         desiredReplicas: inspected.desiredReplicas,
-        summary,
-        failingReasons: inspected.failingReasons,
+        summary: `${workloadKind} ${namespace}/${name} did not reach healthy rollout state within ${Math.round(timeoutMs / 1000)}s (${inspected.readyReplicas}/${inspected.desiredReplicas} ready, ${inspected.updatedReplicas}/${inspected.desiredReplicas} updated${reasonSuffix})`,
+        failingReasons: reasons,
       };
     },
   };

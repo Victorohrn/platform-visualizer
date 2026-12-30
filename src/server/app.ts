@@ -7,14 +7,17 @@ import { z } from 'zod';
 import { advisorConfigInputSchema, analyzeRequestSchema } from '../shared/advisor.ts';
 import {
   approveRemediationSchema,
+  hasMonitoringRole,
   monitoringConfigInputSchema,
   playbookInputSchema,
   triggerTroubleshootingSchema,
+  type MonitoringRole,
 } from '../shared/monitoring.ts';
-import type { AuthConfig } from './auth.ts';
+import { resolveActor, type ActorContext, type AuthConfig } from './auth.ts';
 import { messageOf } from './connectors/contract.ts';
 import { inventorySnapshot } from './connectors/inventory.ts';
-import { InputError, NotFoundError, type Platform } from './platform.ts';
+import { ConflictError, ForbiddenError, InputError, NotFoundError, type Platform } from './platform.ts';
+import { IncidentConflictError } from './store.ts';
 
 export interface AppOptions {
   auth?: AuthConfig;
@@ -60,14 +63,39 @@ async function readBody<T>(c: Context, schema: z.ZodType<T>): Promise<T> {
 }
 
 export function createApp(platform: Platform, { auth = { mode: 'loopback' }, webRoot }: AppOptions) {
-  const app = new Hono();
+  const app = new Hono<{ Variables: { actor: ActorContext } }>();
 
   app.onError((error, c) => {
     if (error instanceof InputError) return c.json({ error: error.message }, 400);
+    if (error instanceof ForbiddenError) return c.json({ error: error.message }, 403);
     if (error instanceof NotFoundError) return c.json({ error: error.message }, 404);
+    if (error instanceof ConflictError || error instanceof IncidentConflictError) {
+      return c.json({ error: error.message }, 409);
+    }
     console.error(error);
     return c.json({ error: 'Something went wrong on the server. Its log has the details.' }, 500);
   });
+
+  const requireRole = (
+    c: Context<{ Variables: { actor: ActorContext } }>,
+    requiredRole: MonitoringRole,
+    action: string,
+    targetType: string,
+    targetId: string,
+  ): ActorContext => {
+    const actor = c.get('actor');
+    if (!hasMonitoringRole(actor.role, requiredRole)) {
+      platform.recordMonitoringAccessDenied(
+        actor,
+        action,
+        targetType,
+        targetId,
+        `Role "${actor.role}" is not permitted to perform "${action}" (requires "${requiredRole}").`,
+      );
+      throw new ForbiddenError(`Insufficient role "${actor.role}" for ${action}; requires "${requiredRole}".`);
+    }
+    return actor;
+  };
 
   app.get('/healthz', (c) => c.json({ ok: true }));
 
@@ -116,6 +144,7 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
       }
     }
     if (c.req.method !== 'GET' && fromAnotherSite(c, auth.mode === 'proxy')) return c.json({ error: 'Requests from other sites are not allowed' }, 403);
+    c.set('actor', resolveActor(auth, { get: (name) => c.req.header(name) }));
     await next();
     c.header('x-content-type-options', 'nosniff');
     c.header('x-frame-options', 'DENY');
@@ -132,37 +161,74 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
     platform.clearAdvisorReport();
     return c.body(null, 204);
   });
-  app.get('/api/monitoring/config', (c) => c.json(platform.monitoringConfig()));
-  app.put('/api/monitoring/config', async (c) => c.json(platform.saveMonitoringConfig(await readBody(c, monitoringConfigInputSchema))));
-  app.get('/api/monitoring/playbooks', (c) => c.json(platform.playbooks()));
-  app.post('/api/monitoring/playbooks', async (c) => c.json(platform.createPlaybook(await readBody(c, playbookInputSchema)), 201));
+  app.get('/api/monitoring/actor', (c) => c.json(c.get('actor')));
+  app.get('/api/monitoring/config', (c) => {
+    requireRole(c, 'viewer', 'monitoring.config.read', 'monitoring_config', 'default');
+    return c.json(platform.monitoringConfig());
+  });
+  app.put('/api/monitoring/config', async (c) => {
+    const actor = requireRole(c, 'admin', 'monitoring.config.update', 'monitoring_config', 'default');
+    return c.json(platform.saveMonitoringConfig(await readBody(c, monitoringConfigInputSchema), actor));
+  });
+  app.get('/api/monitoring/playbooks', (c) => {
+    requireRole(c, 'viewer', 'monitoring.playbook.list', 'playbook', '*');
+    return c.json(platform.playbooks());
+  });
+  app.post('/api/monitoring/playbooks', async (c) => {
+    const actor = requireRole(c, 'admin', 'monitoring.playbook.create', 'playbook', 'new');
+    return c.json(platform.createPlaybook(await readBody(c, playbookInputSchema), actor), 201);
+  });
   app.put('/api/monitoring/playbooks/:id', async (c) => {
-    const updated = platform.updatePlaybook(c.req.param('id'), await readBody(c, playbookInputSchema));
+    const id = c.req.param('id');
+    const actor = requireRole(c, 'admin', 'monitoring.playbook.update', 'playbook', id);
+    const updated = platform.updatePlaybook(id, await readBody(c, playbookInputSchema), actor);
     return updated ? c.json(updated) : c.json({ error: 'That playbook no longer exists' }, 404);
   });
-  app.delete('/api/monitoring/playbooks/:id', (c) =>
-    platform.deletePlaybook(c.req.param('id')) ? c.body(null, 204) : c.json({ error: 'That playbook override does not exist' }, 404),
-  );
-  app.get('/api/monitoring/incidents', (c) => c.json(platform.incidents()));
+  app.delete('/api/monitoring/playbooks/:id', (c) => {
+    const id = c.req.param('id');
+    const actor = requireRole(c, 'admin', 'monitoring.playbook.delete', 'playbook', id);
+    return platform.deletePlaybook(id, actor)
+      ? c.body(null, 204)
+      : c.json({ error: 'That playbook override does not exist' }, 404);
+  });
+  app.get('/api/monitoring/incidents', (c) => {
+    requireRole(c, 'viewer', 'monitoring.incident.list', 'incident', '*');
+    return c.json(platform.incidents());
+  });
   app.get('/api/monitoring/incidents/:id', (c) => {
-    const found = platform.incident(c.req.param('id'));
+    const id = c.req.param('id');
+    requireRole(c, 'viewer', 'monitoring.incident.read', 'incident', id);
+    const found = platform.incident(id);
     return found ? c.json(found) : c.json({ error: 'That incident does not exist' }, 404);
   });
-  app.post('/api/monitoring/troubleshoot', async (c) =>
-    c.json(await platform.triggerTroubleshooting(await readBody(c, triggerTroubleshootingSchema)), 201),
-  );
-  app.post('/api/monitoring/incidents/:id/approve', async (c) =>
-    c.json(await platform.approveRemediation(c.req.param('id'), await readBody(c, approveRemediationSchema))),
-  );
-  app.post('/api/monitoring/incidents/:id/resolve', (c) => {
-    const resolved = platform.resolveIncident(c.req.param('id'));
+  app.post('/api/monitoring/troubleshoot', async (c) => {
+    const actor = requireRole(c, 'operator', 'monitoring.troubleshoot.trigger', 'incident', 'new');
+    return c.json(await platform.triggerTroubleshooting(await readBody(c, triggerTroubleshootingSchema), actor), 201);
+  });
+  app.post('/api/monitoring/incidents/:id/approve', async (c) => {
+    const id = c.req.param('id');
+    const actor = requireRole(c, 'approver', 'monitoring.incident.approve', 'incident', id);
+    return c.json(await platform.approveRemediation(id, await readBody(c, approveRemediationSchema), actor));
+  });
+  app.post('/api/monitoring/incidents/:id/resolve', async (c) => {
+    const id = c.req.param('id');
+    const actor = requireRole(c, 'operator', 'monitoring.incident.resolve', 'incident', id);
+    const resolved = await platform.resolveIncident(id, actor);
     return resolved ? c.json(resolved) : c.json({ error: 'That incident does not exist' }, 404);
   });
-  app.delete('/api/monitoring/incidents/:id', (c) =>
-    platform.deleteIncident(c.req.param('id')) ? c.body(null, 204) : c.json({ error: 'That incident does not exist' }, 404),
-  );
-  app.post('/api/monitoring/scan', async (c) => c.json(await platform.scanMonitoring()));
+  app.delete('/api/monitoring/incidents/:id', async (c) => {
+    const id = c.req.param('id');
+    const actor = requireRole(c, 'admin', 'monitoring.incident.delete', 'incident', id);
+    return (await platform.deleteIncident(id, actor))
+      ? c.body(null, 204)
+      : c.json({ error: 'That incident does not exist' }, 404);
+  });
+  app.post('/api/monitoring/scan', async (c) => {
+    const actor = requireRole(c, 'operator', 'monitoring.scan', 'topology', 'scan');
+    return c.json(await platform.scanMonitoring(actor));
+  });
   app.get('/api/monitoring/changes', (c) => {
+    requireRole(c, 'viewer', 'monitoring.changes.list', 'topology', 'changes');
     const entityId = c.req.query('entityId')?.trim() || undefined;
     const rawLimit = c.req.query('limit');
     let limit = 100;
@@ -174,6 +240,19 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
       limit = Math.min(parsed, 500);
     }
     return c.json(platform.entityChanges({ ...(entityId ? { entityId } : {}), limit }));
+  });
+  app.get('/api/monitoring/audit', (c) => {
+    requireRole(c, 'viewer', 'monitoring.audit.list', 'audit_log', '*');
+    const rawLimit = c.req.query('limit');
+    let limit = 200;
+    if (rawLimit !== undefined && rawLimit !== '') {
+      const parsed = Number.parseInt(rawLimit, 10);
+      if (!Number.isFinite(parsed) || parsed < 1) {
+        throw new InputError('limit must be a positive integer');
+      }
+      limit = Math.min(parsed, 500);
+    }
+    return c.json(platform.auditEvents(limit));
   });
   app.get('/api/connector-types', (c) => c.json(platform.connectorTypes()));
   app.get('/api/suggestions', async (c) => c.json(await platform.suggestions()));
