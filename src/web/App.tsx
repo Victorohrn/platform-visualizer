@@ -153,7 +153,11 @@ export function App() {
   const failing = platform?.connectors.filter((c) => c.enabled && c.state === 'error').length ?? 0;
   const activeIncidents = platform?.incidents.filter((i) => isActiveIncidentStatus(i.status)).length ?? 0;
   const selectedIncident = selected
-    ? platform?.incidents.find((i) => i.entityId === selected.id && isActiveIncidentStatus(i.status))
+    ? platform?.incidents.find(
+        (i) =>
+          isActiveIncidentStatus(i.status) &&
+          (i.entityId === selected.id || i.correlatedEntityIds.includes(selected.id)),
+      )
     : undefined;
   const running = platform?.connectors.some((c) => c.state === 'running') ?? false;
 

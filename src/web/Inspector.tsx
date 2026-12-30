@@ -3,7 +3,7 @@ import { X } from 'lucide-react';
 import type { GraphIndex, Impact } from '../shared/analysis.ts';
 import { KINDS, RELATIONS, type ConnectorInfo, type Entity, type Evidence, type Link, type Relation } from '../shared/model.ts';
 import type { Incident } from '../shared/monitoring.ts';
-import { api } from './api.ts';
+import { api, ApiError } from './api.ts';
 import { KIND_ICONS } from './icons.tsx';
 import type { Highlight } from './Map.tsx';
 import { accessHash, Fact, mapHash, monitorHash, Row, Section } from './parts.tsx';
@@ -39,6 +39,7 @@ export function Inspector({ entity, entities, index, highlight, connectors, hasA
   const panel = useRef<HTMLElement>(null);
   const [troubleshooting, setTroubleshooting] = useState(false);
   const [troubleshootError, setTroubleshootError] = useState<string>();
+  const [troubleshootConflict, setTroubleshootConflict] = useState(false);
   useEffect(() => {
     if (panel.current) panel.current.scrollTop = 0;
   }, [highlight.question]);
@@ -47,11 +48,19 @@ export function Inspector({ entity, entities, index, highlight, connectors, hasA
   const troubleshoot = async () => {
     setTroubleshooting(true);
     setTroubleshootError(undefined);
+    setTroubleshootConflict(false);
     try {
       const incident = await api.monitoring.troubleshoot({ entityId: entity.id });
       location.hash = monitorHash(incident.id);
     } catch (e) {
-      setTroubleshootError((e as Error).message);
+      if (e instanceof ApiError && e.status === 409) {
+        setTroubleshootConflict(true);
+        setTroubleshootError(e.message || 'Troubleshooting is already active for this entity.');
+      } else if (e instanceof ApiError && e.status === 403) {
+        setTroubleshootError(e.message || 'Operator role required to start troubleshooting.');
+      } else {
+        setTroubleshootError((e as Error).message);
+      }
       setTroubleshooting(false);
     }
   };
@@ -92,7 +101,17 @@ export function Inspector({ entity, entities, index, highlight, connectors, hasA
           )}
         </p>
       </div>
-      {troubleshootError && <p className="error" role="alert">{troubleshootError}</p>}
+      {troubleshootError && (
+        <p className="error" role="alert">
+          {troubleshootError}
+          {troubleshootConflict && (
+            <>
+              {' '}
+              <a href={monitorHash()}>Open Monitor</a>
+            </>
+          )}
+        </p>
+      )}
 
       {highlight.question === 'links' ? (
         <>

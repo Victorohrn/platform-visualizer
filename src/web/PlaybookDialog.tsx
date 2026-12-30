@@ -6,6 +6,7 @@ import {
   PLAYBOOK_STEP_ACTIONS,
   STEP_ACTION_META,
   TRIGGER_STATUSES,
+  validateStepParams,
   type Playbook,
   type PlaybookInput,
   type PlaybookMode,
@@ -194,11 +195,37 @@ export function PlaybookDialog({ intent, playbook, onClose, onSaved }: Props) {
     setSteps((current) =>
       current.map((step, i) => {
         if (i !== index) return step;
-        const next = { ...step, ...patch };
-        if (patch.action && (!step.title.trim() || step.title === STEP_ACTION_META[step.action].label)) {
-          next.title = STEP_ACTION_META[patch.action].label;
+        const next: StepDraft = { ...step, ...patch };
+        if (patch.action && patch.action !== step.action) {
+          if (!step.title.trim() || step.title === STEP_ACTION_META[step.action].label) {
+            next.title = STEP_ACTION_META[patch.action].label;
+          }
+          delete next.params;
         }
         return next;
+      }),
+    );
+  };
+
+  const updateStepNumericParam = (index: number, key: 'replicas' | 'tailLines', raw: string) => {
+    setSteps((current) =>
+      current.map((step, i) => {
+        if (i !== index) return step;
+        const trimmed = raw.trim();
+        const nextParams = { ...(step.params ?? {}) };
+        if (!trimmed) {
+          delete nextParams[key];
+        } else {
+          const parsed = Number(trimmed);
+          if (Number.isFinite(parsed)) {
+            nextParams[key] = Math.trunc(parsed);
+          }
+        }
+        if (Object.keys(nextParams).length === 0) {
+          const { params: _removed, ...rest } = step;
+          return rest;
+        }
+        return { ...step, params: nextParams };
       }),
     );
   };
@@ -232,8 +259,14 @@ export function PlaybookDialog({ intent, playbook, onClose, onSaved }: Props) {
       return;
     }
     for (let i = 0; i < steps.length; i++) {
-      if (!steps[i]!.title.trim()) {
+      const step = steps[i]!;
+      if (!step.title.trim()) {
         setError(`Specify a title for step ${i + 1}.`);
+        return;
+      }
+      const paramErrors = validateStepParams(step.action, step.params);
+      if (paramErrors.length > 0) {
+        setError(`Step ${i + 1}: ${paramErrors[0]}`);
         return;
       }
     }
@@ -461,8 +494,14 @@ export function PlaybookDialog({ intent, playbook, onClose, onSaved }: Props) {
 
         <fieldset className="playbook-fieldset">
           <legend>Playbook steps ({steps.length})</legend>
+          <p className="access">
+            <strong>Safety execution pipeline</strong>
+            Diagnostic steps run in order. The deterministic safety planner selects the single justified remediation
+            from your enabled remediation steps based on live cluster evidence, then verifies rollout completion before
+            generating RCA (if Generate RCA is included).
+          </p>
           <div className="playbook-steps-head">
-            <small>Steps execute in order. Mutating steps wait for approval when mode is Approval required.</small>
+            <small>Mutating steps require live remediation enabled and wait for approval in Approval required mode.</small>
             <button type="button" className="button" onClick={addStep}>
               <Plus size={14} aria-hidden />
               Add step
@@ -547,6 +586,42 @@ export function PlaybookDialog({ intent, playbook, onClose, onSaved }: Props) {
                       />
                     </div>
                   </div>
+
+                  {step.action === 'k8s_scale_replicas' && (
+                    <div className="field playbook-step-param">
+                      <label htmlFor={`${step.key}-replicas`}>
+                        Desired replicas<span className="optional">1–1000, optional</span>
+                      </label>
+                      <input
+                        id={`${step.key}-replicas`}
+                        type="number"
+                        min={1}
+                        max={1000}
+                        step={1}
+                        placeholder="e.g. 2 (leave blank to restore prior replica count)"
+                        value={typeof step.params?.replicas === 'number' ? step.params.replicas : ''}
+                        onChange={(e) => updateStepNumericParam(index, 'replicas', e.target.value)}
+                      />
+                    </div>
+                  )}
+
+                  {step.action === 'k8s_collect_logs' && (
+                    <div className="field playbook-step-param">
+                      <label htmlFor={`${step.key}-tailLines`}>
+                        Tail lines<span className="optional">1–200, optional</span>
+                      </label>
+                      <input
+                        id={`${step.key}-tailLines`}
+                        type="number"
+                        min={1}
+                        max={200}
+                        step={1}
+                        placeholder="e.g. 60"
+                        value={typeof step.params?.tailLines === 'number' ? step.params.tailLines : ''}
+                        onChange={(e) => updateStepNumericParam(index, 'tailLines', e.target.value)}
+                      />
+                    </div>
+                  )}
 
                   <label className="check playbook-step-check">
                     <input

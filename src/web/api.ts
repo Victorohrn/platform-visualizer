@@ -10,14 +10,27 @@ import type {
 import type { ConnectorInfo, ConnectorSuggestion, ConnectorTypeInfo, Topology } from '../shared/model.ts';
 import type {
   ApproveRemediationInput,
+  AuditEvent,
   EntityChange,
   Incident,
   MonitoringConfig,
   MonitoringConfigInput,
+  MonitoringRole,
   Playbook,
   PlaybookInput,
+  ScanResponse,
   TriggerTroubleshootingInput,
 } from '../shared/monitoring.ts';
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
 
 async function call<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   let response: Response;
@@ -28,7 +41,7 @@ async function call<T>(path: string, method = 'GET', body?: unknown): Promise<T>
   }
   const text = await response.text();
   const data = text ? JSON.parse(text) : undefined;
-  if (!response.ok) throw new Error(data?.error ?? `The server answered ${response.status}`);
+  if (!response.ok) throw new ApiError(data?.error ?? `The server answered ${response.status}`, response.status);
   return data as T;
 }
 
@@ -38,11 +51,10 @@ export interface ConnectorDraft {
   config: Record<string, string | boolean>;
 }
 
-export interface MonitoringScanResult {
-  scanned: number;
-  changesDetected: number;
-  incidentsOpened: number;
-  incidentsResolved: number;
+export interface MonitoringActor {
+  actor: string;
+  role: MonitoringRole;
+  authMode: 'loopback' | 'password' | 'proxy';
 }
 
 export const api = {
@@ -73,7 +85,7 @@ export const api = {
     approveRemediation: (id: string, input: ApproveRemediationInput) => call<Incident>(`/monitoring/incidents/${encodeURIComponent(id)}/approve`, 'POST', input),
     resolveIncident: (id: string) => call<Incident>(`/monitoring/incidents/${encodeURIComponent(id)}/resolve`, 'POST'),
     deleteIncident: (id: string) => call<void>(`/monitoring/incidents/${encodeURIComponent(id)}`, 'DELETE'),
-    scan: () => call<MonitoringScanResult>('/monitoring/scan', 'POST'),
+    scan: () => call<ScanResponse>('/monitoring/scan', 'POST'),
     getChanges: (params?: { entityId?: string; limit?: number }) => {
       const search = new URLSearchParams();
       if (params?.entityId) search.set('entityId', params.entityId);
@@ -81,6 +93,11 @@ export const api = {
       const query = search.toString();
       return call<EntityChange[]>(`/monitoring/changes${query ? `?${query}` : ''}`);
     },
+    listAudit: (limit?: number) => {
+      const query = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : '';
+      return call<AuditEvent[]>(`/monitoring/audit${query}`);
+    },
+    getActor: () => call<MonitoringActor>('/monitoring/actor'),
   },
 };
 
