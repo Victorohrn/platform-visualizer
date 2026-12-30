@@ -133,6 +133,8 @@ button, a, input, select, textarea, .advisor-chip {
 .tag.needs { background: var(--needs-soft); color: var(--needs); }
 .tag.up { background: color-mix(in srgb, var(--up) 16%, transparent); color: var(--up); }
 .tag.unverified { background: var(--at-risk-soft); color: var(--at-risk); border: 1px dashed color-mix(in srgb, var(--at-risk) 58%, transparent); }
+.tag.investigated { background: color-mix(in srgb, var(--needs-soft) 78%, var(--at-risk-soft)); color: var(--needs); border: 1px solid color-mix(in srgb, var(--at-risk) 55%, var(--needs)); }
+.tag.uncertain { background: color-mix(in srgb, var(--at-risk-soft) 68%, var(--down-soft)); color: light-dark(#9a2c1c, #ffad85); border: 1px dashed color-mix(in srgb, var(--down) 55%, var(--at-risk)); }
 .tag.low { border: 1px solid var(--glass-border-strong); }
 .text-button { padding: 0; background: none; border: 0; color: var(--needs); font-size: 0.875rem; text-decoration: underline; justify-self: start; }
 .check { display: flex; align-items: center; gap: 8px; cursor: pointer; }

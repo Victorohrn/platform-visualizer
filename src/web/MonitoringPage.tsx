@@ -34,7 +34,37 @@ import { PlaybookDialog, type PlaybookDialogIntent } from './PlaybookDialog.tsx'
 import { TroubleshootDialog } from './TroubleshootDialog.tsx';
 
 type MonitorTab = 'incidents' | 'playbooks' | 'settings';
-type StatusFilter = 'all' | 'active' | 'awaiting_approval' | 'remediated_unverified' | 'resolved' | 'failed';
+type StatusFilter =
+  | 'all'
+  | 'active'
+  | 'awaiting_approval'
+  | 'investigated'
+  | 'remediated_unverified'
+  | 'resolved'
+  | 'failed';
+
+function matchesStatusFilter(status: Incident['status'], filter: StatusFilter): boolean {
+  switch (filter) {
+    case 'all':
+      return true;
+    case 'active':
+      return isActiveIncidentStatus(status);
+    case 'awaiting_approval':
+      return status === 'awaiting_approval';
+    case 'investigated':
+      return status === 'investigated';
+    case 'remediated_unverified':
+      return status === 'remediated_unverified';
+    case 'resolved':
+      return status === 'resolved';
+    case 'failed':
+      return status === 'failed';
+    default: {
+      const _exhaustive: never = filter;
+      return _exhaustive;
+    }
+  }
+}
 
 const MONITOR_TABS: readonly { id: MonitorTab; tabId: string; panelId: string; label: string }[] = [
   { id: 'incidents', tabId: 'monitor-tab-incidents', panelId: 'monitor-panel-incidents', label: 'Incidents & RCA' },
@@ -272,11 +302,7 @@ export function MonitoringPage({ incidents: propIncidents, entities, connectors,
   const filteredIncidents = useMemo(() => {
     const query = search.trim().toLowerCase();
     return sortedIncidents.filter((incident) => {
-      if (statusFilter === 'active' && !isActiveIncidentStatus(incident.status)) return false;
-      if (statusFilter === 'awaiting_approval' && incident.status !== 'awaiting_approval') return false;
-      if (statusFilter === 'remediated_unverified' && incident.status !== 'remediated_unverified') return false;
-      if (statusFilter === 'resolved' && incident.status !== 'resolved') return false;
-      if (statusFilter === 'failed' && incident.status !== 'failed') return false;
+      if (!matchesStatusFilter(incident.status, statusFilter)) return false;
       if (!query) return true;
       const haystack = [
         incident.entityName,
@@ -583,6 +609,7 @@ export function MonitoringPage({ incidents: propIncidents, entities, connectors,
                 <option value="all">All</option>
                 <option value="active">Active</option>
                 <option value="awaiting_approval">Awaiting approval</option>
+                <option value="investigated">Investigated</option>
                 <option value="remediated_unverified">Unverified</option>
                 <option value="resolved">Resolved</option>
                 <option value="failed">Failed</option>

@@ -36,7 +36,7 @@ import { mapHash, SeverityTag } from './parts.tsx';
 const STATUS_META: Record<IncidentStatus, { label: string; tone: string }> = {
   open: { label: 'Open', tone: 'down' },
   investigating: { label: 'Investigating', tone: 'needs' },
-  investigated: { label: 'Investigated', tone: 'at-risk' },
+  investigated: { label: 'Investigated · Active', tone: 'investigated' },
   awaiting_approval: { label: 'Awaiting approval', tone: 'at-risk' },
   remediating: { label: 'Remediating', tone: 'needs' },
   verifying: { label: 'Verifying', tone: 'needs' },
@@ -87,7 +87,7 @@ const REMEDIATION_META: Record<RemediationStatus, { label: string; tone: string 
   approved: { label: 'Approved', tone: 'needs' },
   executing: { label: 'Executing', tone: 'needs' },
   executed: { label: 'Executed', tone: 'up' },
-  uncertain: { label: 'Uncertain', tone: 'at-risk' },
+  uncertain: { label: 'Uncertain · Verify cluster', tone: 'uncertain' },
   skipped: { label: 'Skipped', tone: 'low' },
   failed: { label: 'Failed', tone: 'down' },
   expired: { label: 'Expired', tone: 'low' },
@@ -118,10 +118,10 @@ function formatDuration(seconds: number): string {
 
 function formatRevisionTransition(plan: ExecutionPlan): string | undefined {
   if (plan.currentRevision !== undefined && plan.targetRevision !== undefined) {
-    return `rev ${plan.currentRevision} -> rev ${plan.targetRevision}${plan.targetReplicaSet ? ` (${plan.targetReplicaSet})` : ''}`;
+    return `rev ${plan.currentRevision} -> rev ${plan.targetRevision}`;
   }
   if (plan.targetRevision !== undefined) {
-    return `target rev ${plan.targetRevision}${plan.targetReplicaSet ? ` (${plan.targetReplicaSet})` : ''}`;
+    return `target rev ${plan.targetRevision}`;
   }
   if (plan.currentRevision !== undefined) {
     return `rev ${plan.currentRevision}`;
@@ -156,6 +156,7 @@ export function IncidentCard({
   const confirmId = useId();
   const [note, setNote] = useState('');
   const [confirmed, setConfirmed] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
   const [busyAction, setBusyAction] = useState<'approve' | 'skip' | 'resolve' | 'delete'>();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [actionError, setActionError] = useState<string>();
@@ -175,12 +176,50 @@ export function IncidentCard({
   const isActive = isActiveIncidentStatus(incident.status);
   const awaitingApproval = incident.status === 'awaiting_approval';
   const pendingRemediations = incident.plannedRemediations.filter((r) => r.status === 'pending_approval');
-  const hasExecutedRemediation = incident.plannedRemediations.some((r) => r.status === 'executed');
+  const hasRetainedRemediation = incident.plannedRemediations.some(
+    (r) => r.status === 'executed' || r.status === 'executing' || r.status === 'uncertain',
+  );
+
+  const parsedIncidentExpiry = incident.approvalExpiresAt ? Date.parse(incident.approvalExpiresAt) : Number.NaN;
+  const incidentApprovalExpired = Number.isFinite(parsedIncidentExpiry) && parsedIncidentExpiry <= now;
+  const planExpiredByTime = incident.plannedRemediations.some((r) => {
+    if (!r.executionPlan?.expiresAt) return false;
+    const expiresAtMs = Date.parse(r.executionPlan.expiresAt);
+    return Number.isFinite(expiresAtMs) && expiresAtMs <= now;
+  });
+  const hasExpiredRemediation = incident.plannedRemediations.some((r) => r.status === 'expired');
+  const hasStaleRemediation = incident.plannedRemediations.some((r) => r.status === 'stale');
+  const approvalExpired = hasExpiredRemediation || incidentApprovalExpired || planExpiredByTime;
+  const approvalBlockedByPlan = approvalExpired || hasStaleRemediation;
+
+  useEffect(() => {
+    const currentNow = Date.now();
+    setNow(currentNow);
+    if (!awaitingApproval) return;
+    const deadlines: number[] = [];
+    if (incident.approvalExpiresAt) {
+      const expiresAtMs = Date.parse(incident.approvalExpiresAt);
+      if (Number.isFinite(expiresAtMs) && expiresAtMs > currentNow) deadlines.push(expiresAtMs);
+    }
+    for (const rem of incident.plannedRemediations) {
+      if (!rem.executionPlan?.expiresAt) continue;
+      const expiresAtMs = Date.parse(rem.executionPlan.expiresAt);
+      if (Number.isFinite(expiresAtMs) && expiresAtMs > currentNow) deadlines.push(expiresAtMs);
+    }
+    if (deadlines.length === 0) return;
+    const delay = Math.min(Math.max(Math.min(...deadlines) - currentNow + 50, 50), 2_147_483_647);
+    const timer = window.setTimeout(() => setNow(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [awaitingApproval, incident.approvalExpiresAt, incident.plannedRemediations, incident.version]);
+
+  useEffect(() => {
+    if (approvalBlockedByPlan) setConfirmed(false);
+  }, [approvalBlockedByPlan]);
 
   const canApprove = hasMonitoringRole(actorRole, 'approver');
   const canDeleteRole = hasMonitoringRole(actorRole, 'admin');
-  const deleteBlockedReason = hasExecutedRemediation
-    ? 'Incidents with executed remediations are retained for audit integrity'
+  const deleteBlockedReason = hasRetainedRemediation
+    ? 'Incidents with executed, executing, or uncertain remediations are retained for audit integrity'
     : isActive
       ? 'Active incidents must be resolved before they can be deleted'
       : !canDeleteRole
@@ -351,8 +390,12 @@ export function IncidentCard({
               {incident.approvalExpiresAt && (
                 <p className="monitor-approval-expiry">
                   Approval expires:{' '}
-                  <time dateTime={incident.approvalExpiresAt}>
+                  <time
+                    dateTime={incident.approvalExpiresAt}
+                    className={incidentApprovalExpired ? 'error' : undefined}
+                  >
                     {formatTimestamp(incident.approvalExpiresAt)}
+                    {incidentApprovalExpired ? ' (expired)' : ''}
                   </time>
                 </p>
               )}
@@ -360,17 +403,35 @@ export function IncidentCard({
           </div>
 
           <ul className="monitor-remediations">
-            {(pendingRemediations.length > 0 ? pendingRemediations : incident.plannedRemediations).map((rem) => (
-              <li key={rem.stepId} className="monitor-remediation-item">
-                <div className="monitor-remediation-top">
-                  <strong>{rem.title || STEP_ACTION_META[rem.action].label}</strong>
-                  <code>{rem.target}</code>
-                </div>
-                {rem.rationale && <p className="quiet">{rem.rationale}</p>}
-                {rem.executionPlan && <ExecutionPlanDetails plan={rem.executionPlan} />}
-              </li>
-            ))}
+            {(pendingRemediations.length > 0 && !hasStaleRemediation && !hasExpiredRemediation
+              ? pendingRemediations
+              : incident.plannedRemediations
+            ).map((rem) => {
+              const remMeta = REMEDIATION_META[rem.status];
+              return (
+                <li key={rem.stepId} className="monitor-remediation-item">
+                  <div className="monitor-remediation-top">
+                    <span className={`tag ${remMeta.tone}`}>{remMeta.label}</span>
+                    <strong>{rem.title || STEP_ACTION_META[rem.action].label}</strong>
+                    <code>{rem.target}</code>
+                  </div>
+                  {rem.rationale && <p className="quiet">{rem.rationale}</p>}
+                  {rem.executionPlan && <ExecutionPlanDetails plan={rem.executionPlan} now={now} />}
+                </li>
+              );
+            })}
           </ul>
+
+          {approvalBlockedByPlan && (
+            <p className="error monitor-approval-guard" role="alert">
+              <AlertTriangle size={15} aria-hidden />
+              {approvalExpired && hasStaleRemediation
+                ? 'This remediation plan is stale and has expired. Re-run troubleshooting to capture a fresh execution plan, or skip remediation to generate RCA.'
+                : approvalExpired
+                  ? 'Approval window has expired. Re-run troubleshooting to capture a fresh execution plan, or skip remediation to generate RCA.'
+                  : 'One or more planned remediations are stale because the live resource changed since diagnosis. Re-run troubleshooting to capture a fresh execution plan, or skip remediation to generate RCA.'}
+            </p>
+          )}
 
           {emergencyStop && (
             <p className="error monitor-approval-guard" role="alert">
@@ -390,7 +451,7 @@ export function IncidentCard({
               id={confirmId}
               type="checkbox"
               checked={confirmed}
-              disabled={Boolean(busyAction) || !canApprove || emergencyStop}
+              disabled={Boolean(busyAction) || !canApprove || emergencyStop || approvalBlockedByPlan}
               onChange={(e) => setConfirmed(e.target.checked)}
             />
             <span>I verified the cluster, resource target, and remediation diff above</span>
@@ -410,15 +471,19 @@ export function IncidentCard({
               <button
                 type="button"
                 className="button primary"
-                disabled={Boolean(busyAction) || !confirmed || !canApprove || emergencyStop}
+                disabled={Boolean(busyAction) || !confirmed || !canApprove || emergencyStop || approvalBlockedByPlan}
                 title={
                   emergencyStop
                     ? 'Emergency stop is active'
-                    : !canApprove
-                      ? 'Approver role required'
-                      : !confirmed
-                        ? 'Confirm the verification checkbox above first'
-                        : undefined
+                    : approvalExpired
+                      ? 'Approval plan has expired'
+                      : hasStaleRemediation
+                        ? 'Execution plan is stale'
+                        : !canApprove
+                          ? 'Approver role required'
+                          : !confirmed
+                            ? 'Confirm the verification checkbox above first'
+                            : undefined
                 }
                 onClick={() => void decide('approve')}
               >
@@ -478,7 +543,7 @@ export function IncidentCard({
                       {rem.executionPlan && (
                         <details className="monitor-timeline-data">
                           <summary>Execution plan snapshot</summary>
-                          <ExecutionPlanDetails plan={rem.executionPlan} />
+                          <ExecutionPlanDetails plan={rem.executionPlan} now={now} />
                         </details>
                       )}
                     </li>
@@ -583,9 +648,10 @@ export function IncidentCard({
   );
 }
 
-function ExecutionPlanDetails({ plan }: { plan: ExecutionPlan }) {
+function ExecutionPlanDetails({ plan, now }: { plan: ExecutionPlan; now: number }) {
   const revisionTransition = formatRevisionTransition(plan);
-  const expired = Date.parse(plan.expiresAt) <= Date.now();
+  const expiresAtMs = Date.parse(plan.expiresAt);
+  const expired = Number.isFinite(expiresAtMs) && expiresAtMs <= now;
   return (
     <div className="monitor-plan-details">
       <dl className="monitor-plan-grid">
@@ -634,6 +700,18 @@ function ExecutionPlanDetails({ plan }: { plan: ExecutionPlan }) {
             </dd>
           </div>
         )}
+        {(plan.targetReplicaSet || plan.targetReplicaSetUid) && (
+          <div>
+            <dt>Target ReplicaSet</dt>
+            <dd>
+              <code>
+                {plan.targetReplicaSet && plan.targetReplicaSetUid
+                  ? `${plan.targetReplicaSet} (uid ${plan.targetReplicaSetUid})`
+                  : plan.targetReplicaSet ?? `uid ${plan.targetReplicaSetUid}`}
+              </code>
+            </dd>
+          </div>
+        )}
         <div>
           <dt>Approval expiry</dt>
           <dd>
@@ -660,7 +738,7 @@ function ExecutionPlanDetails({ plan }: { plan: ExecutionPlan }) {
 
       {plan.diffSummary.length > 0 && (
         <div className="monitor-plan-block">
-          <span className="advisor-label">Exact template diff</span>
+          <span className="advisor-label">Template diff summary</span>
           <pre className="monitor-diff">{plan.diffSummary.join('\n')}</pre>
         </div>
       )}

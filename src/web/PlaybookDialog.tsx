@@ -207,7 +207,11 @@ export function PlaybookDialog({ intent, playbook, onClose, onSaved }: Props) {
     );
   };
 
-  const updateStepNumericParam = (index: number, key: 'replicas' | 'tailLines', raw: string) => {
+  const updateStepNumericParam = (
+    index: number,
+    key: 'replicas' | 'tailLines' | 'targetRevision',
+    raw: string,
+  ) => {
     setSteps((current) =>
       current.map((step, i) => {
         if (i !== index) return step;
@@ -586,6 +590,23 @@ export function PlaybookDialog({ intent, playbook, onClose, onSaved }: Props) {
                       />
                     </div>
                   </div>
+
+                  {step.action === 'k8s_rollback_deployment' && (
+                    <div className="field playbook-step-param">
+                      <label htmlFor={`${step.key}-targetRevision`}>
+                        Target revision<span className="optional">positive integer, optional</span>
+                      </label>
+                      <input
+                        id={`${step.key}-targetRevision`}
+                        type="number"
+                        min={1}
+                        step={1}
+                        placeholder="Auto (previous healthy revision)"
+                        value={typeof step.params?.targetRevision === 'number' ? step.params.targetRevision : ''}
+                        onChange={(e) => updateStepNumericParam(index, 'targetRevision', e.target.value)}
+                      />
+                    </div>
+                  )}
 
                   {step.action === 'k8s_scale_replicas' && (
                     <div className="field playbook-step-param">

@@ -1,5 +1,5 @@
 import { useEffect, useId, useState, type SubmitEvent } from 'react';
-import { History, RefreshCw, ScrollText, Sparkles } from 'lucide-react';
+import { History, RefreshCw, ScrollText, ShieldCheck, Sparkles } from 'lucide-react';
 import type { Entity } from '../shared/model.ts';
 import {
   DEFAULT_MONITORING_CONFIG,
@@ -101,6 +101,7 @@ export function MonitoringSettingsCard({
   const [maxCordonedNodePercent, setMaxCordonedNodePercent] = useState(config.maxCordonedNodePercent);
   const [rolloutRecencyWindowMinutes, setRolloutRecencyWindowMinutes] = useState(config.rolloutRecencyWindowMinutes);
   const [approvalTtlMinutes, setApprovalTtlMinutes] = useState(config.approvalTtlMinutes);
+  const [verifyTimeoutSeconds, setVerifyTimeoutSeconds] = useState(config.verifyTimeoutSeconds);
 
   const [collectPodLogs, setCollectPodLogs] = useState(config.collectPodLogs);
   const [sendTelemetryToAi, setSendTelemetryToAi] = useState(config.sendTelemetryToAi);
@@ -120,6 +121,7 @@ export function MonitoringSettingsCard({
   const maxCordonedId = useId();
   const rolloutRecencyId = useId();
   const approvalTtlId = useId();
+  const verifyTimeoutId = useId();
 
   useEffect(() => {
     setEnabled(config.enabled);
@@ -137,6 +139,7 @@ export function MonitoringSettingsCard({
     setMaxCordonedNodePercent(config.maxCordonedNodePercent);
     setRolloutRecencyWindowMinutes(config.rolloutRecencyWindowMinutes);
     setApprovalTtlMinutes(config.approvalTtlMinutes);
+    setVerifyTimeoutSeconds(config.verifyTimeoutSeconds);
     setCollectPodLogs(config.collectPodLogs);
     setSendTelemetryToAi(config.sendTelemetryToAi);
   }, [config]);
@@ -181,6 +184,7 @@ export function MonitoringSettingsCard({
           DEFAULT_MONITORING_CONFIG.rolloutRecencyWindowMinutes,
         ),
         approvalTtlMinutes: clampInt(approvalTtlMinutes, 5, 1440, DEFAULT_MONITORING_CONFIG.approvalTtlMinutes),
+        verifyTimeoutSeconds: clampInt(verifyTimeoutSeconds, 5, 600, DEFAULT_MONITORING_CONFIG.verifyTimeoutSeconds),
         collectPodLogs,
         sendTelemetryToAi,
       });
@@ -458,7 +462,33 @@ export function MonitoringSettingsCard({
             />
             <small>Pending approval plans expire after this many minutes to prevent stale execution (5–1440).</small>
           </div>
+
+          <div className="field">
+            <label htmlFor={verifyTimeoutId}>Rollout verification timeout (seconds)</label>
+            <input
+              id={verifyTimeoutId}
+              type="number"
+              min={5}
+              max={600}
+              step={1}
+              value={verifyTimeoutSeconds}
+              onChange={(e) => {
+                setVerifyTimeoutSeconds(Number(e.target.value));
+                markDirty();
+              }}
+            />
+            <small>How long to poll Kubernetes rollout completion before marking a remediation unverified (5–600).</small>
+          </div>
         </div>
+
+        <p className="monitor-ai-note">
+          <ShieldCheck size={15} aria-hidden />
+          <span>
+            Keep cluster discovery read-only by configuring a separate least-privilege{' '}
+            <strong>Remediation kubeconfig</strong> on each Kubernetes connector in{' '}
+            <a href="#connectors">Connectors</a>.
+          </span>
+        </p>
       </fieldset>
 
       <fieldset className="playbook-fieldset" disabled={!canEdit}>
