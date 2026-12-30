@@ -2699,3 +2699,203 @@ test('Unit 5 / Astra P0-H & Fable P1: mid-PATCH cancellation marks remediation &
   assert.equal(ledger.length, 1);
   assert.equal(ledger[0]!.outcome, 'uncertain', 'ledger outcome must be uncertain on mid-PATCH cancellation');
 });
+
+test('Unit 6 / Astra P0-E: two K8s connectors with different API server URL aliases targeting the same kube-system UID share ONE transactional SQLite budget', async () => {
+  const state = createBadImageRolloutState();
+  state.kubeSystemUid = 'shared-uid-alias-test';
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+
+  const port = new URL(url).port;
+  const urlAlias1 = `http://127.0.0.1:${port}`;
+  const urlAlias2 = `http://localhost:${port}`;
+  const kube1Path = join(directory, 'kubeconfig-alias-1.yaml');
+  const kube2Path = join(directory, 'kubeconfig-alias-2.yaml');
+  writeFileSync(kube1Path, makeKubeconfig(urlAlias1));
+  writeFileSync(kube2Path, makeKubeconfig(urlAlias2));
+
+  const snap1: Snapshot = {
+    entities: [
+      { id: 'cluster', kind: 'cluster', name: 'alias-1', status: 'up', attributes: { 'API server': urlAlias1 } },
+      { id: 'workload:dep-alias-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+    ],
+    links: [{ from: 'workload:dep-alias-1', to: 'cluster', relation: 'part_of' }],
+  };
+  const snap2: Snapshot = {
+    entities: [
+      { id: 'cluster', kind: 'cluster', name: 'alias-2', status: 'up', attributes: { 'API server': urlAlias2 } },
+      { id: 'workload:dep-alias-2', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+    ],
+    links: [{ from: 'workload:dep-alias-2', to: 'cluster', relation: 'part_of' }],
+  };
+
+  const staticK8sConnector: ConnectorDefinition = {
+    ...kubernetes,
+    collect: async () => snap1,
+  };
+  const platform = new Platform(store, new Map([['kubernetes', staticK8sConnector]]), {
+    monitoring: {
+      now: () => new Date('2026-12-30T19:00:00Z'),
+      verifyOptions: { timeoutMs: 200, pollIntervalMs: 10 },
+    },
+  });
+
+  const conn1 = store.create({
+    type: 'kubernetes',
+    name: 'Cluster Alias 127',
+    enabled: true,
+    intervalMinutes: 15,
+    config: { path: kube1Path, kubeconfig: '', context: 'test-cluster', exclude: '' },
+  });
+  const conn2 = store.create({
+    type: 'kubernetes',
+    name: 'Cluster Alias Localhost',
+    enabled: true,
+    intervalMinutes: 15,
+    config: { path: kube2Path, kubeconfig: '', context: 'test-cluster', exclude: '' },
+  });
+  store.recordSuccess(conn1, snap1, []);
+  store.recordSuccess(conn2, snap2, []);
+
+  store.saveMonitoringConfig({
+    ...DEFAULT_MONITORING_CONFIG,
+    remediationEnabled: true,
+    maxAttemptsPerEntity: 1,
+    maxMutationsPerHour: 10,
+  });
+  for (const bp of BUILTIN_PLAYBOOKS) {
+    store.savePlaybook({ ...bp, mode: 'autonomous' });
+  }
+
+  const entities = platform.topology().entities.filter((e) => e.kind === 'workload');
+  assert.equal(entities.length, 2, 'two separate connector aliases without shared keys produce 2 distinct topology entities');
+  const ent1 = entities.find((e) => e.sources.includes(conn1))!;
+  const ent2 = entities.find((e) => e.sources.includes(conn2))!;
+
+  // 1. Remediate via Connector 1 (127.0.0.1) -> succeeds and reconciles budget key to kube-system UID + Deployment UID
+  const inc1 = await platform.triggerTroubleshooting({ entityId: ent1.id, mode: 'autonomous' });
+  assert.equal(inc1.status, 'resolved');
+  assert.equal(inc1.canonicalTargetKey, 'k8s:shared-uid-alias-test:deployment:dep-uid-1');
+  assert.equal(state.patches.length, 1);
+
+  // Reset deployment back to unhealthy bad-image state for Connector 2 attempt
+  const freshBad = createBadImageRolloutState();
+  state.deployment = freshBad.deployment;
+  state.replicaSets = freshBad.replicaSets;
+  state.pods = freshBad.pods;
+
+  // 2. Remediate via Connector 2 (localhost) -> MUST hit the SAME reconciled per-entity budget (1/1) with zero additional PATCHes!
+  const inc2 = await platform.triggerTroubleshooting({ entityId: ent2.id, mode: 'autonomous' });
+  assert.equal(inc2.status, 'failed');
+  assert.match(inc2.lastError ?? '', /Per-entity remediation budget exceeded.*k8s:shared-uid-alias-test:deployment:dep-uid-1/i);
+  assert.equal(state.patches.length, 1, 'second alias connector must NOT send a second PATCH once shared UID budget is exhausted');
+
+  const ledger = store.listRemediationAttempts('k8s:shared-uid-alias-test:deployment:dep-uid-1', 10);
+  assert.equal(ledger.length, 1);
+  assert.equal(ledger[0]!.outcome, 'executed');
+  await platform.stop();
+});
+
+test('Unit 6 / Astra P0-E: beforeDispatch mass-outage gate is cluster-scoped (allows unrelated connector VM surge, blocks same-cluster surge)', async () => {
+  const state = createBadImageRolloutState();
+  state.kubeSystemUid = 'cluster-uid-dispatch-scope';
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+
+  const kubeconfigPath = join(directory, 'kubeconfig-dispatch-scope.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+
+  const baseK8sSnap: Snapshot = {
+    entities: [
+      { id: 'cluster', kind: 'cluster', name: 'prod', status: 'up', keys: ['k8s-cluster:cluster-uid-dispatch-scope'], attributes: { 'API server': url } },
+      { id: 'workload:dep-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'workload:dep-2', kind: 'workload', name: 'billing', group: 'prod', status: 'up', attributes: { Type: 'Deployment' } },
+      { id: 'workload:dep-3', kind: 'workload', name: 'orders', group: 'prod', status: 'up', attributes: { Type: 'Deployment' } },
+    ],
+    links: [
+      { from: 'workload:dep-1', to: 'cluster', relation: 'part_of' },
+      { from: 'workload:dep-2', to: 'cluster', relation: 'part_of' },
+      { from: 'workload:dep-3', to: 'cluster', relation: 'part_of' },
+    ],
+  };
+
+  const platform = setupPlatformWithSnapshot(kubeconfigPath, baseK8sSnap);
+  const k8sConnId = store.list().find((c) => c.type === 'kubernetes')!.id;
+  const vmConnId = store.create({
+    type: 'proxmox',
+    name: 'Proxmox Unrelated',
+    enabled: true,
+    intervalMinutes: 15,
+    config: {},
+  });
+  store.saveMonitoringConfig({
+    ...DEFAULT_MONITORING_CONFIG,
+    remediationEnabled: true,
+    massOutageThreshold: 3,
+    maxAttemptsPerEntity: 5,
+  });
+
+  const checkoutEntityId = platform.topology().entities.find((e) => e.name === 'checkout')!.id;
+
+  // Part 1: During rollbackDeployment preparatory GET (3rd replicasets GET, immediately before beforeDispatch),
+  // 5 VMs go down on unrelated proxmox connector -> K8s beforeDispatch MUST ALLOW the PATCH!
+  let rsGets = 0;
+  state.onGet = (path) => {
+    if (path.endsWith('/replicasets')) {
+      rsGets += 1;
+      if (rsGets === 3) {
+        store.recordSuccess(
+          vmConnId,
+          {
+            entities: [
+              { id: 'vm:1', kind: 'vm', name: 'vm-1', status: 'down' },
+              { id: 'vm:2', kind: 'vm', name: 'vm-2', status: 'down' },
+              { id: 'vm:3', kind: 'vm', name: 'vm-3', status: 'down' },
+              { id: 'vm:4', kind: 'vm', name: 'vm-4', status: 'down' },
+              { id: 'vm:5', kind: 'vm', name: 'vm-5', status: 'down' },
+            ],
+            links: [],
+          },
+          [],
+        );
+        (platform as unknown as { cached?: unknown }).cached = undefined;
+      }
+    }
+  };
+
+  const incAllowed = await platform.triggerTroubleshooting({ entityId: checkoutEntityId, mode: 'autonomous' });
+  assert.equal(rsGets >= 3, true, 'expected rollbackDeployment preparatory GET to trigger');
+  assert.equal(incAllowed.status, 'resolved', 'unrelated connector VM outage must NOT block K8s beforeDispatch');
+  assert.equal(state.patches.length, 1);
+
+  // Part 2: Reset deployment & simulate 2 more workloads going down on the SAME K8s cluster right before beforeDispatch -> MUST block PATCH!
+  const freshBad = createBadImageRolloutState();
+  state.deployment = freshBad.deployment;
+  state.replicaSets = freshBad.replicaSets;
+  state.pods = freshBad.pods;
+  state.patches.length = 0;
+  rsGets = 0;
+  state.onGet = (path) => {
+    if (path.endsWith('/replicasets')) {
+      rsGets += 1;
+      if (rsGets === 3) {
+        store.recordSuccess(
+          k8sConnId,
+          {
+            ...baseK8sSnap,
+            entities: baseK8sSnap.entities.map((e) => (e.kind === 'workload' ? { ...e, status: 'down' as const } : e)),
+          },
+          [],
+        );
+        (platform as unknown as { cached?: unknown }).cached = undefined;
+      }
+    }
+  };
+
+  const incBlocked = await platform.triggerTroubleshooting({ entityId: checkoutEntityId, mode: 'autonomous' });
+  assert.equal(rsGets, 3, 'mass-outage surge injected immediately before beforeDispatch');
+  assert.equal(incBlocked.status, 'failed');
+  assert.match(incBlocked.lastError ?? '', /Mass outage circuit breaker is active/i);
+  assert.equal(state.patches.length, 0, 'same-cluster mass outage at beforeDispatch must block HTTP PATCH');
+  await platform.stop();
+});

@@ -36,8 +36,20 @@ export const failureStreakEntrySchema = z.object({
   lastObservationAt: z.string().optional(),
   incidentOpened: z.boolean().optional(),
   lastStatus: z.string().optional(),
+  firstDownAt: z.string().optional(),
 });
 export type FailureStreakEntry = z.infer<typeof failureStreakEntrySchema>;
+
+export interface ReserveRemediationBudgetOptions {
+  sinceIso: string;
+  maxAttemptsPerEntity: number;
+  maxMutationsPerHour: number;
+  maxRows?: number;
+}
+
+export type ReserveRemediationBudgetResult =
+  | { ok: true }
+  | { ok: false; reason: 'entity_limit' | 'global_limit'; count: number; limit: number };
 
 const failureStreakEntriesSchema = z.record(z.string(), failureStreakEntrySchema);
 const failureStreaksStorageSchema = z.record(
@@ -1050,6 +1062,91 @@ export class Store {
           .run(maxRows);
       }
     }
+  }
+
+  reserveRemediationBudget(
+    entry: RemediationLedgerEntry,
+    options: ReserveRemediationBudgetOptions,
+  ): ReserveRemediationBudgetResult {
+    const validated = remediationLedgerEntrySchema.parse(entry);
+    const maxRows = options.maxRows ?? MAX_REMEDIATION_LEDGER_ROWS;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const entityRow = this.db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM remediation_ledger WHERE timestamp >= ? AND canonical_target_key = ? AND outcome IN ('executing', 'executed', 'failed', 'uncertain')",
+        )
+        .get(options.sinceIso, validated.canonicalTargetKey) as Row | undefined;
+      const entityCount = Number(entityRow?.count ?? 0);
+      if (entityCount >= options.maxAttemptsPerEntity) {
+        this.db.exec('ROLLBACK');
+        return {
+          ok: false,
+          reason: 'entity_limit',
+          count: entityCount,
+          limit: options.maxAttemptsPerEntity,
+        };
+      }
+
+      const globalRow = this.db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM remediation_ledger WHERE timestamp >= ? AND outcome IN ('executing', 'executed', 'failed', 'uncertain')",
+        )
+        .get(options.sinceIso) as Row | undefined;
+      const globalCount = Number(globalRow?.count ?? 0);
+      if (globalCount >= options.maxMutationsPerHour) {
+        this.db.exec('ROLLBACK');
+        return {
+          ok: false,
+          reason: 'global_limit',
+          count: globalCount,
+          limit: options.maxMutationsPerHour,
+        };
+      }
+
+      this.db
+        .prepare(
+          'INSERT INTO remediation_ledger (id, timestamp, canonical_target_key, entity_id, incident_id, operation_id, action, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          validated.id,
+          validated.timestamp,
+          validated.canonicalTargetKey,
+          validated.entityId,
+          validated.incidentId,
+          validated.operationId,
+          validated.action,
+          validated.outcome,
+        );
+
+      if (maxRows >= 0) {
+        const countRow = this.db.prepare('SELECT COUNT(*) AS count FROM remediation_ledger').get() as Row | undefined;
+        if (Number(countRow?.count ?? 0) > maxRows) {
+          this.db
+            .prepare(
+              'DELETE FROM remediation_ledger WHERE seq IN (SELECT seq FROM remediation_ledger ORDER BY seq DESC LIMIT -1 OFFSET ?)',
+            )
+            .run(maxRows);
+        }
+      }
+
+      this.db.exec('COMMIT');
+      return { ok: true };
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Already rolled back.
+      }
+      throw error;
+    }
+  }
+
+  markExecutingLedgerEntriesUncertain(): number {
+    const result = this.db
+      .prepare("UPDATE remediation_ledger SET outcome = 'uncertain' WHERE outcome = 'executing'")
+      .run();
+    return Number(result.changes);
   }
 
   updateRemediationLedgerOutcome(operationId: string, outcome: RemediationLedgerEntry['outcome']): void {

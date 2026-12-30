@@ -501,6 +501,7 @@ export const observedEntityStateSchema = z.object({
   attributes: attributesSchema,
   connectorTypes: z.array(z.string()),
   lastSeenAt: z.string().min(1),
+  lastChangedAt: z.string().min(1).optional(),
 });
 export type ObservedEntityState = z.infer<typeof observedEntityStateSchema>;
 
@@ -941,6 +942,9 @@ export function diffTopologyStates(
           .filter((type): type is string => Boolean(type)),
       ),
     ].sort();
+    const prior = previous?.[entity.id];
+    const lastChangedAt =
+      prior && prior.status === entity.status ? (prior.lastChangedAt ?? prior.lastSeenAt) : now;
     next[entity.id] = {
       id: entity.id,
       kind: entity.kind,
@@ -950,6 +954,7 @@ export function diffTopologyStates(
       attributes: { ...entity.attributes },
       connectorTypes,
       lastSeenAt: now,
+      lastChangedAt,
     };
   }
 

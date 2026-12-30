@@ -80,7 +80,7 @@ export interface AgentDependencies {
   onPersist(incident: Incident): Incident;
   getPlaybook?(id: string): Playbook | undefined;
   isCancelled?(incidentId: string): boolean;
-  isMassOutageActive?(clusterKey?: string): boolean;
+  isMassOutageActive?(scopeKey?: string, fallbackScopeKeys?: readonly string[]): boolean;
   withClusterLock?<T>(clusterKey: string, fn: () => Promise<T>): Promise<T>;
   triggerSync?(connectorId: string): void;
   now(): Date;
@@ -2629,6 +2629,7 @@ function assertDispatchAuthorized(
   _remediation: PlannedRemediation,
   incident: Incident,
   deps: AgentDependencies,
+  expectedClusterUid?: string,
 ): void {
   if (deps.isCancelled?.(incident.id) || deps.signal?.aborted) {
     throw new Error('Playbook run was cancelled');
@@ -2716,7 +2717,17 @@ function assertDispatchAuthorized(
     }
   }
 
-  if (incident.mode === 'autonomous' && deps.isMassOutageActive?.(plan.clusterKey ?? plan.connectorId)) {
+  const primaryScopeKey = expectedClusterUid
+    ? `k8s-cluster:${expectedClusterUid}`
+    : plan.clusterUid
+      ? `k8s-cluster:${plan.clusterUid}`
+      : (plan.clusterKey ?? `conn:${plan.connectorId}`);
+  const fallbackScopeKeys = [
+    ...(plan.clusterKey && plan.clusterKey !== primaryScopeKey ? [plan.clusterKey] : []),
+    `conn:${plan.connectorId}`,
+    plan.connectorId,
+  ];
+  if (incident.mode === 'autonomous' && deps.isMassOutageActive?.(primaryScopeKey, fallbackScopeKeys)) {
     throw new MonitoringConflictError(
       'Mass outage circuit breaker is active; autonomous remediation dispatch blocked before PATCH.',
     );
@@ -2888,6 +2899,8 @@ async function executeRemediationsAndConclude(
       plan: ExecutionPlan;
       liveResourceVersion: string;
       expectedClusterUid?: string;
+      reconciledTargetKey: string;
+      clusterLockKey: string;
       readK8s: KubernetesOperations;
       writeK8s: KubernetesOperations;
     }[] = [];
@@ -3020,38 +3033,105 @@ async function executeRemediationsAndConclude(
         }
       }
 
-      // Check mutation budgets (per-target and cluster-wide hourly limit)
-      const oneHourAgo = new Date(deps.now().getTime() - 60 * 60_000).toISOString();
-      const targetAttempts = deps.store.countRecentRemediations(oneHourAgo, canonicalTargetKey);
-      if (targetAttempts >= liveConfig.maxAttemptsPerEntity) {
-        throw new MonitoringConflictError(
-          `Per-entity remediation budget exceeded (${targetAttempts}/${liveConfig.maxAttemptsPerEntity} attempts in the last hour for ${canonicalTargetKey}).`,
-        );
-      }
-      const globalAttempts = deps.store.countRecentRemediations(oneHourAgo);
-      if (globalAttempts >= liveConfig.maxMutationsPerHour) {
-        throw new MonitoringConflictError(
-          `Cluster-wide hourly remediation budget exceeded (${globalAttempts}/${liveConfig.maxMutationsPerHour} mutations in the last hour).`,
-        );
-      }
+      // Reconcile canonical budget key and cluster lock key against live kube-system UID + live resource UID
+      // so two connectors pointing at the same cluster via different API server URL aliases share ONE budget & lock.
+      const reconciledTargetKey =
+        expectedClusterUid && plan.resourceUid
+          ? `k8s:${expectedClusterUid}:${plan.resourceKind.toLowerCase()}:${plan.resourceUid}`
+          : canonicalTargetKey;
+      const clusterLockKey = expectedClusterUid
+        ? `k8s-cluster:${expectedClusterUid}`
+        : (plan.clusterKey ?? plan.connectorId);
 
-      validated.push({ remediation, plan, liveResourceVersion, expectedClusterUid, readK8s, writeK8s });
+      validated.push({
+        remediation,
+        plan,
+        liveResourceVersion,
+        expectedClusterUid,
+        reconciledTargetKey,
+        clusterLockKey,
+        readK8s,
+        writeK8s,
+      });
     }
 
     if (deps.isCancelled?.(incident.id) || deps.signal?.aborted) {
       throw new Error('Playbook run was cancelled');
     }
 
-    // Re-check live authorization gates right before transitioning to remediating so any block while awaiting_approval cleanly rolls back approval state.
-    for (const { remediation, plan } of validated) {
-      assertDispatchAuthorized(plan, remediation, incident, deps);
+    // Re-check live authorization gates right before reserving budget & transitioning to remediating
+    // so any block while awaiting_approval cleanly rolls back approval state without consuming budget.
+    for (const { remediation, plan, expectedClusterUid } of validated) {
+      assertDispatchAuthorized(plan, remediation, incident, deps, expectedClusterUid);
     }
 
-    transitionIncident(incident, 'remediating', deps.now().toISOString());
-    persistIncident(incident, deps);
+    // Atomically reserve SQLite remediation budget for each validated operation BEFORE transitioning to remediating.
+    const reserveConfig = deps.store.getMonitoringConfig();
+    const reserveNow = deps.now();
+    const reserveNowIso = reserveNow.toISOString();
+    const oneHourAgo = new Date(reserveNow.getTime() - 60 * 60_000).toISOString();
+    const reservedOperationIds: string[] = [];
+    const releaseReservations = (outcome: 'skipped' | 'failed' = 'skipped'): void => {
+      for (const opId of reservedOperationIds) {
+        deps.store.updateRemediationLedgerOutcome(opId, outcome);
+      }
+      reservedOperationIds.length = 0;
+    };
 
-    for (const { remediation, plan, liveResourceVersion, expectedClusterUid, readK8s, writeK8s } of validated) {
+    for (const item of validated) {
+      const reservation = deps.store.reserveRemediationBudget(
+        {
+          id: crypto.randomUUID(),
+          timestamp: reserveNowIso,
+          canonicalTargetKey: item.reconciledTargetKey,
+          entityId: incident.entityId,
+          incidentId: incident.id,
+          operationId: item.plan.operationId,
+          action: item.remediation.action,
+          outcome: 'executing',
+        },
+        {
+          sinceIso: oneHourAgo,
+          maxAttemptsPerEntity: reserveConfig.maxAttemptsPerEntity,
+          maxMutationsPerHour: reserveConfig.maxMutationsPerHour,
+        },
+      );
+      if (!reservation.ok) {
+        releaseReservations('skipped');
+        if (reservation.reason === 'entity_limit') {
+          throw new MonitoringConflictError(
+            `Per-entity remediation budget exceeded (${reservation.count}/${reservation.limit} attempts in the last hour for ${item.reconciledTargetKey}).`,
+          );
+        }
+        throw new MonitoringConflictError(
+          `Cluster-wide hourly remediation budget exceeded (${reservation.count}/${reservation.limit} mutations in the last hour).`,
+        );
+      }
+      reservedOperationIds.push(item.plan.operationId);
+    }
+
+    const primaryReconciledKey = validated[0]?.reconciledTargetKey;
+    if (primaryReconciledKey && incident.canonicalTargetKey !== primaryReconciledKey) {
+      incident.canonicalTargetKey = primaryReconciledKey;
+    }
+
+    try {
+      transitionIncident(incident, 'remediating', deps.now().toISOString());
+      persistIncident(incident, deps);
+    } catch (error) {
+      releaseReservations('skipped');
+      throw error;
+    }
+
+    for (let idx = 0; idx < validated.length; idx++) {
+      const { remediation, plan, liveResourceVersion, expectedClusterUid, clusterLockKey, readK8s, writeK8s } =
+        validated[idx]!;
+      const remainingOpIds = validated.slice(idx).map((item) => item.plan.operationId);
+
       if (deps.isCancelled?.(incident.id) || deps.signal?.aborted) {
+        for (const opId of remainingOpIds) {
+          deps.store.updateRemediationLedgerOutcome(opId, 'skipped');
+        }
         remediation.status = 'skipped';
         remediation.result = 'Cancelled before Kubernetes PATCH was dispatched.';
         persistIncident(incident, deps);
@@ -3059,21 +3139,17 @@ async function executeRemediationsAndConclude(
       }
 
       const preDispatchConfig = deps.store.getMonitoringConfig();
-      const stepNow = deps.now().toISOString();
       // Durable intent BEFORE sending any K8s PATCH!
       remediation.status = 'executing';
       incident.attemptCount += 1;
-      persistIncident(incident, deps);
-      deps.store.recordRemediationAttempt({
-        id: crypto.randomUUID(),
-        timestamp: stepNow,
-        canonicalTargetKey,
-        entityId: incident.entityId,
-        incidentId: incident.id,
-        operationId: plan.operationId,
-        action: remediation.action,
-        outcome: 'executing',
-      });
+      try {
+        persistIncident(incident, deps);
+      } catch (error) {
+        for (const opId of remainingOpIds) {
+          deps.store.updateRemediationLedgerOutcome(opId, 'skipped');
+        }
+        throw error;
+      }
 
       let beforeDispatchHookInvoked = false;
       let patchDispatched = false;
@@ -3081,12 +3157,12 @@ async function executeRemediationsAndConclude(
 
       const beforeDispatch = () => {
         beforeDispatchHookInvoked = true;
-        assertDispatchAuthorized(plan, remediation, incident, deps);
+        assertDispatchAuthorized(plan, remediation, incident, deps, expectedClusterUid);
         patchDispatched = true;
       };
 
       const runDispatch = async () => {
-        assertDispatchAuthorized(plan, remediation, incident, deps);
+        assertDispatchAuthorized(plan, remediation, incident, deps, expectedClusterUid);
         enteredExecutePlanned = true;
         return executePlannedRemediation(
           remediation,
@@ -3107,7 +3183,7 @@ async function executeRemediationsAndConclude(
           remediation.action === 'k8s_cordon_node' || remediation.action === 'k8s_uncordon_node';
         const result =
           isClusterNodeAction && deps.withClusterLock
-            ? await deps.withClusterLock(plan.clusterKey ?? plan.connectorId, runDispatch)
+            ? await deps.withClusterLock(clusterLockKey, runDispatch)
             : await runDispatch();
 
         remediation.status = 'executed';
@@ -3149,6 +3225,9 @@ async function executeRemediationsAndConclude(
             : enteredExecutePlanned;
 
         if (isCancelled) {
+          for (const opId of validated.slice(idx + 1).map((item) => item.plan.operationId)) {
+            deps.store.updateRemediationLedgerOutcome(opId, 'skipped');
+          }
           const cancelNow = deps.now().toISOString();
           if (!wasPatchDispatched) {
             remediation.status = 'skipped';
@@ -3188,6 +3267,9 @@ async function executeRemediationsAndConclude(
 
         const errMsg = redactText(messageOf(error));
         if (!wasPatchDispatched && (error instanceof MonitoringConflictError || error instanceof MonitoringForbiddenError)) {
+          for (const opId of validated.slice(idx + 1).map((item) => item.plan.operationId)) {
+            deps.store.updateRemediationLedgerOutcome(opId, 'skipped');
+          }
           const blockNow = deps.now().toISOString();
           remediation.status = 'skipped';
           remediation.result = errMsg;
@@ -3209,6 +3291,9 @@ async function executeRemediationsAndConclude(
         }
 
         if (error instanceof KubernetesConflictError) {
+          for (const opId of validated.slice(idx + 1).map((item) => item.plan.operationId)) {
+            deps.store.updateRemediationLedgerOutcome(opId, 'skipped');
+          }
           const conflictNow = deps.now().toISOString();
           remediation.status = 'stale';
           remediation.result = errMsg;

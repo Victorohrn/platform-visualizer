@@ -1,4 +1,4 @@
-import type { Entity, Topology } from '../../shared/model.ts';
+import { layerOf, type Entity, type Topology } from '../../shared/model.ts';
 import {
   BUILTIN_PLAYBOOKS,
   STEP_ACTION_META,
@@ -19,13 +19,15 @@ import {
   type MonitoringConfig,
   type MonitoringConfigInput,
   type NormalizedPlaybookInput,
+  type ObservedEntityState,
   type Playbook,
   type PlaybookMode,
   type ScanResponse,
   type TriggerTroubleshootingInput,
 } from '../../shared/monitoring.ts';
 import { remediationAuthPolicyError, type ActorContext, type AuthConfig } from '../auth.ts';
-import { messageOf, type Config } from '../connectors/contract.ts';
+import { messageOf, type Config, type Snapshot } from '../connectors/contract.ts';
+import { normalizeAddress } from '../net.ts';
 import {
   IncidentConflictError,
   type FailureStreakEntry,
@@ -39,7 +41,9 @@ import {
   MonitoringNotFoundError,
   assessIncidentSeverity,
   computeCanonicalTargetKey,
+  computeClusterKey,
   defaultK8sClientFactory,
+  resolveK8sTarget,
   resumePlaybookAgent,
   runPlaybookAgent,
   type AgentDependencies,
@@ -74,6 +78,173 @@ export interface MonitorEngineOptions {
 const SYSTEM_ACTOR: ActorContext = { actor: 'system-monitor', role: 'admin', authMode: 'loopback', verifiedIdentity: true };
 const LOCAL_ACTOR: ActorContext = { actor: 'local-operator', role: 'admin', authMode: 'loopback', verifiedIdentity: true };
 const SHUTDOWN_DRAIN_MS = 10_000;
+export const MASS_OUTAGE_RECENCY_MS = 24 * 60 * 60_000;
+const RECOVERY_VERIFY_TIMEOUT_MS = 2_000;
+const RECOVERY_VERIFY_POLL_MS = 500;
+
+interface StoredSnapshotEntry {
+  connectorId: string;
+  snapshot: Snapshot;
+  stale?: boolean;
+}
+
+function extractClusterUidKeyFromSnapshots(
+  sourceIds: ReadonlySet<string>,
+  snapshots?: readonly StoredSnapshotEntry[],
+): string | undefined {
+  if (!snapshots || snapshots.length === 0) return undefined;
+  for (const entry of snapshots) {
+    if (!sourceIds.has(entry.connectorId)) continue;
+    for (const found of entry.snapshot.entities) {
+      if (found.kind !== 'cluster') continue;
+      const uidKey = found.keys?.find((key) => key.startsWith('k8s-cluster:') && key.length > 'k8s-cluster:'.length);
+      if (uidKey) return uidKey;
+    }
+  }
+  return undefined;
+}
+
+export function computeFailureScopeKey(
+  entity: Entity,
+  topology: Topology,
+  connectors: StoredConnector[],
+  snapshots?: readonly StoredSnapshotEntry[],
+): string {
+  const k8sConnectorIds = new Set(connectors.filter((c) => c.type === 'kubernetes').map((c) => c.id));
+  const k8sTarget = resolveK8sTarget(entity, topology);
+  const primary = k8sTarget?.entity ?? entity;
+  const entityK8sSources = new Set(
+    [...primary.sources, ...entity.sources].filter((id) => k8sConnectorIds.has(id)),
+  );
+
+  if (entityK8sSources.size > 0) {
+    const entitiesById = new Map(topology.entities.map((e) => [e.id, e]));
+    let clusterEntity: Entity | undefined;
+    for (const link of topology.links) {
+      if (link.from === primary.id && link.relation === 'part_of') {
+        const candidate = entitiesById.get(link.to);
+        if (candidate?.kind === 'cluster') {
+          clusterEntity = candidate;
+          break;
+        }
+      }
+      if (link.to === primary.id && link.relation === 'runs_on') {
+        const candidate = entitiesById.get(link.from);
+        if (candidate?.kind === 'cluster') {
+          clusterEntity = candidate;
+          break;
+        }
+      }
+    }
+    if (!clusterEntity) {
+      clusterEntity = topology.entities.find(
+        (e) => e.kind === 'cluster' && e.sources.some((s) => entityK8sSources.has(s)),
+      );
+    }
+
+    const clusterSources = new Set<string>([
+      ...entityK8sSources,
+      ...(clusterEntity?.sources ?? []),
+    ]);
+    const uidKey = extractClusterUidKeyFromSnapshots(clusterSources, snapshots);
+    if (uidKey) {
+      return uidKey;
+    }
+    return computeClusterKey(entity, k8sTarget, topology, connectors);
+  }
+
+  const primaryConnectorId =
+    entity.sources[0] ?? connectors.find((c) => entity.sources.includes(c.id))?.id;
+  if (primaryConnectorId) {
+    return `connector:${primaryConnectorId}`;
+  }
+  return `entity:${entity.id}`;
+}
+
+function isRecentFailure(
+  entityId: string,
+  nowMs: number,
+  streaks: Readonly<Record<string, FailureStreakEntry>>,
+  entityStates?: Readonly<Record<string, ObservedEntityState>>,
+): boolean {
+  const streakFirstDown = streaks[entityId]?.firstDownAt;
+  const stateEntry = entityStates?.[entityId];
+  const stateDownSince =
+    stateEntry && (stateEntry.status === 'down' || stateEntry.status === 'unknown')
+      ? stateEntry.lastChangedAt
+      : undefined;
+  const downSince = streakFirstDown ?? stateDownSince;
+  if (!downSince) return true;
+  const downSinceMs = Date.parse(downSince);
+  if (!Number.isFinite(downSinceMs)) return true;
+  return nowMs - downSinceMs <= MASS_OUTAGE_RECENCY_MS;
+}
+
+function findFailingSourceIds(
+  entity: Entity,
+  snapshotByConnectorId: ReadonlyMap<string, StoredSnapshotEntry>,
+): string[] {
+  const sep = entity.id.indexOf(':');
+  const rootConnectorId = sep > 0 ? entity.id.slice(0, sep) : undefined;
+  const rootLocalId = sep > 0 ? entity.id.slice(sep + 1) : undefined;
+  const rootFound =
+    rootConnectorId && rootLocalId
+      ? snapshotByConnectorId
+          .get(rootConnectorId)
+          ?.snapshot.entities.find((f) => f.id === rootLocalId)
+      : undefined;
+  const rootKeys = new Set(rootFound?.keys ?? []);
+  const entityAddresses = new Set(entity.addresses.map((addr) => normalizeAddress(addr)));
+  const entityLayer = layerOf(entity.kind);
+  const entityNameLower = entity.name.toLowerCase();
+  const entityGroup = entity.group ?? '';
+
+  const strictDownSources: string[] = [];
+  const failingSources: string[] = [];
+
+  for (const sourceId of entity.sources) {
+    const entry = snapshotByConnectorId.get(sourceId);
+    if (!entry || entry.stale) continue;
+    const matched = entry.snapshot.entities.filter((found) => {
+      if (`${sourceId}:${found.id}` === entity.id) return true;
+      if (rootKeys.size > 0 && found.keys?.some((k) => rootKeys.has(k))) return true;
+      if (
+        found.kind === entity.kind &&
+        found.name.toLowerCase() === entityNameLower &&
+        (found.group ?? '') === entityGroup
+      ) {
+        return true;
+      }
+      if (
+        entityAddresses.size > 0 &&
+        layerOf(found.kind) === entityLayer &&
+        found.addresses?.some((addr) => entityAddresses.has(normalizeAddress(addr)))
+      ) {
+        return true;
+      }
+      return false;
+    });
+    if (matched.length === 0) continue;
+
+    if (entity.status === 'down') {
+      if (matched.some((f) => f.status === 'down')) {
+        strictDownSources.push(sourceId);
+      }
+      if (matched.some((f) => f.status === 'down' || f.status === 'unknown')) {
+        failingSources.push(sourceId);
+      }
+    } else if (entity.status === 'unknown') {
+      if (matched.some((f) => f.status === 'unknown' || f.status === undefined)) {
+        failingSources.push(sourceId);
+      }
+    }
+  }
+
+  if (entity.status === 'down' && strictDownSources.length > 0) {
+    return strictDownSources;
+  }
+  return failingSources;
+}
 
 const KIND_PRIORITY: Record<string, number> = {
   server: 0,
@@ -211,6 +382,16 @@ export class MonitorEngine {
         affectedRemediations.length > 0 &&
         canTransitionIncident(incident.status, 'remediated_unverified')
       ) {
+        for (const rem of incident.plannedRemediations) {
+          if (rem.status === 'executing') {
+            rem.status = 'uncertain';
+            rem.result =
+              'Interrupted by server restart while PATCH was executing; verify cluster state before retrying.';
+            if (rem.executionPlan?.operationId) {
+              this.store.updateRemediationLedgerOutcome(rem.executionPlan.operationId, 'uncertain');
+            }
+          }
+        }
         const opIds = affectedRemediations
           .map((r) => r.executionPlan?.operationId)
           .filter((id): id is string => Boolean(id));
@@ -249,6 +430,7 @@ export class MonitorEngine {
       this.store.saveIncident(incident, incident.version);
       changed = true;
     }
+    this.store.markExecutingLedgerEntriesUncertain();
     if (changed) this.host.onChange();
   }
 
@@ -442,41 +624,45 @@ export class MonitorEngine {
 
     const targetKey = existing.canonicalTargetKey ?? `entity:${existing.entityId}`;
     return this.runSerialized(targetKey, async () => {
-      const fresh = this.store.getIncident(id);
-      if (!fresh) return undefined;
-      if (!isActiveIncidentStatus(fresh.status)) return fresh;
+      try {
+        const fresh = this.store.getIncident(id);
+        if (!fresh) return undefined;
+        if (!isActiveIncidentStatus(fresh.status)) return fresh;
 
-      const now = this.nowFn().toISOString();
-      for (const rem of fresh.plannedRemediations) {
-        if (rem.status === 'pending_approval' || rem.status === 'approved') {
-          rem.status = 'skipped';
-          rem.result = `Resolved manually by ${actor.actor}`;
+        const now = this.nowFn().toISOString();
+        for (const rem of fresh.plannedRemediations) {
+          if (rem.status === 'pending_approval' || rem.status === 'approved') {
+            rem.status = 'skipped';
+            rem.result = `Resolved manually by ${actor.actor}`;
+          }
         }
+        fresh.cancelled = true;
+        fresh.status = 'resolved';
+        fresh.resolvedBy = actor.actor;
+        fresh.updatedAt = now;
+        fresh.resolvedAt = now;
+        fresh.timeline.push({
+          id: crypto.randomUUID(),
+          timestamp: now,
+          phase: 'resolution',
+          status: 'ok',
+          title: 'Resolved by operator',
+          detail: `Incident was manually marked resolved by ${actor.actor}.`,
+        });
+        const saved = this.store.saveIncident(fresh, fresh.version);
+        this.recordAudit(
+          actor,
+          'monitoring.incident.resolve',
+          'incident',
+          id,
+          'succeeded',
+          `Resolved incident ${id} (${fresh.entityName})`,
+        );
+        this.host.onChange();
+        return saved;
+      } finally {
+        this.cancelledIncidents.delete(id);
       }
-      fresh.cancelled = true;
-      fresh.status = 'resolved';
-      fresh.resolvedBy = actor.actor;
-      fresh.updatedAt = now;
-      fresh.resolvedAt = now;
-      fresh.timeline.push({
-        id: crypto.randomUUID(),
-        timestamp: now,
-        phase: 'resolution',
-        status: 'ok',
-        title: 'Resolved by operator',
-        detail: `Incident was manually marked resolved by ${actor.actor}.`,
-      });
-      const saved = this.store.saveIncident(fresh, fresh.version);
-      this.recordAudit(
-        actor,
-        'monitoring.incident.resolve',
-        'incident',
-        id,
-        'succeeded',
-        `Resolved incident ${id} (${fresh.entityName})`,
-      );
-      this.host.onChange();
-      return saved;
     });
   }
 
@@ -499,19 +685,38 @@ export class MonitorEngine {
     }
 
     const nowDate = this.nowFn();
+    const nowMs = nowDate.getTime();
     const now = nowDate.toISOString();
     const connectors = this.host.connectors();
     const connectorById = new Map(connectors.map((c) => [c.id, c]));
     const connectorTypeById = new Map(connectors.map((c) => [c.id, c.type]));
+    const snapshots = this.store.snapshots();
+    const snapshotByConnectorId = new Map<string, StoredSnapshotEntry>(
+      snapshots.map((entry) => [entry.connectorId, entry]),
+    );
     const topology = this.host.topology();
 
     const entityObservation = (entity: Entity): { stamp: string; latestAt?: string } => {
-      const stamps = entity.sources
-        .map((id) => connectorById.get(id)?.lastSuccessAt)
-        .filter((s): s is string => Boolean(s))
-        .sort();
-      if (stamps.length === 0) return { stamp: 'unobserved' };
-      return { stamp: stamps.join('|'), latestAt: stamps[stamps.length - 1] };
+      let sourceIds = entity.sources;
+      if (entity.status === 'down' || entity.status === 'unknown') {
+        const failing = findFailingSourceIds(entity, snapshotByConnectorId);
+        if (failing.length > 0) {
+          sourceIds = failing;
+        }
+      }
+      const pairs = sourceIds
+        .map((id) => {
+          const ts = connectorById.get(id)?.lastSuccessAt;
+          return ts ? { id, ts } : undefined;
+        })
+        .filter((item): item is { id: string; ts: string } => Boolean(item));
+      if (pairs.length === 0) return { stamp: 'unobserved' };
+      const stamp = pairs
+        .map((item) => `${item.id}=${item.ts}`)
+        .sort()
+        .join('|');
+      const timestamps = pairs.map((item) => item.ts).sort();
+      return { stamp, latestAt: timestamps[timestamps.length - 1] };
     };
 
     const previous = this.store.getEntityStates();
@@ -525,12 +730,19 @@ export class MonitorEngine {
       if (entity.status === 'down' || entity.status === 'unknown') {
         const obs = entityObservation(entity);
         const prior = prevStreaks[entity.id];
+        const prevState = previous?.[entity.id];
+        const priorDownSince =
+          prior?.firstDownAt ??
+          (prevState && (prevState.status === 'down' || prevState.status === 'unknown')
+            ? (prevState.lastChangedAt ?? prevState.lastSeenAt)
+            : now);
         if (!prior) {
           nextStreaks[entity.id] = {
             count: 1,
             lastObservationAt: obs.stamp,
             incidentOpened: false,
             lastStatus: entity.status,
+            firstDownAt: priorDownSince,
           };
         } else if (obs.stamp !== prior.lastObservationAt) {
           nextStreaks[entity.id] = {
@@ -538,12 +750,14 @@ export class MonitorEngine {
             lastObservationAt: obs.stamp,
             incidentOpened: prior.incidentOpened,
             lastStatus: entity.status,
+            firstDownAt: priorDownSince,
           };
         } else {
-          // Re-scanning the exact same cached connector snapshot NEVER advances the debounce streak!
+          // Re-scanning the exact same failing connector snapshot NEVER advances the debounce streak!
           nextStreaks[entity.id] = {
             ...prior,
             lastStatus: entity.status,
+            firstDownAt: priorDownSince,
           };
         }
       }
@@ -554,6 +768,7 @@ export class MonitorEngine {
     const activeIncidents = this.store.listActiveIncidents();
     const updatedById = new Map<string, Incident>();
     const resolvedIds = new Set<string>();
+    const remediatedVerifyQueue: { incident: Incident; targetKey: string; entityName: string }[] = [];
     const activeByTargetKey = new Map<string, Incident>();
 
     for (const incident of activeIncidents) {
@@ -571,14 +786,15 @@ export class MonitorEngine {
         if (!entity || entity.status !== 'up') continue;
         if (!canTransitionIncident(incident.status, 'resolved')) continue;
 
-        // Never auto-resolve a remediated_unverified incident from a stale/cached connector snapshot.
+        // Never blindly auto-resolve remediated_unverified from partial topology 'up'; require live K8s verification.
         if (incident.status === 'remediated_unverified') {
           const obs = entityObservation(entity);
           const latestMs = obs.latestAt ? Date.parse(obs.latestAt) : Number.NaN;
           const updatedMs = Date.parse(incident.updatedAt);
-          if (!Number.isFinite(latestMs) || !Number.isFinite(updatedMs) || latestMs <= updatedMs) {
-            continue;
+          if (Number.isFinite(latestMs) && Number.isFinite(updatedMs) && latestMs > updatedMs) {
+            remediatedVerifyQueue.push({ incident, targetKey, entityName: entity.name });
           }
+          continue;
         }
 
         for (const rem of incident.plannedRemediations) {
@@ -623,21 +839,25 @@ export class MonitorEngine {
         (a, b) => entityPriority(a) - entityPriority(b) || a.id.localeCompare(b.id),
       );
 
-      // Count ALL currently failing canonical targets across the topology (not just newly opening ones!).
-      const allFailingTargets = new Set<string>();
-      for (const entity of sortedEntities) {
-        if (entity.status !== 'down' && entity.status !== 'unknown') continue;
-        const connectorTypes = next[entity.id]?.connectorTypes ?? [];
-        const targetKey = computeCanonicalTargetKey(entity, topology, connectors);
-        if (matchPlaybook(playbooks, entity, connectorTypes) || activeByTargetKey.has(targetKey)) {
-          allFailingTargets.add(targetKey);
-        }
-      }
+      // Group RECENT failing canonical targets by failure scope (cluster or connector) so unrelated connectors
+      // and long-down (>24h) entities never falsely trip another cluster's mass-outage breaker.
+      const { countsByScope } = this.collectFailingTargetsByScope(
+        sortedEntities,
+        topology,
+        connectors,
+        snapshots,
+        playbooks,
+        new Set(activeByTargetKey.keys()),
+        nextStreaks,
+        next,
+        nowMs,
+      );
 
       interface OpenCandidate {
         entity: Entity;
         playbook: Playbook;
         targetKey: string;
+        scopeKey: string;
         triggerReason: string;
         failureObservedAt: string;
         correlatedEntities: Entity[];
@@ -706,15 +926,17 @@ export class MonitorEngine {
         }
 
         const failureObservedAt = previous?.[entity.id]?.status === entity.status
-          ? (previous[entity.id]?.lastSeenAt ?? now)
+          ? (previous[entity.id]?.lastChangedAt ?? previous[entity.id]?.lastSeenAt ?? now)
           : now;
         const triggerReason =
           changeByEntity.get(entity.id)?.summary ?? `${entity.name} detected as ${entity.status}`;
+        const scopeKey = computeFailureScopeKey(entity, topology, connectors, snapshots);
 
         candidatesByTarget.set(targetKey, {
           entity,
           playbook,
           targetKey,
+          scopeKey,
           triggerReason,
           failureObservedAt,
           correlatedEntities: [],
@@ -722,20 +944,28 @@ export class MonitorEngine {
       }
 
       const candidates = [...candidatesByTarget.values()];
-      const massOutageTriggered = allFailingTargets.size >= config.massOutageThreshold;
-      if (massOutageTriggered && candidates.length > 0) {
-        this.recordAudit(
-          actor,
-          'monitoring.circuit_breaker.mass_outage',
-          'cluster',
-          'mass-outage',
-          'allowed',
-          `Mass outage circuit breaker tripped: ${allFailingTargets.size} targets failing across topology (threshold=${config.massOutageThreshold}); forcing dry_run diagnostic-only mode.`,
-          { failingTargets: allFailingTargets.size, threshold: config.massOutageThreshold },
-        );
-      }
+      const auditedMassOutageScopes = new Set<string>();
 
       for (const candidate of candidates) {
+        const scopeFailingCount = countsByScope.get(candidate.scopeKey)?.size ?? 0;
+        const massOutageTriggered = scopeFailingCount >= config.massOutageThreshold;
+        if (massOutageTriggered && !auditedMassOutageScopes.has(candidate.scopeKey)) {
+          auditedMassOutageScopes.add(candidate.scopeKey);
+          this.recordAudit(
+            actor,
+            'monitoring.circuit_breaker.mass_outage',
+            'cluster',
+            candidate.scopeKey,
+            'allowed',
+            `Mass outage circuit breaker tripped for scope ${candidate.scopeKey}: ${scopeFailingCount} recent targets failing (threshold=${config.massOutageThreshold}); forcing dry_run diagnostic-only mode.`,
+            {
+              scopeKey: candidate.scopeKey,
+              failingTargets: scopeFailingCount,
+              threshold: config.massOutageThreshold,
+            },
+          );
+        }
+
         const effectiveMode: PlaybookMode = massOutageTriggered ? 'dry_run' : candidate.playbook.mode;
         const incident = this.createIncident(
           candidate.entity,
@@ -759,7 +989,7 @@ export class MonitorEngine {
             phase: 'decision',
             status: 'warning',
             title: 'Mass outage circuit breaker active',
-            detail: `${allFailingTargets.size} targets are failing across topology (threshold ${config.massOutageThreshold}); suppressing automatic mutations in dry-run mode.`,
+            detail: `${scopeFailingCount} recent targets are failing in scope ${candidate.scopeKey} (threshold ${config.massOutageThreshold}); suppressing automatic mutations in dry-run mode.`,
           });
         }
         for (const symptom of candidate.correlatedEntities) {
@@ -813,7 +1043,23 @@ export class MonitorEngine {
       );
     }
 
-    const resolved = updated.filter((inc) => resolvedIds.has(inc.id));
+    const verifiedResolved: Incident[] = [];
+    if (remediatedVerifyQueue.length > 0) {
+      const results = await Promise.all(
+        remediatedVerifyQueue.map((item) =>
+          this.runSerialized(item.targetKey, () =>
+            this.verifyRemediatedUnverifiedIncident(item.incident.id, item.entityName),
+          ),
+        ),
+      );
+      for (const resolvedInc of results) {
+        if (resolvedInc) {
+          verifiedResolved.push(resolvedInc);
+        }
+      }
+    }
+
+    const resolved = [...updated.filter((inc) => resolvedIds.has(inc.id)), ...verifiedResolved];
     const opened = created;
 
     if (actor.actor !== SYSTEM_ACTOR.actor || opened.length > 0 || resolved.length > 0) {
@@ -891,14 +1137,19 @@ export class MonitorEngine {
     } else {
       const playbooks = this.listPlaybooks();
       const syntheticEntity: Entity = entity.status === 'up' ? { ...entity, status: 'down' } : entity;
-      playbook =
-        matchPlaybook(playbooks, syntheticEntity, connectorTypes) ??
-        this.getPlaybook('builtin-generic-outage-rca') ??
-        playbooks.find((p) => p.enabled);
+      const genericFallback = playbooks.find(
+        (p) =>
+          p.id === 'builtin-generic-outage-rca' &&
+          p.enabled &&
+          playbookMatchesTarget(p, entity, connectorTypes, { ignoreStatus: true }),
+      );
+      playbook = matchPlaybook(playbooks, syntheticEntity, connectorTypes) ?? genericFallback;
     }
 
     if (!playbook) {
-      throw new MonitoringInputError('No enabled troubleshooting playbooks are available.');
+      throw new MonitoringInputError(
+        `No enabled troubleshooting playbook matches target "${entity.name}" (kind: ${entity.kind}, group: ${entity.group ?? 'none'}).`,
+      );
     }
 
     let mode: PlaybookMode = input.mode ?? playbook.mode;
@@ -1121,6 +1372,10 @@ export class MonitorEngine {
         if (this.incidentAborts.get(existing.id) === runAbort) {
           this.incidentAborts.delete(existing.id);
         }
+        const current = this.store.getIncident(incidentId);
+        if (!current || !isActiveIncidentStatus(current.status)) {
+          this.cancelledIncidents.delete(incidentId);
+        }
       }
     });
   }
@@ -1182,21 +1437,39 @@ export class MonitorEngine {
     };
   }
 
-  private isMassOutageActive(_clusterKey?: string): boolean {
-    const config = this.store.getMonitoringConfig();
-    const topology = this.host.topology();
-    const connectors = this.host.connectors();
+  private collectFailingTargetsByScope(
+    entities: readonly Entity[],
+    topology: Topology,
+    connectors: StoredConnector[],
+    snapshots: readonly StoredSnapshotEntry[],
+    playbooks: readonly Playbook[],
+    activeTargetKeys: ReadonlySet<string>,
+    streaks: Readonly<Record<string, FailureStreakEntry>>,
+    entityStates: Readonly<Record<string, ObservedEntityState>> | undefined,
+    nowMs: number,
+  ): {
+    countsByScope: Map<string, Set<string>>;
+    aliasesByScope: Map<string, Set<string>>;
+  } {
     const connectorTypeById = new Map(connectors.map((c) => [c.id, c.type]));
-    const playbooks = this.listPlaybooks();
-    const activeTargetKeys = new Set(
-      this.store
-        .listActiveIncidents()
-        .map((incident) => incident.canonicalTargetKey ?? `entity:${incident.entityId}`),
-    );
+    const k8sConnectorIds = new Set(connectors.filter((c) => c.type === 'kubernetes').map((c) => c.id));
+    const countsByScope = new Map<string, Set<string>>();
+    const aliasesByScope = new Map<string, Set<string>>();
 
-    const allFailingTargets = new Set<string>();
-    for (const entity of topology.entities) {
+    const addAlias = (scopeKey: string, alias: string | undefined) => {
+      if (!alias) return;
+      let set = aliasesByScope.get(scopeKey);
+      if (!set) {
+        set = new Set();
+        aliasesByScope.set(scopeKey, set);
+      }
+      set.add(alias);
+    };
+
+    for (const entity of entities) {
       if (entity.status !== 'down' && entity.status !== 'unknown') continue;
+      if (!isRecentFailure(entity.id, nowMs, streaks, entityStates)) continue;
+
       const connectorTypes = [
         ...new Set(
           entity.sources
@@ -1205,11 +1478,234 @@ export class MonitorEngine {
         ),
       ];
       const targetKey = computeCanonicalTargetKey(entity, topology, connectors);
-      if (matchPlaybook(playbooks, entity, connectorTypes) || activeTargetKeys.has(targetKey)) {
-        allFailingTargets.add(targetKey);
+      if (!matchPlaybook(playbooks, entity, connectorTypes) && !activeTargetKeys.has(targetKey)) {
+        continue;
+      }
+
+      const scopeKey = computeFailureScopeKey(entity, topology, connectors, snapshots);
+      let targets = countsByScope.get(scopeKey);
+      if (!targets) {
+        targets = new Set();
+        countsByScope.set(scopeKey, targets);
+      }
+      targets.add(targetKey);
+
+      addAlias(scopeKey, scopeKey);
+      const k8sTarget = resolveK8sTarget(entity, topology);
+      const clusterKey = computeClusterKey(entity, k8sTarget, topology, connectors);
+      addAlias(scopeKey, clusterKey);
+      if (clusterKey.startsWith('api:')) {
+        addAlias(scopeKey, `k8s-server:${clusterKey.slice('api:'.length)}`);
+      }
+      for (const sourceId of entity.sources) {
+        if (k8sConnectorIds.has(sourceId)) {
+          addAlias(scopeKey, `conn:${sourceId}`);
+          addAlias(scopeKey, sourceId);
+        } else {
+          addAlias(scopeKey, `connector:${sourceId}`);
+        }
       }
     }
-    return allFailingTargets.size >= config.massOutageThreshold;
+
+    return { countsByScope, aliasesByScope };
+  }
+
+  private async verifyRemediatedUnverifiedIncident(
+    incidentId: string,
+    entityName: string,
+  ): Promise<Incident | undefined> {
+    if (this.stopped || this.abort.signal.aborted || this.cancelledIncidents.has(incidentId)) {
+      return undefined;
+    }
+    const fresh = this.store.getIncident(incidentId);
+    if (!fresh || fresh.status !== 'remediated_unverified' || fresh.cancelled) {
+      return undefined;
+    }
+    const config = this.store.getMonitoringConfig();
+    if (!config.autoResolveOnRecovery) return undefined;
+
+    const targetRem = [...fresh.plannedRemediations]
+      .reverse()
+      .find((r) => (r.status === 'executed' || r.status === 'uncertain') && r.executionPlan);
+    const plan = targetRem?.executionPlan;
+    if (!plan) {
+      return undefined;
+    }
+
+    const connector = this.host
+      .connectors()
+      .find((c) => c.id === plan.connectorId && c.type === 'kubernetes' && c.enabled);
+    if (!connector) {
+      return undefined;
+    }
+
+    const verifyTimeoutMs = Math.min(
+      RECOVERY_VERIFY_TIMEOUT_MS,
+      this.verifyOptions?.timeoutMs ?? RECOVERY_VERIFY_TIMEOUT_MS,
+    );
+    const verifyPollMs = Math.min(
+      RECOVERY_VERIFY_POLL_MS,
+      this.verifyOptions?.pollIntervalMs ?? RECOVERY_VERIFY_POLL_MS,
+    );
+    const verifySignal = AbortSignal.any([
+      this.abort.signal,
+      AbortSignal.timeout(Math.max(500, verifyTimeoutMs + 500)),
+    ]);
+
+    try {
+      const resolvedConfig = this.host.resolveConnectorConfig(connector);
+      const k8s = await this.k8sClientFactory(connector, resolvedConfig, verifySignal, 'read');
+
+      if (plan.clusterUid && k8s.getClusterIdentity) {
+        const identity = await k8s.getClusterIdentity(verifySignal);
+        if (identity.clusterUid && identity.clusterUid !== plan.clusterUid) {
+          return undefined;
+        }
+      }
+
+      let verifiedHealthy = false;
+      let summary = '';
+
+      if (plan.resourceKind === 'Node') {
+        const liveNode = await k8s.inspectNode(plan.resourceName, verifySignal);
+        if (liveNode.uid && liveNode.uid !== plan.resourceUid) {
+          return undefined;
+        }
+        if (plan.clusterUid && liveNode.clusterUid && liveNode.clusterUid !== plan.clusterUid) {
+          return undefined;
+        }
+        verifiedHealthy = liveNode.ready === true;
+        summary = liveNode.summary;
+      } else if (plan.namespace) {
+        const expectedGeneration =
+          targetRem.status === 'executed' && plan.expectedGeneration !== undefined
+            ? plan.expectedGeneration + 1
+            : plan.expectedGeneration;
+        const verification = await k8s.verifyWorkloadHealth(
+          plan.namespace,
+          plan.resourceName,
+          plan.resourceKind,
+          {
+            timeoutMs: verifyTimeoutMs,
+            pollIntervalMs: verifyPollMs,
+            expectedUid: plan.resourceUid,
+            ...(expectedGeneration !== undefined ? { expectedGeneration } : {}),
+            signal: verifySignal,
+          },
+        );
+        verifiedHealthy = verification.healthy === true;
+        summary = verification.summary;
+      }
+
+      if (!verifiedHealthy) {
+        return undefined;
+      }
+
+      const latest = this.store.getIncident(incidentId);
+      if (!latest || latest.status !== 'remediated_unverified' || latest.cancelled) {
+        return undefined;
+      }
+      if (!canTransitionIncident(latest.status, 'resolved')) {
+        return undefined;
+      }
+
+      const now = this.nowFn().toISOString();
+      latest.status = 'resolved';
+      latest.restored = true;
+      latest.recoveredAt = now;
+      latest.updatedAt = now;
+      latest.resolvedAt = now;
+      latest.timeline.push({
+        id: crypto.randomUUID(),
+        timestamp: now,
+        phase: 'verification',
+        status: 'ok',
+        title: 'Live recovery verified',
+        detail: summary || `${entityName} passed live Kubernetes health verification.`,
+      });
+      const saved = this.store.saveIncident(latest, latest.version);
+      this.recordAudit(
+        SYSTEM_ACTOR,
+        'monitoring.incident.auto_resolve',
+        'incident',
+        saved.id,
+        'succeeded',
+        `Auto-resolved remediated_unverified incident ${saved.id} (${entityName}) after live Kubernetes verification succeeded`,
+      );
+      this.host.onChange();
+      return saved;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private isMassOutageActive(scopeKey?: string, fallbackScopeKeys?: readonly string[]): boolean {
+    const config = this.store.getMonitoringConfig();
+    const topology = this.host.topology();
+    const connectors = this.host.connectors();
+    const snapshots = this.store.snapshots();
+    const playbooks = this.listPlaybooks();
+    const activeTargetKeys = new Set(
+      this.store
+        .listActiveIncidents()
+        .map((incident) => incident.canonicalTargetKey ?? `entity:${incident.entityId}`),
+    );
+    const streaks = this.store.getFailureStreakEntries();
+    const entityStates = this.store.getEntityStates();
+    const nowMs = this.nowFn().getTime();
+
+    const { countsByScope, aliasesByScope } = this.collectFailingTargetsByScope(
+      topology.entities,
+      topology,
+      connectors,
+      snapshots,
+      playbooks,
+      activeTargetKeys,
+      streaks,
+      entityStates,
+      nowMs,
+    );
+
+    if (!scopeKey) {
+      for (const targets of countsByScope.values()) {
+        if (targets.size >= config.massOutageThreshold) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    const checkKey = (candidateKey: string): boolean | undefined => {
+      if (countsByScope.has(candidateKey)) {
+        return countsByScope.get(candidateKey)!.size >= config.massOutageThreshold;
+      }
+      let matchedAny = false;
+      for (const [primaryScope, aliases] of aliasesByScope) {
+        if (aliases.has(candidateKey)) {
+          matchedAny = true;
+          if ((countsByScope.get(primaryScope)?.size ?? 0) >= config.massOutageThreshold) {
+            return true;
+          }
+        }
+      }
+      return matchedAny ? false : undefined;
+    };
+
+    const primaryResult = checkKey(scopeKey);
+    if (primaryResult !== undefined) {
+      return primaryResult;
+    }
+
+    if (fallbackScopeKeys) {
+      for (const fallback of fallbackScopeKeys) {
+        const result = checkKey(fallback);
+        if (result !== undefined) {
+          return result;
+        }
+      }
+    }
+
+    return false;
   }
 
   private agentDeps(signal: AbortSignal, actor: ActorContext): AgentDependencies {
@@ -1227,7 +1723,8 @@ export class MonitorEngine {
       },
       getPlaybook: (id) => this.getPlaybook(id),
       isCancelled: (id) => this.cancelledIncidents.has(id),
-      isMassOutageActive: (clusterKey) => this.isMassOutageActive(clusterKey),
+      isMassOutageActive: (scopeKey, fallbackScopeKeys) =>
+        this.isMassOutageActive(scopeKey, fallbackScopeKeys),
       withClusterLock: (clusterKey, fn) => this.withClusterLock(clusterKey, fn),
       triggerSync: this.host.triggerSync,
       now: this.nowFn,
@@ -1244,27 +1741,34 @@ export class MonitorEngine {
     actor: ActorContext,
     runAbort: AbortController,
   ): Promise<Incident> {
-    if (this.cancelledIncidents.has(incident.id) || runAbort.signal.aborted) {
-      return this.store.getIncident(incident.id) ?? incident;
-    }
-    // Reload fresh incident state AFTER acquiring target lock & concurrency slot.
-    const fresh = this.store.getIncident(incident.id);
-    if (!fresh || !isActiveIncidentStatus(fresh.status) || fresh.cancelled) {
-      return fresh ?? incident;
-    }
-
-    const signal = AbortSignal.any([this.abort.signal, runAbort.signal]);
     try {
-      return await runPlaybookAgent(fresh, playbook, this.agentDeps(signal, actor));
-    } catch (error) {
-      // If manually resolved / aborted or superseded by optimistic lock, never overwrite the newer incident state.
-      if (runAbort.signal.aborted || this.cancelledIncidents.has(fresh.id) || error instanceof IncidentConflictError) {
-        return this.store.getIncident(fresh.id) ?? fresh;
+      if (this.cancelledIncidents.has(incident.id) || runAbort.signal.aborted) {
+        return this.store.getIncident(incident.id) ?? incident;
       }
-      if (error instanceof MonitoringConflictError) {
+      // Reload fresh incident state AFTER acquiring target lock & concurrency slot.
+      const fresh = this.store.getIncident(incident.id);
+      if (!fresh || !isActiveIncidentStatus(fresh.status) || fresh.cancelled) {
+        return fresh ?? incident;
+      }
+
+      const signal = AbortSignal.any([this.abort.signal, runAbort.signal]);
+      try {
+        return await runPlaybookAgent(fresh, playbook, this.agentDeps(signal, actor));
+      } catch (error) {
+        // If manually resolved / aborted or superseded by optimistic lock, never overwrite the newer incident state.
+        if (runAbort.signal.aborted || this.cancelledIncidents.has(fresh.id) || error instanceof IncidentConflictError) {
+          return this.store.getIncident(fresh.id) ?? fresh;
+        }
+        if (error instanceof MonitoringConflictError) {
+          return this.failIncident(fresh, error);
+        }
         return this.failIncident(fresh, error);
       }
-      return this.failIncident(fresh, error);
+    } finally {
+      const current = this.store.getIncident(incident.id);
+      if (!current || !isActiveIncidentStatus(current.status)) {
+        this.cancelledIncidents.delete(incident.id);
+      }
     }
   }
 
