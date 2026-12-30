@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Monitor, Moon, RefreshCw, Sun } from 'lucide-react';
 import { indexLinks, simulateFailure, trace } from '../shared/analysis.ts';
 import type { Kind } from '../shared/model.ts';
+import { isActiveIncidentStatus } from '../shared/monitoring.ts';
 import { indexAccess } from './access-index.ts';
 import { AccessPage } from './AccessPage.tsx';
 import { AdvisorPage } from './AdvisorPage.tsx';
@@ -10,7 +11,8 @@ import { ConnectorsPage } from './ConnectorsPage.tsx';
 import { Filter } from './Filter.tsx';
 import { Inspector, type Question } from './Inspector.tsx';
 import { InfrastructureMap, type Highlight } from './Map.tsx';
-import { accessHash, advisorHash, mapHash, type AccessView } from './parts.tsx';
+import { MonitoringPage } from './MonitoringPage.tsx';
+import { accessHash, advisorHash, mapHash, monitorHash, type AccessView } from './parts.tsx';
 import { Search } from './Search.tsx';
 import { useTheme } from './theme.ts';
 import { Welcome } from './Welcome.tsx';
@@ -60,6 +62,7 @@ function ThemeSwitcher() {
 type Route =
   | { page: 'map'; id?: string }
   | { page: 'access'; view: AccessView; id?: string }
+  | { page: 'monitor'; id?: string }
   | { page: 'advisor' }
   | { page: 'connectors' };
 
@@ -67,6 +70,7 @@ function readRoute(): Route {
   const [page, ...rest] = location.hash.slice(1).split('/').map(decodeURIComponent);
   if (page === 'connectors') return { page };
   if (page === 'advisor') return { page };
+  if (page === 'monitor') return { page, id: rest[0] };
   if (page === 'access') return { page, view: rest[0] === 'resource' ? 'resource' : 'identity', id: rest[1] };
   return { page: 'map', id: rest[0] };
 }
@@ -135,6 +139,7 @@ export function App() {
   const close = useCallback(() => {
     if (route.page === 'map') select(undefined);
     else if (route.page === 'access' && route.id) location.hash = accessHash(route.view);
+    else if (route.page === 'monitor' && route.id) location.hash = monitorHash();
   }, [route, select]);
 
   useEffect(() => {
@@ -146,6 +151,10 @@ export function App() {
   }, [close]);
 
   const failing = platform?.connectors.filter((c) => c.enabled && c.state === 'error').length ?? 0;
+  const activeIncidents = platform?.incidents.filter((i) => isActiveIncidentStatus(i.status)).length ?? 0;
+  const selectedIncident = selected
+    ? platform?.incidents.find((i) => i.entityId === selected.id && isActiveIncidentStatus(i.status))
+    : undefined;
   const running = platform?.connectors.some((c) => c.state === 'running') ?? false;
 
   return (
@@ -158,6 +167,15 @@ export function App() {
         <nav aria-label="Pages">
           <a href="#map" aria-current={route.page === 'map' ? 'page' : undefined}>Map</a>
           <a href="#access" aria-current={route.page === 'access' ? 'page' : undefined}>Access</a>
+          <a href={monitorHash()} aria-current={route.page === 'monitor' ? 'page' : undefined}>
+            Monitor
+            {activeIncidents > 0 && (
+              <span className="badge" title={`${activeIncidents} active`}>
+                {activeIncidents}
+                <span className="visually-hidden"> active incidents</span>
+              </span>
+            )}
+          </a>
           <a href={advisorHash()} aria-current={route.page === 'advisor' ? 'page' : undefined}>Advisor</a>
           <a href="#connectors" aria-current={route.page === 'connectors' ? 'page' : undefined}>
             Connectors
@@ -182,6 +200,8 @@ export function App() {
         <main className="loading">{offline ? '' : 'Loading'}</main>
       ) : route.page === 'connectors' ? (
         <ConnectorsPage connectors={platform.connectors} />
+      ) : route.page === 'monitor' ? (
+        <MonitoringPage incidents={platform.incidents} entities={byId} connectors={platform.connectors} selectedId={route.id} />
       ) : route.page === 'advisor' ? (
         <AdvisorPage entities={byId} access={platform.access} connectors={platform.connectors} />
       ) : route.page === 'access' ? (
@@ -200,6 +220,7 @@ export function App() {
               highlight={highlight}
               connectors={platform.connectors}
               hasAccess={accessIndex!.resource.has(selected.id)}
+              activeIncident={selectedIncident}
               isolated={isolated}
               onIsolate={setIsolated}
               onQuestion={setQuestion}

@@ -8,6 +8,16 @@ import type {
   PlatformDetection,
 } from '../shared/advisor.ts';
 import type { ConnectorInfo, ConnectorSuggestion, ConnectorTypeInfo, Topology } from '../shared/model.ts';
+import type {
+  ApproveRemediationInput,
+  EntityChange,
+  Incident,
+  MonitoringConfig,
+  MonitoringConfigInput,
+  Playbook,
+  PlaybookInput,
+  TriggerTroubleshootingInput,
+} from '../shared/monitoring.ts';
 
 async function call<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   let response: Response;
@@ -28,6 +38,13 @@ export interface ConnectorDraft {
   config: Record<string, string | boolean>;
 }
 
+export interface MonitoringScanResult {
+  scanned: number;
+  changesDetected: number;
+  incidentsOpened: number;
+  incidentsResolved: number;
+}
+
 export const api = {
   types: () => call<ConnectorTypeInfo[]>('/connector-types'),
   suggestions: () => call<ConnectorSuggestion[]>('/suggestions'),
@@ -43,12 +60,35 @@ export const api = {
     analyze: (request: AnalyzeRequest) => call<AdvisorReport>('/advisor/analyze', 'POST', request),
     clearReport: () => call<void>('/advisor/report', 'DELETE'),
   },
+  monitoring: {
+    getConfig: () => call<MonitoringConfig>('/monitoring/config'),
+    saveConfig: (config: MonitoringConfigInput) => call<MonitoringConfig>('/monitoring/config', 'PUT', config),
+    getPlaybooks: () => call<Playbook[]>('/monitoring/playbooks'),
+    createPlaybook: (input: PlaybookInput) => call<Playbook>('/monitoring/playbooks', 'POST', input),
+    updatePlaybook: (id: string, input: PlaybookInput) => call<Playbook>(`/monitoring/playbooks/${encodeURIComponent(id)}`, 'PUT', input),
+    deletePlaybook: (id: string) => call<void>(`/monitoring/playbooks/${encodeURIComponent(id)}`, 'DELETE'),
+    getIncidents: () => call<Incident[]>('/monitoring/incidents'),
+    getIncident: (id: string) => call<Incident>(`/monitoring/incidents/${encodeURIComponent(id)}`),
+    troubleshoot: (input: TriggerTroubleshootingInput) => call<Incident>('/monitoring/troubleshoot', 'POST', input),
+    approveRemediation: (id: string, input: ApproveRemediationInput) => call<Incident>(`/monitoring/incidents/${encodeURIComponent(id)}/approve`, 'POST', input),
+    resolveIncident: (id: string) => call<Incident>(`/monitoring/incidents/${encodeURIComponent(id)}/resolve`, 'POST'),
+    deleteIncident: (id: string) => call<void>(`/monitoring/incidents/${encodeURIComponent(id)}`, 'DELETE'),
+    scan: () => call<MonitoringScanResult>('/monitoring/scan', 'POST'),
+    getChanges: (params?: { entityId?: string; limit?: number }) => {
+      const search = new URLSearchParams();
+      if (params?.entityId) search.set('entityId', params.entityId);
+      if (params?.limit !== undefined) search.set('limit', String(params.limit));
+      const query = search.toString();
+      return call<EntityChange[]>(`/monitoring/changes${query ? `?${query}` : ''}`);
+    },
+  },
 };
 
 export interface Platform {
   topology: Topology;
   access: Access;
   connectors: ConnectorInfo[];
+  incidents: Incident[];
 }
 
 const oldIfSame = <T,>(old: T | undefined, next: T): T => (old && JSON.stringify(old) === JSON.stringify(next) ? old : next);
@@ -58,8 +98,18 @@ export function usePlatform(): { platform: Platform | undefined; offline: boolea
   const [offline, setOffline] = useState(false);
 
   const load = useCallback(async () => {
-    const [topology, access, connectors] = await Promise.all([call<Topology>('/topology'), call<Access>('/access'), call<ConnectorInfo[]>('/connectors')]);
-    setPlatform((old) => ({ topology: oldIfSame(old?.topology, topology), access: oldIfSame(old?.access, access), connectors }));
+    const [topology, access, connectors, incidents] = await Promise.all([
+      call<Topology>('/topology'),
+      call<Access>('/access'),
+      call<ConnectorInfo[]>('/connectors'),
+      call<Incident[]>('/monitoring/incidents'),
+    ]);
+    setPlatform((old) => ({
+      topology: oldIfSame(old?.topology, topology),
+      access: oldIfSame(old?.access, access),
+      connectors,
+      incidents: oldIfSame(old?.incidents, incidents),
+    }));
     setOffline(false);
   }, []);
 

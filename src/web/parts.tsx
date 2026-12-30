@@ -6,6 +6,7 @@ export type AccessView = 'identity' | 'resource';
 
 export const mapHash = (id?: string) => `#map${id ? `/${encodeURIComponent(id)}` : ''}`;
 export const accessHash = (view: AccessView, id?: string) => `#access/${view}${id ? `/${encodeURIComponent(id)}` : ''}`;
+export const monitorHash = (id?: string) => `#monitor${id ? `/${encodeURIComponent(id)}` : ''}`;
 export const advisorHash = () => '#advisor';
 
 export function Section({ title, note, tone, children }: { title: ReactNode; note?: string; tone?: string; children: ReactNode }) {

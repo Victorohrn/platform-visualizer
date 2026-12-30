@@ -1,10 +1,12 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import type { GraphIndex, Impact } from '../shared/analysis.ts';
 import { KINDS, RELATIONS, type ConnectorInfo, type Entity, type Evidence, type Link, type Relation } from '../shared/model.ts';
+import type { Incident } from '../shared/monitoring.ts';
+import { api } from './api.ts';
 import { KIND_ICONS } from './icons.tsx';
 import type { Highlight } from './Map.tsx';
-import { accessHash, Fact, mapHash, Row, Section } from './parts.tsx';
+import { accessHash, Fact, mapHash, monitorHash, Row, Section } from './parts.tsx';
 
 export type Question = Highlight['question'];
 
@@ -25,19 +27,34 @@ interface Props {
   highlight: Highlight;
   connectors: ConnectorInfo[];
   hasAccess: boolean;
+  activeIncident?: Incident;
   isolated: boolean;
   onIsolate(isolated: boolean): void;
   onQuestion(question: Question): void;
   onClose(): void;
 }
 
-export function Inspector({ entity, entities, index, highlight, connectors, hasAccess, isolated, onIsolate, onQuestion, onClose }: Props) {
+export function Inspector({ entity, entities, index, highlight, connectors, hasAccess, activeIncident, isolated, onIsolate, onQuestion, onClose }: Props) {
   const Icon = KIND_ICONS[entity.kind];
   const panel = useRef<HTMLElement>(null);
+  const [troubleshooting, setTroubleshooting] = useState(false);
+  const [troubleshootError, setTroubleshootError] = useState<string>();
   useEffect(() => {
     if (panel.current) panel.current.scrollTop = 0;
   }, [highlight.question]);
   const sources = connectors.filter((c) => entity.sources.includes(c.id)).map((c) => c.name);
+
+  const troubleshoot = async () => {
+    setTroubleshooting(true);
+    setTroubleshootError(undefined);
+    try {
+      const incident = await api.monitoring.troubleshoot({ entityId: entity.id });
+      location.hash = monitorHash(incident.id);
+    } catch (e) {
+      setTroubleshootError((e as Error).message);
+      setTroubleshooting(false);
+    }
+  };
 
   return (
     <aside className="inspector" aria-label={`About ${entity.name}`} ref={panel}>
@@ -58,7 +75,24 @@ export function Inspector({ entity, entities, index, highlight, connectors, hasA
         <input className="toggle" type="checkbox" checked={isolated} onChange={(e) => onIsolate(e.target.checked)} />
         Hide everything else on the map
       </label>
-      {hasAccess && <p className="aside-link"><a href={accessHash('resource', entity.id)}>See who has access</a></p>}
+      <div className="aside-links">
+        {hasAccess && <p className="aside-link"><a href={accessHash('resource', entity.id)}>See who has access</a></p>}
+        <p className="aside-link">
+          {activeIncident ? (
+            <a href={monitorHash(activeIncident.id)}>View active incident</a>
+          ) : (
+            <button
+              type="button"
+              className="aside-action"
+              disabled={troubleshooting}
+              onClick={() => void troubleshoot()}
+            >
+              {troubleshooting ? 'Starting troubleshooting…' : 'Troubleshoot with agent'}
+            </button>
+          )}
+        </p>
+      </div>
+      {troubleshootError && <p className="error" role="alert">{troubleshootError}</p>}
 
       {highlight.question === 'links' ? (
         <>
