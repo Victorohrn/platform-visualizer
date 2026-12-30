@@ -2050,3 +2050,107 @@ test('GET /api/monitoring/audit?outcome= filters out denials and validates outco
     await proxyPlatform.stop();
   }
 });
+
+test('K8s event secrets are redacted before SQLite persistence and event free-text messages never reach outbound AI prompts', async () => {
+  enableRemediation({ sendTelemetryToAi: true, collectPodLogs: false });
+  makeAutonomousPlaybooks();
+
+  currentSnapshot = {
+    entities: [{ id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } }],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+
+  // No recent rollout diff so correlate_changes falls back to the K8s Warning event (testing changeCorrelation path too!)
+  currentInspection = makeWorkloadInspection({
+    currentRevision: 1,
+    previousRevision: undefined,
+    revisionDiff: undefined,
+    rolloutAt: undefined,
+    failingReasons: ['CrashLoopBackOff'],
+    pods: [
+      {
+        name: 'api-rs1-pod',
+        uid: 'pod-1',
+        phase: 'Running',
+        ready: false,
+        restarts: 4,
+        isCurrentRevision: true,
+        containers: [{ name: 'api', image: 'api:v1', ready: false, restartCount: 4, state: 'waiting', reason: 'CrashLoopBackOff' }],
+        failingReasons: ['CrashLoopBackOff'],
+      },
+    ],
+    summary: 'Deployment prod/api: 0/2 pods ready (CrashLoopBackOff)',
+  });
+
+  const sensitiveEventMsg =
+    'Container env {"name":"DB_PASSWORD","value":"topsecret-db-pw"} failed: customer=acme internal debug detail';
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async collectEvents() {
+      return [
+        {
+          type: 'Warning',
+          reason: 'BackOff',
+          message: sensitiveEventMsg,
+          count: 7,
+          involvedKind: 'Pod',
+          involvedName: 'api-rs1-pod',
+          timestamp: new Date(clockMs).toISOString(),
+        },
+      ];
+    },
+  };
+
+  platform.saveAdvisorConfig({ provider: 'openai', model: 'gpt-4.1', apiKey: 'test-key' });
+  aiResponder = () =>
+    Response.json({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              summary: 'API pods are restarting repeatedly.',
+              rootCause: 'CrashLoopBackOff detected on api-rs1-pod.',
+              preventiveActions: ['Review container startup health checks.'],
+            }),
+          },
+        },
+      ],
+    });
+
+  const entityId = platform.topology().entities[0]!.id;
+  const inc = await platform.triggerTroubleshooting({ entityId, mode: 'autonomous' });
+
+  // 1. SQLite persistence must NOT contain the raw secret from serialized JSON env pair
+  const persisted = store.getIncident(inc.id)!;
+  const serializedPersisted = JSON.stringify(persisted);
+  assert.ok(!serializedPersisted.includes('topsecret-db-pw'), 'secret inside serialized JSON env pair must be redacted before SQLite persistence');
+  assert.ok(serializedPersisted.includes('[REDACTED]'), 'persisted incident should retain redacted placeholder');
+
+  // 2. Outbound AI prompt must NEVER contain the secret OR arbitrary K8s event free-text
+  assert.equal(aiRequests.length, 1);
+  const rawBody = await aiRequests[0]!.text();
+  assert.ok(!rawBody.includes('topsecret-db-pw'), 'secret must never reach outbound AI prompt');
+  assert.ok(
+    !rawBody.includes('customer=acme internal debug detail'),
+    'arbitrary K8s event free-text must never appear anywhere in outbound AI prompt',
+  );
+
+  // 3. Structured event metadata IS preserved in outbound AI telemetry without a message field
+  const reqJson = JSON.parse(rawBody) as { messages?: { role: string; content: string }[] };
+  const userContent = reqJson.messages?.find((m) => m.role === 'user')?.content ?? '';
+  const userPayload = JSON.parse(userContent) as {
+    untrustedObservedTelemetry: {
+      redactedEvents: Record<string, unknown>[];
+    };
+  };
+  assert.equal(userPayload.untrustedObservedTelemetry.redactedEvents.length, 1);
+  const sentEvent = userPayload.untrustedObservedTelemetry.redactedEvents[0]!;
+  assert.equal(sentEvent.type, 'Warning');
+  assert.equal(sentEvent.reason, 'BackOff');
+  assert.equal(sentEvent.involvedKind, 'Pod');
+  assert.equal(sentEvent.involvedName, 'api-rs1-pod');
+  assert.equal(sentEvent.count, 7);
+  assert.equal('message' in sentEvent, false, 'redactedEvents must omit message field completely');
+});

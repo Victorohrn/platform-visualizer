@@ -1555,10 +1555,11 @@ function buildHeuristicRca(
 ): RcaReport {
   const now = nowDate.toISOString();
   const { category, confidence, rootCause, hypotheses } = classifyRootCause(state, incident, config, nowDate);
-  const changeCorrelation: ChangeCorrelation = state.changeCorrelation ?? {
+  const rawChangeCorrelation: ChangeCorrelation = state.changeCorrelation ?? {
     changeDetected: false,
     summary: 'No recent change correlation data was collected.',
   };
+  const changeCorrelation = redactRecord(rawChangeCorrelation) as ChangeCorrelation;
 
   let durationSeconds: number | undefined;
   if (incident.recoveredAt) {
@@ -1636,10 +1637,10 @@ function buildAdvisoryRcaPrompts(
       }
     : undefined;
 
+  // Send ONLY structured event metadata to AI — never arbitrary event free-text messages.
   const redactedEvents = state.events.slice(0, 8).map((e) => ({
     type: e.type,
     reason: e.reason,
-    message: redactText(e.message),
     count: e.count,
     involvedKind: e.involvedKind,
     involvedName: e.involvedName,
@@ -1655,7 +1656,33 @@ function buildAdvisoryRcaPrompts(
     (r) => `[${r.status}] ${r.action} on ${r.target}${r.result ? `: ${redactText(r.result)}` : ''}`,
   );
 
-  // Strict allowlist of safe fields — NEVER serialize raw un-allowlisted objects or raw pod logs into AI prompts.
+  // Strip arbitrary K8s event free-text from deterministic findings before outbound AI telemetry.
+  const aiChangeCorrelation: ChangeCorrelation =
+    heuristic.changeCorrelation.suspectedChange?.source === 'kubernetes_event'
+      ? {
+          changeDetected: heuristic.changeCorrelation.changeDetected,
+          summary: heuristic.changeCorrelation.summary.replace(
+            /(Kubernetes reported [^:\r\n]+):[\s\S]*$/,
+            '$1.',
+          ),
+          suspectedChange: {
+            source: 'kubernetes_event',
+            description: heuristic.changeCorrelation.suspectedChange.description.replace(
+              /^([^:\r\n]+):[\s\S]*$/,
+              '$1',
+            ),
+            ...(heuristic.changeCorrelation.suspectedChange.changedAt
+              ? { changedAt: heuristic.changeCorrelation.suspectedChange.changedAt }
+              : {}),
+          },
+        }
+      : heuristic.changeCorrelation;
+
+  const aiEvidence = heuristic.evidence
+    .filter((line) => !/^Pod .+ log excerpt:/i.test(line))
+    .map((line) => line.replace(/^(K8s Warning \[[^\]]+\] on [^:\r\n]+):[\s\S]*$/, '$1'));
+
+  // Strict allowlist of safe fields — NEVER serialize raw un-allowlisted objects, pod logs, or K8s event free-text into AI prompts.
   const sanitizedTelemetry = redactRecord({
     entityName: incident.entityName,
     entityKind: incident.entityKind,
@@ -1677,8 +1704,8 @@ function buildAdvisoryRcaPrompts(
       rootCauseCategory: heuristic.rootCauseCategory,
       confidence: heuristic.confidence,
       rootCause: heuristic.rootCause,
-      changeCorrelation: heuristic.changeCorrelation,
-      evidence: heuristic.evidence.filter((line) => !/^Pod .+ log excerpt:/i.test(line)),
+      changeCorrelation: aiChangeCorrelation,
+      evidence: aiEvidence,
       restorationActions: heuristic.restorationActions,
     },
     untrustedObservedTelemetry: sanitizedTelemetry,
@@ -1985,7 +2012,7 @@ async function runDiagnosticStep(
         involvedUids.add(state.nodeInspection.uid);
       }
 
-      const events = await k8s.collectEvents(
+      const rawEvents = await k8s.collectEvents(
         namespace,
         {
           involvedObjectName: objectName,
@@ -1994,6 +2021,10 @@ async function runDiagnosticStep(
         },
         deps.signal,
       );
+      const events = rawEvents.map((e) => ({
+        ...e,
+        message: redactText(e.message ?? ''),
+      }));
       state.events = events;
       const warnings = events.filter((e) => e.type === 'Warning');
       const preview = (warnings.length > 0 ? warnings : events)

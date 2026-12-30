@@ -257,3 +257,141 @@ test('redactRecord replaces entire sensitive-key values and structured env { nam
     { name: 'APP_ENV', value: 'production' },
   ]);
 });
+
+test('redactText redacts serialized JSON env pairs (normal, reversed, escaped, typed values) without altering non-sensitive pairs', () => {
+  const normal = 'event payload {"name":"DB_PASSWORD","value":"topsecret-db-pw"} end';
+  assert.equal(redactText(normal), 'event payload {"name":"DB_PASSWORD","value":"[REDACTED]"} end');
+
+  const reversed = '{"value":"topsecret-db-pw","name":"DB_PASSWORD"}';
+  assert.deepEqual(JSON.parse(redactText(reversed)), { value: '[REDACTED]', name: 'DB_PASSWORD' });
+
+  const withExtra = '{"id":1,"value":"s3cr3t","source":"inline","name":"API_TOKEN","extra":true}';
+  assert.deepEqual(JSON.parse(redactText(withExtra)), {
+    id: 1,
+    value: '[REDACTED]',
+    source: 'inline',
+    name: 'API_TOKEN',
+    extra: true,
+  });
+
+  const typed = JSON.stringify([
+    { name: 'USER_PIN', value: 9876 },
+    { name: 'SECRET_ENABLED', value: true },
+    { name: 'AUTH_TOKEN', value: null },
+    { name: 'APP_ENV', value: 'production' },
+  ]);
+  assert.deepEqual(JSON.parse(redactText(typed)), [
+    { name: 'USER_PIN', value: '[REDACTED]' },
+    { name: 'SECRET_ENABLED', value: '[REDACTED]' },
+    { name: 'AUTH_TOKEN', value: '[REDACTED]' },
+    { name: 'APP_ENV', value: 'production' },
+  ]);
+
+  // Neighboring objects must never cross-match name from one object with value from another.
+  const adjacent = '[{"name":"DB_PASSWORD"},{"name":"APP_ENV","value":"production"}]';
+  assert.equal(redactText(adjacent), adjacent);
+
+  // Backslash-escaped JSON env pairs in both key orders (including inside an outer JSON string).
+  const escapedForward = '{\\"name\\":\\"DB_PASSWORD\\",\\"value\\":\\"topsecret\\"}';
+  assert.equal(redactText(escapedForward), '{\\"name\\":\\"DB_PASSWORD\\",\\"value\\":\\"[REDACTED]\\"}');
+
+  const escapedReversed = '{\\"value\\":\\"topsecret\\",\\"name\\":\\"DB_PASSWORD\\"}';
+  assert.equal(redactText(escapedReversed), '{\\"value\\":\\"[REDACTED]\\",\\"name\\":\\"DB_PASSWORD\\"}');
+
+  const escapedNumeric = '{\\"name\\":\\"USER_PIN\\",\\"value\\":4321}';
+  assert.equal(redactText(escapedNumeric), '{\\"name\\":\\"USER_PIN\\",\\"value\\":\\"[REDACTED]\\"}');
+
+  const escapedSafe = '{\\"name\\":\\"APP_ENV\\",\\"value\\":\\"production\\"}';
+  assert.equal(redactText(escapedSafe), escapedSafe);
+
+  const outerJsonWithEscaped = JSON.stringify({
+    msg: 'env=[{"name":"DB_PASSWORD","value":"nested-secret"},{"name":"APP_ENV","value":"production"}]',
+  });
+  const redactedOuter = redactText(outerJsonWithEscaped);
+  const parsedOuter = JSON.parse(redactedOuter) as { msg: string };
+  assert.equal(
+    parsedOuter.msg,
+    'env=[{"name":"DB_PASSWORD","value":"[REDACTED]"},{"name":"APP_ENV","value":"production"}]',
+  );
+
+  // Idempotency across serialized env pairs
+  for (const sample of [normal, reversed, withExtra, typed, escapedForward, escapedReversed, escapedNumeric, outerJsonWithEscaped]) {
+    const once = redactText(sample);
+    assert.equal(redactText(once), once, `expected idempotency for: ${sample}`);
+  }
+});
+
+test('redactText redacts Fable P1 patterns (redis-cli, curl, *_PASS, GitLab/Stripe tokens, Azure AccountKey) idempotently', () => {
+  // redis-cli -a / --pass
+  assert.equal(redactText('redis-cli -h cache -a supersecret ping'), 'redis-cli -h cache -a [REDACTED] ping');
+  assert.equal(redactText('redis-cli -asupersecret ping'), 'redis-cli -a[REDACTED] ping');
+  assert.equal(redactText('redis-cli -a "my secret pw" ping'), 'redis-cli -a [REDACTED] ping');
+  assert.equal(redactText("redis-cli -a 'my secret pw' ping"), 'redis-cli -a [REDACTED] ping');
+  assert.equal(redactText('redis-cli --pass supersecret ping'), 'redis-cli --pass [REDACTED] ping');
+  assert.equal(redactText('redis-cli --pass=supersecret ping'), 'redis-cli --pass=[REDACTED] ping');
+
+  // curl -u / --user
+  assert.equal(redactText('curl -sS -u user:pass https://api.example.com'), 'curl -sS -u [REDACTED] https://api.example.com');
+  assert.equal(redactText('curl -uuser:pass https://api.example.com'), 'curl -u[REDACTED] https://api.example.com');
+  assert.equal(redactText('curl -u "user:my secret" https://api.example.com'), 'curl -u [REDACTED] https://api.example.com');
+  assert.equal(redactText('curl --user admin:secret https://api.example.com'), 'curl --user [REDACTED] https://api.example.com');
+  assert.equal(redactText('curl --user=admin:secret https://api.example.com'), 'curl --user=[REDACTED] https://api.example.com');
+  assert.equal(redactText("curl --user 'admin:my secret' https://api.example.com"), 'curl --user [REDACTED] https://api.example.com');
+
+  // *_PASS keys (without false positives on words like bypass / passed)
+  assert.equal(redactText('DB_PASS: "supersecret"'), 'DB_PASS: [REDACTED]');
+  assert.equal(redactText("REDIS_PASS='abc'"), 'REDIS_PASS=[REDACTED]');
+  assert.equal(redactText('DB_PASS=abc'), 'DB_PASS=[REDACTED]');
+  assert.equal(redactText('bypass=true passed=3'), 'bypass=true passed=3');
+  assert.equal(isSensitiveKey('DB_PASS'), true);
+  assert.equal(isSensitiveKey('bypass'), false);
+  assert.equal(isSensitiveKey('passed'), false);
+
+  // GitLab & Stripe vendor tokens
+  assert.equal(redactText('gitlab glpat-1234567890abcdef_xyz done'), 'gitlab [REDACTED_TOKEN] done');
+  assert.equal(redactText('runner glrt-1234567890abcdef-123 done'), 'runner [REDACTED_TOKEN] done');
+  assert.equal(redactText('deploy gldt-1234567890abcdef1234 done'), 'deploy [REDACTED_TOKEN] done');
+  assert.equal(redactText('stripe sk_live_1234567890abcdef1234 done'), 'stripe [REDACTED_TOKEN] done');
+  assert.equal(redactText('stripe sk_test_1234567890abcdef1234 done'), 'stripe [REDACTED_TOKEN] done');
+  assert.equal(redactText('stripe rk_live_1234567890abcdef1234 done'), 'stripe [REDACTED_TOKEN] done');
+  assert.equal(redactText('stripe rk_test_1234567890abcdef1234 done'), 'stripe [REDACTED_TOKEN] done');
+
+  // Azure storage AccountKey with base64 == padding
+  const azureConn =
+    'DefaultEndpointsProtocol=https;AccountName=foo;AccountKey=AbCd1234==;EndpointSuffix=core.windows.net';
+  const redactedAzure = redactText(azureConn);
+  assert.equal(
+    redactedAzure,
+    'DefaultEndpointsProtocol=https;AccountName=foo;AccountKey=[REDACTED];EndpointSuffix=core.windows.net',
+  );
+  assert.ok(!redactedAzure.includes('=='));
+
+  const quotedAzure = `AZURE_CONN="${azureConn}"`;
+  assert.equal(
+    redactText(quotedAzure),
+    'AZURE_CONN="DefaultEndpointsProtocol=https;AccountName=foo;AccountKey=[REDACTED];EndpointSuffix=core.windows.net"',
+  );
+
+  // Idempotency across all new Fable P1 patterns
+  const samples = [
+    'redis-cli -h cache -a supersecret ping',
+    'redis-cli -asupersecret ping',
+    'redis-cli -a "my secret pw" ping',
+    'redis-cli --pass=supersecret ping',
+    'curl -u user:pass https://api.example.com',
+    'curl -uuser:pass https://api.example.com',
+    'curl --user admin:secret https://api.example.com',
+    'curl --user=admin:secret https://api.example.com',
+    'DB_PASS: "supersecret"',
+    "REDIS_PASS='abc'",
+    'DB_PASS=abc',
+    'glpat-1234567890abcdef_xyz',
+    'sk_live_1234567890abcdef1234',
+    azureConn,
+    quotedAzure,
+  ];
+  for (const sample of samples) {
+    const once = redactText(sample);
+    assert.equal(redactText(once), once, `expected idempotency for: ${sample}`);
+  }
+});
