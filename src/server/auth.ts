@@ -1,10 +1,24 @@
+import { MONITORING_ROLES, hasMonitoringRole, type MonitoringRole } from '../shared/monitoring.ts';
+
 export type AuthConfig =
   | { mode: 'loopback' }
   | { mode: 'password'; password: string }
   | { mode: 'proxy'; userHeader?: string };
 
+export interface ActorContext {
+  actor: string;
+  role: MonitoringRole;
+  authMode: AuthConfig['mode'];
+}
+
+export interface HeaderLookup {
+  get(name: string): string | undefined;
+}
+
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const ROLE_SET = new Set<string>(MONITORING_ROLES);
+const ROLE_PRIORITY: readonly MonitoringRole[] = ['admin', 'approver', 'operator', 'viewer'];
 
 export function isLoopbackHost(host: string): boolean {
   return LOOPBACK_HOSTS.has(host);
@@ -68,4 +82,110 @@ export function parseAuthConfig(env: NodeJS.ProcessEnv, host: string): AuthConfi
   }
 
   return config;
+}
+
+function sanitizeActor(raw: string | undefined, fallback: string): string {
+  const cleaned = (raw ?? '').replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 100);
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+function extractBasicAuthUser(headerValue: string | undefined): string | undefined {
+  if (!headerValue) return undefined;
+  const match = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(headerValue.trim());
+  if (!match) return undefined;
+  try {
+    const decoded = Buffer.from(match[1]!, 'base64').toString('utf8');
+    const colonIndex = decoded.indexOf(':');
+    const username = colonIndex >= 0 ? decoded.slice(0, colonIndex) : decoded;
+    return username.trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseUserList(raw: string | undefined): Set<string> {
+  if (!raw) return new Set();
+  return new Set(
+    raw
+      .split(',')
+      .map((entry) => entry.trim().toLowerCase())
+      .filter(Boolean),
+  );
+}
+
+function resolveEnvRole(actor: string, env: NodeJS.ProcessEnv): { configured: boolean; role?: MonitoringRole } {
+  const lists: Record<MonitoringRole, Set<string>> = {
+    admin: parseUserList(env.MONITORING_ADMIN_USERS),
+    approver: parseUserList(env.MONITORING_APPROVER_USERS),
+    operator: parseUserList(env.MONITORING_OPERATOR_USERS),
+    viewer: parseUserList(env.MONITORING_VIEWER_USERS),
+  };
+  const configured = ROLE_PRIORITY.some((role) => lists[role].size > 0);
+  if (!configured) return { configured: false };
+  const normalized = actor.toLowerCase();
+  for (const role of ROLE_PRIORITY) {
+    if (lists[role].has(normalized)) return { configured: true, role };
+  }
+  return { configured: true };
+}
+
+function resolveProxyHeaderRole(
+  headers: HeaderLookup,
+  env: NodeJS.ProcessEnv,
+): { configured: boolean; role?: MonitoringRole } {
+  const rawHeaderName = env.AUTH_PROXY_ROLE_HEADER?.trim();
+  if (!rawHeaderName || !HEADER_NAME.test(rawHeaderName)) {
+    return { configured: false };
+  }
+  const value = headers.get(rawHeaderName.toLowerCase()) ?? headers.get(rawHeaderName);
+  if (!value) return { configured: true };
+  let best: MonitoringRole | undefined;
+  for (const token of value.split(/[\s,;]+/)) {
+    const normalized = token.trim().toLowerCase();
+    if (!ROLE_SET.has(normalized)) continue;
+    const candidate = normalized as MonitoringRole;
+    if (!best || hasMonitoringRole(candidate, best)) {
+      best = candidate;
+    }
+  }
+  return { configured: true, ...(best ? { role: best } : {}) };
+}
+
+function higherRole(a: MonitoringRole | undefined, b: MonitoringRole | undefined): MonitoringRole | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return hasMonitoringRole(a, b) ? a : b;
+}
+
+export function resolveActor(
+  auth: AuthConfig,
+  headers: HeaderLookup,
+  env: NodeJS.ProcessEnv = process.env,
+): ActorContext {
+  switch (auth.mode) {
+    case 'loopback':
+      return { actor: 'local-operator', role: 'admin', authMode: 'loopback' };
+    case 'password': {
+      const authHeader = headers.get('authorization') ?? headers.get('Authorization');
+      const actor = sanitizeActor(extractBasicAuthUser(authHeader), 'password-user');
+      const envRole = resolveEnvRole(actor, env);
+      const role: MonitoringRole = envRole.configured ? (envRole.role ?? 'viewer') : 'admin';
+      return { actor, role, authMode: 'password' };
+    }
+    case 'proxy': {
+      const rawUser = auth.userHeader ? headers.get(auth.userHeader) : undefined;
+      const actor = sanitizeActor(rawUser, 'proxy-user');
+      const headerRole = resolveProxyHeaderRole(headers, env);
+      const envRole = resolveEnvRole(actor, env);
+      const roleEnforcementEnabled = headerRole.configured || envRole.configured;
+      const role: MonitoringRole = roleEnforcementEnabled
+        ? (higherRole(headerRole.role, envRole.role) ?? 'viewer')
+        : 'admin';
+      return { actor, role, authMode: 'proxy' };
+    }
+    default: {
+      const _exhaustive: never = auth;
+      throw new Error(`Unsupported auth mode: ${String(_exhaustive)}`);
+    }
+  }
 }

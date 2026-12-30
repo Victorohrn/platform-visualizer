@@ -5,6 +5,30 @@ import { KIND_NAMES, type Entity, type Topology } from './model.ts';
 export const PLAYBOOK_MODES = ['autonomous', 'approval_required', 'dry_run'] as const;
 export type PlaybookMode = (typeof PLAYBOOK_MODES)[number];
 
+export const PLAYBOOK_MODE_RANK: Record<PlaybookMode, number> = {
+  dry_run: 0,
+  approval_required: 1,
+  autonomous: 2,
+};
+
+export function isModeEscalation(base: PlaybookMode, requested: PlaybookMode): boolean {
+  return PLAYBOOK_MODE_RANK[requested] > PLAYBOOK_MODE_RANK[base];
+}
+
+export const MONITORING_ROLES = ['viewer', 'operator', 'approver', 'admin'] as const;
+export type MonitoringRole = (typeof MONITORING_ROLES)[number];
+
+const MONITORING_ROLE_RANK: Record<MonitoringRole, number> = {
+  viewer: 0,
+  operator: 1,
+  approver: 2,
+  admin: 3,
+};
+
+export function hasMonitoringRole(actual: MonitoringRole, required: MonitoringRole): boolean {
+  return MONITORING_ROLE_RANK[actual] >= MONITORING_ROLE_RANK[required];
+}
+
 export const PLAYBOOK_STEP_ACTIONS = [
   'k8s_inspect_workload',
   'k8s_collect_events',
@@ -14,6 +38,7 @@ export const PLAYBOOK_STEP_ACTIONS = [
   'k8s_scale_replicas',
   'k8s_inspect_node',
   'k8s_cordon_node',
+  'k8s_uncordon_node',
   'k8s_verify_health',
   'topology_check_dependencies',
   'correlate_changes',
@@ -88,6 +113,13 @@ export const STEP_ACTION_META = {
     description: 'Mark an unhealthy Kubernetes node unschedulable so new pods are placed elsewhere.',
     connectors: ['kubernetes'],
   },
+  k8s_uncordon_node: {
+    label: 'Uncordon Kubernetes node',
+    phase: 'remediation',
+    mutating: true,
+    description: 'Mark a cordoned Kubernetes node schedulable again once health is restored.',
+    connectors: ['kubernetes'],
+  },
   k8s_verify_health: {
     label: 'Verify Kubernetes health',
     phase: 'verification',
@@ -124,6 +156,7 @@ export const INCIDENT_STATUSES = [
   'awaiting_approval',
   'remediating',
   'verifying',
+  'remediated_unverified',
   'resolved',
   'failed',
 ] as const;
@@ -133,8 +166,9 @@ export const INCIDENT_TRANSITIONS: Record<IncidentStatus, readonly IncidentStatu
   open: ['investigating', 'resolved', 'failed'],
   investigating: ['awaiting_approval', 'remediating', 'verifying', 'resolved', 'failed'],
   awaiting_approval: ['remediating', 'verifying', 'resolved', 'failed'],
-  remediating: ['verifying', 'awaiting_approval', 'resolved', 'failed'],
-  verifying: ['resolved', 'failed', 'awaiting_approval', 'remediating'],
+  remediating: ['verifying', 'remediated_unverified', 'awaiting_approval', 'resolved', 'failed'],
+  verifying: ['resolved', 'remediated_unverified', 'failed', 'awaiting_approval', 'remediating'],
+  remediated_unverified: ['resolved', 'investigating', 'failed'],
   resolved: [],
   failed: [],
 };
@@ -181,27 +215,101 @@ export type TriggerStatus = (typeof TRIGGER_STATUSES)[number];
 
 const ENTITY_STATUSES = ['up', 'down', 'unknown'] as const;
 
-const attributeValueSchema = z.union([z.string(), z.number(), z.boolean()]);
+const attributeValueSchema = z.union([z.string(), z.number().finite(), z.boolean()]);
 const attributesSchema = z.record(z.string(), attributeValueSchema);
 
-export const playbookStepSchema = z.object({
-  id: z.string().trim().min(1),
-  action: z.enum(PLAYBOOK_STEP_ACTIONS),
-  title: z.string().trim().min(1).max(200),
-  description: z.string().trim().max(1000).optional(),
-  continueOnError: z.boolean().default(true),
-  params: attributesSchema.optional(),
-});
+export function validateStepParams(
+  action: PlaybookStepAction,
+  params: Record<string, string | number | boolean> | undefined,
+): string[] {
+  if (!params) return [];
+  const errors: string[] = [];
+
+  for (const [key, value] of Object.entries(params)) {
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      errors.push(`Step parameter "${key}" must be a finite number`);
+    }
+  }
+
+  switch (action) {
+    case 'k8s_scale_replicas': {
+      if (params.replicas !== undefined) {
+        const value = params.replicas;
+        if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 1000) {
+          errors.push('k8s_scale_replicas params.replicas must be an integer between 1 and 1000');
+        }
+      }
+      break;
+    }
+    case 'k8s_rollback_deployment': {
+      if (params.targetRevision !== undefined) {
+        const value = params.targetRevision;
+        if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+          errors.push('k8s_rollback_deployment params.targetRevision must be an integer >= 1');
+        }
+      }
+      break;
+    }
+    case 'k8s_collect_logs': {
+      if (params.tailLines !== undefined) {
+        const value = params.tailLines;
+        if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 200) {
+          errors.push('k8s_collect_logs params.tailLines must be an integer between 1 and 200');
+        }
+      }
+      break;
+    }
+    case 'k8s_inspect_workload':
+    case 'k8s_collect_events':
+    case 'k8s_restart_workload':
+    case 'k8s_inspect_node':
+    case 'k8s_cordon_node':
+    case 'k8s_uncordon_node':
+    case 'k8s_verify_health':
+    case 'topology_check_dependencies':
+    case 'correlate_changes':
+    case 'generate_rca':
+      break;
+    default: {
+      const _exhaustive: never = action;
+      errors.push(`Unknown step action: ${String(_exhaustive)}`);
+    }
+  }
+
+  return errors;
+}
+
+function refineStepParams(
+  step: { action: PlaybookStepAction; params?: Record<string, string | number | boolean> },
+  ctx: z.RefinementCtx,
+): void {
+  for (const message of validateStepParams(step.action, step.params)) {
+    ctx.addIssue({ code: 'custom', path: ['params'], message });
+  }
+}
+
+export const playbookStepSchema = z
+  .object({
+    id: z.string().trim().min(1),
+    action: z.enum(PLAYBOOK_STEP_ACTIONS),
+    title: z.string().trim().min(1).max(200),
+    description: z.string().trim().max(1000).optional(),
+    continueOnError: z.boolean().default(true),
+    params: attributesSchema.optional(),
+  })
+  .superRefine(refineStepParams);
 export type PlaybookStep = z.infer<typeof playbookStepSchema>;
 
-const playbookStepInputSchema = z.strictObject({
-  id: z.string().trim().min(1).max(100).optional(),
-  action: z.enum(PLAYBOOK_STEP_ACTIONS),
-  title: z.string().trim().min(1, 'Specify a step title').max(200),
-  description: z.string().trim().max(1000).optional(),
-  continueOnError: z.boolean().default(true),
-  params: attributesSchema.optional(),
-});
+const playbookStepInputSchema = z
+  .strictObject({
+    id: z.string().trim().min(1).max(100).optional(),
+    action: z.enum(PLAYBOOK_STEP_ACTIONS),
+    title: z.string().trim().min(1, 'Specify a step title').max(200),
+    description: z.string().trim().max(1000).optional(),
+    continueOnError: z.boolean().default(true),
+    params: attributesSchema.optional(),
+  })
+  .superRefine(refineStepParams);
 
 export const playbookMatchSchema = z.object({
   connectorTypes: z.array(z.string().trim().min(1)).default([]),
@@ -442,8 +550,41 @@ export const timelineEntrySchema = z.object({
 });
 export type TimelineEntry = z.infer<typeof timelineEntrySchema>;
 
-export const REMEDIATION_STATUSES = ['pending_approval', 'approved', 'executed', 'skipped', 'failed'] as const;
+export const REMEDIATION_STATUSES = [
+  'pending_approval',
+  'approved',
+  'executing',
+  'executed',
+  'skipped',
+  'failed',
+  'expired',
+  'stale',
+] as const;
 export type RemediationStatus = (typeof REMEDIATION_STATUSES)[number];
+
+export const executionPlanSchema = z.object({
+  operationId: z.string().min(1),
+  clusterName: z.string().min(1),
+  connectorId: z.string().min(1),
+  namespace: z.string().optional(),
+  resourceKind: z.enum(['Deployment', 'StatefulSet', 'DaemonSet', 'Node']),
+  resourceName: z.string().min(1),
+  resourceUid: z.string().min(1),
+  expectedGeneration: z.number().int().nonnegative().optional(),
+  expectedResourceVersion: z.string().min(1),
+  currentRevision: z.number().int().positive().optional(),
+  targetRevision: z.number().int().positive().optional(),
+  targetReplicaSet: z.string().optional(),
+  currentTemplateHash: z.string().optional(),
+  targetTemplateHash: z.string().optional(),
+  restoredImages: z.array(z.string()).default([]),
+  diffSummary: z.array(z.string()).default([]),
+  capturedAt: z.string().min(1),
+  expiresAt: z.string().min(1),
+  playbookId: z.string().min(1),
+  playbookUpdatedAt: z.string().optional(),
+});
+export type ExecutionPlan = z.infer<typeof executionPlanSchema>;
 
 export const plannedRemediationSchema = z.object({
   stepId: z.string().min(1),
@@ -454,6 +595,7 @@ export const plannedRemediationSchema = z.object({
   params: attributesSchema.optional(),
   status: z.enum(REMEDIATION_STATUSES),
   result: z.string().optional(),
+  executionPlan: executionPlanSchema.optional(),
 });
 export type PlannedRemediation = z.infer<typeof plannedRemediationSchema>;
 
@@ -483,6 +625,14 @@ export type ChangeCorrelation = z.infer<typeof changeCorrelationSchema>;
 export const RCA_CONFIDENCE_LEVELS = ['high', 'medium', 'low'] as const;
 export type RcaConfidence = (typeof RCA_CONFIDENCE_LEVELS)[number];
 
+export const rcaHypothesisSchema = z.object({
+  category: z.enum(RCA_CATEGORIES),
+  summary: z.string().min(1),
+  confidence: z.enum(RCA_CONFIDENCE_LEVELS),
+  supportingEvidence: z.array(z.string()),
+});
+export type RcaHypothesis = z.infer<typeof rcaHypothesisSchema>;
+
 export const rcaReportSchema = z.object({
   summary: z.string().min(1),
   rootCauseCategory: z.enum(RCA_CATEGORIES),
@@ -495,9 +645,11 @@ export const rcaReportSchema = z.object({
     entityName: z.string(),
     downstreamDown: z.array(z.string()),
     downstreamAtRisk: z.array(z.string()),
+    observedDown: z.array(z.string()).optional(),
     durationSeconds: z.number().nonnegative().optional(),
   }),
   evidence: z.array(z.string()),
+  hypotheses: z.array(rcaHypothesisSchema).optional(),
   restorationActions: z.array(z.string()),
   preventiveActions: z.array(z.string()),
   generatedAt: z.string().min(1),
@@ -506,7 +658,10 @@ export type RcaReport = z.infer<typeof rcaReportSchema>;
 
 export const incidentSchema = z.object({
   id: z.string().min(1),
+  version: z.number().int().nonnegative().default(1),
   entityId: z.string().min(1),
+  canonicalTargetKey: z.string().optional(),
+  correlatedEntityIds: z.array(z.string()).default([]),
   entityName: z.string(),
   entityKind: z.enum(KIND_NAMES),
   group: z.string().optional(),
@@ -518,9 +673,17 @@ export const incidentSchema = z.object({
   status: z.enum(INCIDENT_STATUSES),
   severity: z.enum(SEVERITIES),
   triggerReason: z.string().min(1),
+  triggeredBy: z.string().optional(),
+  approvedBy: z.string().optional(),
+  resolvedBy: z.string().optional(),
+  attemptCount: z.number().int().nonnegative().default(0),
   openedAt: z.string().min(1),
   updatedAt: z.string().min(1),
   resolvedAt: z.string().optional(),
+  evidenceCapturedAt: z.string().optional(),
+  approvalExpiresAt: z.string().optional(),
+  failureObservedAt: z.string().optional(),
+  recoveredAt: z.string().optional(),
   restored: z.boolean(),
   timeline: z.array(timelineEntrySchema),
   plannedRemediations: z.array(plannedRemediationSchema),
@@ -529,25 +692,105 @@ export const incidentSchema = z.object({
 });
 export type Incident = z.infer<typeof incidentSchema>;
 
+const namespaceListSchema = z.array(z.string().trim().min(1).max(128)).max(200);
+
 export const monitoringConfigSchema = z.object({
-  enabled: z.boolean(),
-  cooldownMinutes: z.number().int().min(0).max(1440),
-  autoResolveOnRecovery: z.boolean(),
+  enabled: z.boolean().default(true),
+  remediationEnabled: z.boolean().default(false),
+  emergencyStop: z.boolean().default(false),
+  allowedNamespaces: namespaceListSchema.default([]),
+  deniedNamespaces: namespaceListSchema.default(['kube-system', 'kube-public', 'kube-node-lease']),
+  sendTelemetryToAi: z.boolean().default(false),
+  collectPodLogs: z.boolean().default(false),
+  cooldownMinutes: z.number().int().min(1).max(1440).default(15),
+  consecutiveFailuresBeforeOpen: z.number().int().min(1).max(10).default(2),
+  maxAttemptsPerEntity: z.number().int().min(1).max(10).default(3),
+  maxMutationsPerHour: z.number().int().min(1).max(100).default(10),
+  maxConcurrentRuns: z.number().int().min(1).max(20).default(4),
+  massOutageThreshold: z.number().int().min(2).max(100).default(5),
+  maxCordonedNodePercent: z.number().int().min(1).max(50).default(25),
+  rolloutRecencyWindowMinutes: z.number().int().min(5).max(1440).default(120),
+  approvalTtlMinutes: z.number().int().min(5).max(1440).default(60),
+  autoResolveOnRecovery: z.boolean().default(true),
 });
 export type MonitoringConfig = z.infer<typeof monitoringConfigSchema>;
 
 export const monitoringConfigInputSchema = z.strictObject({
   enabled: z.boolean(),
-  cooldownMinutes: z.number().int().min(0).max(1440),
+  remediationEnabled: z.boolean().optional(),
+  emergencyStop: z.boolean().optional(),
+  allowedNamespaces: namespaceListSchema.optional(),
+  deniedNamespaces: namespaceListSchema.optional(),
+  sendTelemetryToAi: z.boolean().optional(),
+  collectPodLogs: z.boolean().optional(),
+  cooldownMinutes: z.number().int().min(1).max(1440),
+  consecutiveFailuresBeforeOpen: z.number().int().min(1).max(10).optional(),
+  maxAttemptsPerEntity: z.number().int().min(1).max(10).optional(),
+  maxMutationsPerHour: z.number().int().min(1).max(100).optional(),
+  maxConcurrentRuns: z.number().int().min(1).max(20).optional(),
+  massOutageThreshold: z.number().int().min(2).max(100).optional(),
+  maxCordonedNodePercent: z.number().int().min(1).max(50).optional(),
+  rolloutRecencyWindowMinutes: z.number().int().min(5).max(1440).optional(),
+  approvalTtlMinutes: z.number().int().min(5).max(1440).optional(),
   autoResolveOnRecovery: z.boolean(),
 });
 export type MonitoringConfigInput = z.infer<typeof monitoringConfigInputSchema>;
 
-export const DEFAULT_MONITORING_CONFIG: MonitoringConfig = {
-  enabled: true,
-  cooldownMinutes: 15,
-  autoResolveOnRecovery: true,
-};
+export const DEFAULT_MONITORING_CONFIG: MonitoringConfig = monitoringConfigSchema.parse({});
+
+export function isNamespaceAllowed(
+  namespace: string,
+  config: Pick<MonitoringConfig, 'allowedNamespaces' | 'deniedNamespaces'>,
+): boolean {
+  const normalized = namespace.trim().toLowerCase();
+  if (!normalized) return false;
+  const allowed = config.allowedNamespaces.map((item) => item.trim().toLowerCase()).filter(Boolean);
+  if (allowed.length > 0) {
+    return allowed.includes(normalized);
+  }
+  const denied = config.deniedNamespaces.map((item) => item.trim().toLowerCase()).filter(Boolean);
+  return !denied.includes(normalized);
+}
+
+export const AUDIT_OUTCOMES = ['allowed', 'denied', 'succeeded', 'failed'] as const;
+export type AuditOutcome = (typeof AUDIT_OUTCOMES)[number];
+
+export const auditEventSchema = z.object({
+  id: z.string().min(1),
+  timestamp: z.string().min(1),
+  actor: z.string().min(1),
+  role: z.enum(MONITORING_ROLES),
+  action: z.string().min(1),
+  targetType: z.string().min(1),
+  targetId: z.string().min(1),
+  outcome: z.enum(AUDIT_OUTCOMES),
+  detail: z.string(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+});
+export type AuditEvent = z.infer<typeof auditEventSchema>;
+
+export const remediationLedgerEntrySchema = z.object({
+  id: z.string().min(1),
+  timestamp: z.string().min(1),
+  canonicalTargetKey: z.string().min(1),
+  entityId: z.string().min(1),
+  incidentId: z.string().min(1),
+  operationId: z.string().min(1),
+  action: z.enum(PLAYBOOK_STEP_ACTIONS),
+  outcome: z.enum(['executing', 'executed', 'failed', 'skipped', 'stale', 'expired']),
+});
+export type RemediationLedgerEntry = z.infer<typeof remediationLedgerEntrySchema>;
+
+export const scanResponseSchema = z.object({
+  scanned: z.number().int().nonnegative(),
+  changesDetected: z.number().int().nonnegative(),
+  incidentsOpened: z.number().int().nonnegative(),
+  incidentsResolved: z.number().int().nonnegative(),
+  changes: z.array(entityChangeSchema),
+  opened: z.array(incidentSchema),
+  resolved: z.array(incidentSchema),
+});
+export type ScanResponse = z.infer<typeof scanResponseSchema>;
 
 export const triggerTroubleshootingSchema = z.strictObject({
   entityId: z.string().trim().min(1, 'Specify an entity ID'),

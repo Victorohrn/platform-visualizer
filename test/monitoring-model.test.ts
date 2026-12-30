@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, test } from 'node:test';
-import { Store } from '../src/server/store.ts';
+import { IncidentConflictError, Store } from '../src/server/store.ts';
 import { type Entity, type Topology } from '../src/shared/model.ts';
 import {
   BUILTIN_PLAYBOOKS,
@@ -13,19 +14,28 @@ import {
   PLAYBOOK_STEP_ACTIONS,
   RCA_CATEGORIES,
   RCA_CATEGORY_LABELS,
+  REMEDIATION_STATUSES,
   STEP_ACTION_META,
   approveRemediationSchema,
+  auditEventSchema,
   canTransitionIncident,
   diffTopologyStates,
   entityChangeSchema,
+  executionPlanSchema,
+  hasMonitoringRole,
   incidentSchema,
   isActiveIncidentStatus,
+  isModeEscalation,
+  isNamespaceAllowed,
   matchPlaybook,
   mergePlaybooks,
   monitoringConfigInputSchema,
   playbookInputSchema,
   playbookSchema,
+  remediationLedgerEntrySchema,
+  scanResponseSchema,
   triggerTroubleshootingSchema,
+  validateStepParams,
   type EntityChange,
   type Incident,
   type Playbook,
@@ -49,7 +59,9 @@ function makeEntity(overrides: Partial<Entity> = {}): Entity {
 function makeIncident(overrides: Partial<Incident> = {}): Incident {
   return {
     id: 'inc-1',
+    version: 1,
     entityId: 'k8s:workload:prod/api',
+    correlatedEntityIds: [],
     entityName: 'api',
     entityKind: 'workload',
     group: 'prod',
@@ -61,6 +73,7 @@ function makeIncident(overrides: Partial<Incident> = {}): Incident {
     status: 'investigating',
     severity: 'high',
     triggerReason: 'Entity transitioned from up to down',
+    attemptCount: 0,
     openedAt: '2026-01-01T10:00:00.000Z',
     updatedAt: '2026-01-01T10:01:00.000Z',
     restored: false,
@@ -158,8 +171,14 @@ test('built-in playbooks and metadata registries are valid and complete', () => 
   assert.equal(STEP_ACTION_META.k8s_restart_workload.mutating, true);
   assert.equal(STEP_ACTION_META.k8s_scale_replicas.mutating, true);
   assert.equal(STEP_ACTION_META.k8s_cordon_node.mutating, true);
+  assert.equal(STEP_ACTION_META.k8s_uncordon_node.mutating, true);
+  assert.equal(STEP_ACTION_META.k8s_uncordon_node.phase, 'remediation');
+  assert.deepEqual(STEP_ACTION_META.k8s_uncordon_node.connectors, ['kubernetes']);
   assert.equal(STEP_ACTION_META.k8s_inspect_workload.mutating, false);
   assert.equal(STEP_ACTION_META.generate_rca.mutating, false);
+  assert.ok(REMEDIATION_STATUSES.includes('executing'));
+  assert.ok(REMEDIATION_STATUSES.includes('expired'));
+  assert.ok(REMEDIATION_STATUSES.includes('stale'));
 
   for (const category of RCA_CATEGORIES) {
     assert.ok(RCA_CATEGORY_LABELS[category].length > 0);
@@ -442,12 +461,15 @@ afterEach(() => {
 
 test('Store persists monitoring config, playbooks, incidents, entity states, and pruned entity changes', () => {
   assert.deepEqual(store.getMonitoringConfig(), DEFAULT_MONITORING_CONFIG);
-  store.saveMonitoringConfig({ enabled: false, cooldownMinutes: 30, autoResolveOnRecovery: false });
-  assert.deepEqual(store.getMonitoringConfig(), {
+  const updatedConfig = {
+    ...DEFAULT_MONITORING_CONFIG,
     enabled: false,
     cooldownMinutes: 30,
     autoResolveOnRecovery: false,
-  });
+    remediationEnabled: true,
+  };
+  store.saveMonitoringConfig(updatedConfig);
+  assert.deepEqual(store.getMonitoringConfig(), updatedConfig);
 
   const customPlaybook: Playbook = {
     id: 'custom-1',
@@ -544,4 +566,263 @@ test('Store persists monitoring config, playbooks, incidents, entity states, and
     onlyEven.map((c) => c.id),
     ['chg-4'],
   );
+});
+
+test('step parameter validation rejects invalid numeric and type values', () => {
+  assert.deepEqual(validateStepParams('k8s_scale_replicas', { replicas: 3 }), []);
+  assert.ok(validateStepParams('k8s_scale_replicas', { replicas: 0 }).length > 0);
+  assert.ok(validateStepParams('k8s_scale_replicas', { replicas: 1001 }).length > 0);
+  assert.ok(validateStepParams('k8s_scale_replicas', { replicas: 2.5 }).length > 0);
+  assert.ok(validateStepParams('k8s_scale_replicas', { replicas: Number.NaN }).length > 0);
+  assert.ok(validateStepParams('k8s_scale_replicas', { replicas: '3' }).length > 0);
+
+  assert.deepEqual(validateStepParams('k8s_rollback_deployment', { targetRevision: 2 }), []);
+  assert.ok(validateStepParams('k8s_rollback_deployment', { targetRevision: 0 }).length > 0);
+  assert.ok(validateStepParams('k8s_rollback_deployment', { targetRevision: 1.5 }).length > 0);
+
+  assert.deepEqual(validateStepParams('k8s_collect_logs', { tailLines: 50 }), []);
+  assert.ok(validateStepParams('k8s_collect_logs', { tailLines: 0 }).length > 0);
+  assert.ok(validateStepParams('k8s_collect_logs', { tailLines: 201 }).length > 0);
+
+  for (const badParams of [{ replicas: 0 }, { replicas: 10000 }, { replicas: Number.NaN }, { replicas: '5' }]) {
+    assert.throws(() =>
+      playbookInputSchema.parse({
+        name: 'Bad scale',
+        mode: 'dry_run',
+        match: { triggerStatus: ['down'] },
+        steps: [{ action: 'k8s_scale_replicas', title: 'Scale', params: badParams }],
+      }),
+    );
+  }
+
+  assert.throws(() =>
+    monitoringConfigInputSchema.parse({
+      enabled: true,
+      cooldownMinutes: 0,
+      autoResolveOnRecovery: true,
+    }),
+  );
+});
+
+test('mode escalation, namespace policy, roles, remediated_unverified, and enterprise schemas', () => {
+  assert.equal(isModeEscalation('dry_run', 'approval_required'), true);
+  assert.equal(isModeEscalation('dry_run', 'autonomous'), true);
+  assert.equal(isModeEscalation('approval_required', 'autonomous'), true);
+  assert.equal(isModeEscalation('approval_required', 'dry_run'), false);
+  assert.equal(isModeEscalation('autonomous', 'autonomous'), false);
+
+  assert.equal(isNamespaceAllowed('prod', DEFAULT_MONITORING_CONFIG), true);
+  assert.equal(isNamespaceAllowed('kube-system', DEFAULT_MONITORING_CONFIG), false);
+  assert.equal(isNamespaceAllowed('kube-public', DEFAULT_MONITORING_CONFIG), false);
+  assert.equal(isNamespaceAllowed('kube-node-lease', DEFAULT_MONITORING_CONFIG), false);
+  assert.equal(
+    isNamespaceAllowed('staging', { allowedNamespaces: ['prod'], deniedNamespaces: ['kube-system'] }),
+    false,
+  );
+  assert.equal(
+    isNamespaceAllowed('prod', { allowedNamespaces: ['prod'], deniedNamespaces: ['kube-system'] }),
+    true,
+  );
+  assert.equal(
+    isNamespaceAllowed('kube-system', { allowedNamespaces: ['kube-system'], deniedNamespaces: ['kube-system'] }),
+    true,
+  );
+
+  assert.equal(hasMonitoringRole('admin', 'approver'), true);
+  assert.equal(hasMonitoringRole('approver', 'operator'), true);
+  assert.equal(hasMonitoringRole('operator', 'approver'), false);
+  assert.equal(hasMonitoringRole('viewer', 'operator'), false);
+
+  assert.equal(canTransitionIncident('verifying', 'remediated_unverified'), true);
+  assert.equal(canTransitionIncident('remediating', 'remediated_unverified'), true);
+  assert.equal(canTransitionIncident('remediated_unverified', 'resolved'), true);
+  assert.equal(canTransitionIncident('remediated_unverified', 'investigating'), true);
+  assert.equal(canTransitionIncident('remediated_unverified', 'failed'), true);
+  assert.equal(isActiveIncidentStatus('remediated_unverified'), true);
+
+  const plan = executionPlanSchema.parse({
+    operationId: 'op-1',
+    clusterName: 'prod-eu',
+    connectorId: 'k8s-1',
+    namespace: 'prod',
+    resourceKind: 'Deployment',
+    resourceName: 'api',
+    resourceUid: 'uid-123',
+    expectedGeneration: 5,
+    expectedResourceVersion: '42',
+    currentRevision: 4,
+    targetRevision: 3,
+    capturedAt: '2026-01-01T10:00:00.000Z',
+    expiresAt: '2026-01-01T11:00:00.000Z',
+    playbookId: 'builtin-k8s-workload-recovery',
+  });
+  assert.deepEqual(plan.restoredImages, []);
+  assert.deepEqual(plan.diffSummary, []);
+
+  const scan = scanResponseSchema.parse({
+    scanned: 10,
+    changesDetected: 0,
+    incidentsOpened: 0,
+    incidentsResolved: 0,
+    changes: [],
+    opened: [],
+    resolved: [],
+  });
+  assert.equal(scan.scanned, 10);
+});
+
+test('Store enforces optimistic concurrency, quarantines corrupt rows, commits atomically, and persists audit/ledger', () => {
+  const inc = makeIncident({
+    id: 'inc-ver',
+    version: 1,
+    canonicalTargetKey: 'k8s-1:prod:Deployment:api',
+  });
+  store.saveIncident(inc);
+  assert.equal(store.getActiveIncidentByTargetKey('k8s-1:prod:Deployment:api')?.id, 'inc-ver');
+
+  const updated = store.saveIncident({ ...inc, status: 'awaiting_approval', updatedAt: '2026-01-01T10:02:00.000Z' }, 1);
+  assert.equal(updated.version, 2);
+  assert.equal(store.getIncident('inc-ver')?.version, 2);
+
+  assert.throws(
+    () => store.saveIncident({ ...inc, status: 'failed' }, 1),
+    IncidentConflictError,
+  );
+
+  // Corrupt-row quarantine: corrupt DB rows must be skipped with warning, never crash reads.
+  const rawDb = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    const versionRow = rawDb.prepare('PRAGMA user_version').get() as { user_version: number };
+    assert.equal(versionRow.user_version, 2);
+    rawDb
+      .prepare(
+        "INSERT INTO incidents (id, entity_id, status, opened_at, updated_at, version, incident) VALUES ('inc-corrupt-json', 'e1', 'open', '2026-01-01T10:00:00Z', '2026-01-01T10:03:00Z', 1, '{not-json')",
+      )
+      .run();
+    rawDb
+      .prepare(
+        "INSERT INTO incidents (id, entity_id, status, opened_at, updated_at, version, incident) VALUES ('inc-corrupt-schema', 'e1', 'open', '2026-01-01T10:00:00Z', '2026-01-01T10:04:00Z', 1, '{\"id\":\"inc-corrupt-schema\"}')",
+      )
+      .run();
+  } finally {
+    rawDb.close();
+  }
+
+  const listed = store.listIncidents(50);
+  assert.deepEqual(listed.map((i) => i.id), ['inc-ver']);
+  const active = store.listActiveIncidents();
+  assert.deepEqual(active.map((i) => i.id), ['inc-ver']);
+
+  // Atomic commitTopologyObservation
+  const seeded = diffTopologyStates(
+    undefined,
+    { entities: [makeEntity({ id: 'e-atomic', status: 'down' })], links: [] },
+    new Map([['k8s-1', 'kubernetes']]),
+    '2026-01-01T10:00:00.000Z',
+  );
+  const change: EntityChange = {
+    id: 'chg-atomic',
+    timestamp: '2026-01-01T10:00:00.000Z',
+    entityId: 'e-atomic',
+    entityName: 'api',
+    entityKind: 'workload',
+    connectorTypes: ['kubernetes'],
+    changeType: 'status_changed',
+    summary: 'api down',
+  };
+  store.commitTopologyObservation(seeded.next, [change], { 'e-atomic': 2 });
+  assert.deepEqual(store.getEntityStates(), seeded.next);
+  assert.deepEqual(store.getFailureStreaks(), { 'e-atomic': 2 });
+  assert.deepEqual(store.listEntityChanges({ entityId: 'e-atomic' }).map((c) => c.id), ['chg-atomic']);
+
+  // Audit log (append-only)
+  const auditEvent = auditEventSchema.parse({
+    id: 'aud-1',
+    timestamp: '2026-01-01T10:05:00.000Z',
+    actor: 'alice',
+    role: 'approver',
+    action: 'approve_remediation',
+    targetType: 'incident',
+    targetId: 'inc-ver',
+    outcome: 'allowed',
+    detail: 'Approved rollback',
+    metadata: { revision: 3 },
+  });
+  store.appendAuditEvent(auditEvent);
+  assert.deepEqual(store.listAuditEvents(10), [auditEvent]);
+  assert.equal('deleteAuditEvent' in store, false);
+
+  // Remediation ledger
+  const entry1 = remediationLedgerEntrySchema.parse({
+    id: 'rem-1',
+    timestamp: '2026-01-01T10:00:00.000Z',
+    canonicalTargetKey: 'k8s-1:prod:Deployment:api',
+    entityId: 'e1',
+    incidentId: 'inc-ver',
+    operationId: 'op-1',
+    action: 'k8s_rollback_deployment',
+    outcome: 'executed',
+  });
+  const entry2 = remediationLedgerEntrySchema.parse({
+    id: 'rem-2',
+    timestamp: '2026-01-01T10:30:00.000Z',
+    canonicalTargetKey: 'k8s-1:prod:Deployment:api',
+    entityId: 'e1',
+    incidentId: 'inc-ver',
+    operationId: 'op-2',
+    action: 'k8s_restart_workload',
+    outcome: 'skipped',
+  });
+  const entry3 = remediationLedgerEntrySchema.parse({
+    id: 'rem-3',
+    timestamp: '2026-01-01T10:45:00.000Z',
+    canonicalTargetKey: 'k8s-1:prod:Deployment:worker',
+    entityId: 'e2',
+    incidentId: 'inc-other',
+    operationId: 'op-3',
+    action: 'k8s_restart_workload',
+    outcome: 'failed',
+  });
+  store.recordRemediationAttempt(entry1);
+  store.recordRemediationAttempt(entry2);
+  store.recordRemediationAttempt(entry3);
+
+  assert.equal(store.countRecentRemediations('2026-01-01T09:59:00.000Z'), 2);
+  assert.equal(store.countRecentRemediations('2026-01-01T09:59:00.000Z', 'k8s-1:prod:Deployment:api'), 1);
+  assert.deepEqual(
+    store.listRemediationAttempts('k8s-1:prod:Deployment:api').map((r) => r.id),
+    ['rem-2', 'rem-1'],
+  );
+});
+
+test('Store migrates legacy incidents table lacking version and canonical_target_key columns', () => {
+  const legacyDir = mkdtempSync(join(tmpdir(), 'pv-legacy-store-'));
+  try {
+    const dbPath = join(legacyDir, 'platform-visualizer.db');
+    const legacyDb = new DatabaseSync(dbPath);
+    legacyDb.exec(`
+      CREATE TABLE incidents (
+        id TEXT PRIMARY KEY,
+        entity_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        opened_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        incident TEXT NOT NULL
+      ) STRICT;
+    `);
+    legacyDb.close();
+
+    const migrated = new Store(legacyDir);
+    try {
+      const inc = makeIncident({ id: 'inc-migrated', canonicalTargetKey: 'k8s:prod:Deployment:api' });
+      migrated.saveIncident(inc);
+      assert.equal(migrated.getActiveIncidentByTargetKey('k8s:prod:Deployment:api')?.id, 'inc-migrated');
+      const bumped = migrated.saveIncident({ ...inc, status: 'resolved' }, 1);
+      assert.equal(bumped.version, 2);
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    rmSync(legacyDir, { recursive: true, force: true });
+  }
 });

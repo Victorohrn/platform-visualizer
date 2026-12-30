@@ -6,6 +6,7 @@ import {
   isActiveIncidentStatus,
   matchPlaybook,
   mergePlaybooks,
+  monitoringConfigSchema,
   type ApproveRemediationInput,
   type EntityChange,
   type Incident,
@@ -116,11 +117,11 @@ export class MonitorEngine {
   }
 
   saveConfig(input: MonitoringConfigInput): MonitoringConfig {
-    const saved: MonitoringConfig = {
-      enabled: input.enabled,
-      cooldownMinutes: input.cooldownMinutes,
-      autoResolveOnRecovery: input.autoResolveOnRecovery,
-    };
+    const current = this.store.getMonitoringConfig();
+    const definedUpdates = Object.fromEntries(
+      Object.entries(input).filter(([, value]) => value !== undefined),
+    );
+    const saved = monitoringConfigSchema.parse({ ...current, ...definedUpdates });
     this.store.saveMonitoringConfig(saved);
     this.host.onChange();
     return saved;
@@ -417,7 +418,9 @@ export class MonitorEngine {
 
     return {
       id: `inc-${crypto.randomUUID().slice(0, 8)}`,
+      version: 1,
       entityId: entity.id,
+      correlatedEntityIds: [],
       entityName: entity.name,
       entityKind: entity.kind,
       ...(entity.group !== undefined ? { group: entity.group } : {}),
@@ -428,6 +431,7 @@ export class MonitorEngine {
       status: 'open',
       severity: assessIncidentSeverity(entity, topology),
       triggerReason,
+      attemptCount: 0,
       openedAt: now,
       updatedAt: now,
       restored: false,

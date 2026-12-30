@@ -13,7 +13,12 @@ import type {
 } from '../src/server/monitoring/kubernetes.ts';
 import { Platform } from '../src/server/platform.ts';
 import { Store } from '../src/server/store.ts';
-import { BUILTIN_PLAYBOOKS, type Incident, type Playbook } from '../src/shared/monitoring.ts';
+import {
+  BUILTIN_PLAYBOOKS,
+  DEFAULT_MONITORING_CONFIG,
+  type Incident,
+  type Playbook,
+} from '../src/shared/monitoring.ts';
 
 let directory: string;
 let store: Store;
@@ -245,11 +250,16 @@ test('monitoring config and playbook CRUD (create, update, built-in override & r
   // Config GET / PUT
   const cfgRes = await api('config');
   assert.equal(cfgRes.status, 200);
-  assert.deepEqual(await cfgRes.json(), { enabled: true, cooldownMinutes: 15, autoResolveOnRecovery: true });
+  assert.deepEqual(await cfgRes.json(), DEFAULT_MONITORING_CONFIG);
 
   const updatedCfg = await api('config', 'PUT', { enabled: false, cooldownMinutes: 5, autoResolveOnRecovery: false });
   assert.equal(updatedCfg.status, 200);
-  assert.deepEqual(await updatedCfg.json(), { enabled: false, cooldownMinutes: 5, autoResolveOnRecovery: false });
+  assert.deepEqual(await updatedCfg.json(), {
+    ...DEFAULT_MONITORING_CONFIG,
+    enabled: false,
+    cooldownMinutes: 5,
+    autoResolveOnRecovery: false,
+  });
 
   // List built-ins
   const listRes = await api('playbooks');
@@ -619,7 +629,9 @@ test('upstream dependency outage skips blind workload restart and identifies dep
 test('crash recovery on start reconciles stale in-progress incidents while preserving awaiting_approval', async () => {
   const baseIncident = (id: string, status: Incident['status']): Incident => ({
     id,
+    version: 1,
     entityId: 'workload:api',
+    correlatedEntityIds: [],
     entityName: 'api',
     entityKind: 'workload',
     playbookId: BUILTIN_PLAYBOOKS[0]!.id,
@@ -628,6 +640,7 @@ test('crash recovery on start reconciles stale in-progress incidents while prese
     status,
     severity: 'high',
     triggerReason: 'Outage',
+    attemptCount: 0,
     openedAt: '2026-12-30T18:00:00Z',
     updatedAt: '2026-12-30T18:01:00Z',
     restored: false,

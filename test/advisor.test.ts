@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
 import { createApp } from '../src/server/app.ts';
+import { AiError, generateAiJson } from '../src/server/ai.ts';
 import { Platform } from '../src/server/platform.ts';
 import { Store } from '../src/server/store.ts';
 import {
@@ -279,4 +280,57 @@ test('provider failures return actionable 400s without exposing keys or replacin
     assert.doesNotMatch(error, /sensitive-key/);
   }
   assert.equal(platform.advisorReport().report?.id, good.id);
+});
+
+test('saveConfig clears stored apiKey when baseUrl origin changes and enforces HTTPS/bounds/abort', async () => {
+  await call('config', 'PUT', { ...openai, baseUrl: 'https://api.openai.com/v1', apiKey: 'origin-secret' });
+  assert.equal(store.getAdvisorConfig()?.apiKey, 'origin-secret');
+
+  // Same origin path change preserves apiKey
+  await call('config', 'PUT', { ...openai, baseUrl: 'https://api.openai.com/v2' });
+  assert.equal(store.getAdvisorConfig()?.apiKey, 'origin-secret');
+
+  // Different origin clears stored apiKey so secrets are never sent to another host
+  const redirected = await call('config', 'PUT', { ...openai, baseUrl: 'https://evil.example/v1' });
+  assert.equal((await redirected.json()).apiKeySet, false);
+  assert.equal(store.getAdvisorConfig()?.apiKey, '');
+
+  // Plain HTTP to remote host is rejected
+  await call('config', 'PUT', { provider: 'openai_compatible', model: 'local', baseUrl: 'http://remote.example/v1' });
+  const httpRejected = await call('analyze', 'POST', {});
+  assert.equal(httpRejected.status, 400);
+  assert.match(await httpRejected.text(), /https:\/\//i);
+  assert.equal(requests.length, 0);
+
+  // Oversized response body (>512KB) is rejected cleanly
+  await call('config', 'PUT', { ...openai, apiKey: 'ok-key' });
+  respond = () => new Response('x'.repeat(600 * 1024), { status: 200 });
+  const huge = await call('analyze', 'POST', {});
+  assert.equal(huge.status, 400);
+  assert.match(await huge.text(), /size limit/i);
+
+  // Caller AbortSignal cancels in-flight AI request
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    generateAiJson(
+      {
+        provider: 'openai',
+        model: 'gpt-4.1',
+        baseUrl: 'https://api.openai.com/v1',
+        deployment: '',
+        apiVersion: '',
+        apiKey: 'ok-key',
+      },
+      { system: 's', user: 'u' },
+      advisorReportSchema,
+      async (_input, init) => {
+        if (init?.signal?.aborted) throw new Error('aborted');
+        return chat();
+      },
+      5_000,
+      controller.signal,
+    ),
+    (err: unknown) => err instanceof AiError && /cancelled/i.test(err.message),
+  );
 });

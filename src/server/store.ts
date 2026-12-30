@@ -1,21 +1,37 @@
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { z } from 'zod';
 import { advisorReportSchema, storedAdvisorConfigSchema, type AdvisorReport, type StoredAdvisorConfig } from '../shared/advisor.ts';
 import {
   DEFAULT_MONITORING_CONFIG,
+  auditEventSchema,
   entityChangeSchema,
   incidentSchema,
   monitoringConfigSchema,
   observedEntityStatesSchema,
   playbookSchema,
+  remediationLedgerEntrySchema,
+  type AuditEvent,
   type EntityChange,
   type Incident,
   type MonitoringConfig,
   type ObservedEntityState,
   type Playbook,
+  type RemediationLedgerEntry,
 } from '../shared/monitoring.ts';
 import type { Config, Snapshot } from './connectors/contract.ts';
+
+export class IncidentConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'IncidentConflictError';
+  }
+}
+
+const failureStreaksSchema = z.record(z.string(), z.number().int().nonnegative());
+const MAX_NON_EXECUTED_TERMINAL_INCIDENTS = 500;
+const SCHEMA_VERSION = 2;
 
 export interface StoredConnector {
   id: string;
@@ -44,6 +60,7 @@ export class Store {
     chmodSync(file, 0o600);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS connectors (
         position INTEGER PRIMARY KEY AUTOINCREMENT,
         id TEXT NOT NULL UNIQUE,
@@ -81,9 +98,11 @@ export class Store {
       CREATE TABLE IF NOT EXISTS incidents (
         id TEXT PRIMARY KEY,
         entity_id TEXT NOT NULL,
+        canonical_target_key TEXT,
         status TEXT NOT NULL,
         opened_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
         incident TEXT NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS idx_incidents_entity_status ON incidents (entity_id, status);
@@ -101,7 +120,55 @@ export class Store {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS idx_entity_changes_timestamp ON entity_changes (timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_entity_changes_entity_timestamp ON entity_changes (entity_id, timestamp DESC);
+      CREATE TABLE IF NOT EXISTS audit_log (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        timestamp TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        role TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        metadata TEXT
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_audit_log_timestamp ON audit_log (timestamp DESC, seq DESC);
+      CREATE TABLE IF NOT EXISTS remediation_ledger (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        timestamp TEXT NOT NULL,
+        canonical_target_key TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        incident_id TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        outcome TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_remediation_ledger_target_ts ON remediation_ledger (canonical_target_key, timestamp DESC, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_remediation_ledger_ts ON remediation_ledger (timestamp DESC, seq DESC);
+      CREATE TABLE IF NOT EXISTS failure_streaks (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        streaks TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      ) STRICT;
     `);
+    this.migrateSchema();
+  }
+
+  private migrateSchema(): void {
+    const columns = this.db.prepare('PRAGMA table_info(incidents)').all() as Row[];
+    const colNames = new Set(columns.map((c) => String(c.name)));
+    if (!colNames.has('version')) {
+      this.db.exec('ALTER TABLE incidents ADD COLUMN version INTEGER NOT NULL DEFAULT 1;');
+    }
+    if (!colNames.has('canonical_target_key')) {
+      this.db.exec('ALTER TABLE incidents ADD COLUMN canonical_target_key TEXT;');
+    }
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_incidents_target_status ON incidents (canonical_target_key, status);
+       PRAGMA user_version = ${SCHEMA_VERSION};`,
+    );
   }
 
   list(): StoredConnector[] {
@@ -182,29 +249,32 @@ export class Store {
 
   getMonitoringConfig(): MonitoringConfig {
     const row = this.db.prepare('SELECT config FROM monitoring_config WHERE id = 1').get() as Row | undefined;
-    return row ? monitoringConfigSchema.parse(JSON.parse(String(row.config))) : { ...DEFAULT_MONITORING_CONFIG };
+    if (!row) return { ...DEFAULT_MONITORING_CONFIG };
+    return parseJsonRow(monitoringConfigSchema, row.config, 'monitoring_config') ?? { ...DEFAULT_MONITORING_CONFIG };
   }
 
   saveMonitoringConfig(config: MonitoringConfig): void {
+    const validated = monitoringConfigSchema.parse(config);
     this.db
       .prepare('INSERT INTO monitoring_config (id, config, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET config = excluded.config, updated_at = excluded.updated_at')
-      .run(JSON.stringify(config), new Date().toISOString());
+      .run(JSON.stringify(validated), new Date().toISOString());
   }
 
   listStoredPlaybooks(): Playbook[] {
     const rows = this.db.prepare('SELECT playbook FROM playbooks ORDER BY rowid').all() as Row[];
-    return rows.map((row) => playbookSchema.parse(JSON.parse(String(row.playbook))));
+    return parseJsonRows(playbookSchema, rows, 'playbook', 'playbooks');
   }
 
   getStoredPlaybook(id: string): Playbook | undefined {
     const row = this.db.prepare('SELECT playbook FROM playbooks WHERE id = ?').get(id) as Row | undefined;
-    return row ? playbookSchema.parse(JSON.parse(String(row.playbook))) : undefined;
+    return row ? parseJsonRow(playbookSchema, row.playbook, `playbooks:${id}`) : undefined;
   }
 
   savePlaybook(playbook: Playbook): void {
+    const validated = playbookSchema.parse(playbook);
     this.db
       .prepare('INSERT INTO playbooks (id, playbook, updated_at) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET playbook = excluded.playbook, updated_at = excluded.updated_at')
-      .run(playbook.id, JSON.stringify(playbook), playbook.updatedAt ?? new Date().toISOString());
+      .run(validated.id, JSON.stringify(validated), validated.updatedAt ?? new Date().toISOString());
   }
 
   deletePlaybook(id: string): boolean {
@@ -216,36 +286,121 @@ export class Store {
     const rows = this.db
       .prepare('SELECT incident FROM incidents ORDER BY updated_at DESC, rowid DESC LIMIT ?')
       .all(limit) as Row[];
-    return rows.map((row) => incidentSchema.parse(JSON.parse(String(row.incident))));
+    return parseJsonRows(incidentSchema, rows, 'incident', 'incidents');
+  }
+
+  listActiveIncidents(): Incident[] {
+    const rows = this.db
+      .prepare("SELECT incident FROM incidents WHERE status NOT IN ('resolved', 'failed') ORDER BY updated_at DESC, rowid DESC")
+      .all() as Row[];
+    return parseJsonRows(incidentSchema, rows, 'incident', 'incidents:active');
   }
 
   getIncident(id: string): Incident | undefined {
     const row = this.db.prepare('SELECT incident FROM incidents WHERE id = ?').get(id) as Row | undefined;
-    return row ? incidentSchema.parse(JSON.parse(String(row.incident))) : undefined;
+    return row ? parseJsonRow(incidentSchema, row.incident, `incidents:${id}`) : undefined;
   }
 
   getActiveIncidentForEntity(entityId: string): Incident | undefined {
-    const row = this.db
+    const rows = this.db
       .prepare(
-        "SELECT incident FROM incidents WHERE entity_id = ? AND status NOT IN ('resolved', 'failed') ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+        "SELECT incident FROM incidents WHERE entity_id = ? AND status NOT IN ('resolved', 'failed') ORDER BY updated_at DESC, rowid DESC",
       )
-      .get(entityId) as Row | undefined;
-    return row ? incidentSchema.parse(JSON.parse(String(row.incident))) : undefined;
+      .all(entityId) as Row[];
+    for (const row of rows) {
+      const parsed = parseJsonRow(incidentSchema, row.incident, `incidents:entity:${entityId}`);
+      if (parsed) return parsed;
+    }
+    return undefined;
+  }
+
+  getActiveIncidentByTargetKey(canonicalTargetKey: string): Incident | undefined {
+    const rows = this.db
+      .prepare(
+        "SELECT incident FROM incidents WHERE canonical_target_key = ? AND status NOT IN ('resolved', 'failed') ORDER BY updated_at DESC, rowid DESC",
+      )
+      .all(canonicalTargetKey) as Row[];
+    for (const row of rows) {
+      const parsed = parseJsonRow(incidentSchema, row.incident, `incidents:target:${canonicalTargetKey}`);
+      if (parsed) return parsed;
+    }
+    return undefined;
   }
 
   getLatestIncidentForEntity(entityId: string): Incident | undefined {
-    const row = this.db
-      .prepare('SELECT incident FROM incidents WHERE entity_id = ? ORDER BY opened_at DESC, updated_at DESC, rowid DESC LIMIT 1')
-      .get(entityId) as Row | undefined;
-    return row ? incidentSchema.parse(JSON.parse(String(row.incident))) : undefined;
+    const rows = this.db
+      .prepare('SELECT incident FROM incidents WHERE entity_id = ? ORDER BY opened_at DESC, updated_at DESC, rowid DESC')
+      .all(entityId) as Row[];
+    for (const row of rows) {
+      const parsed = parseJsonRow(incidentSchema, row.incident, `incidents:latest:${entityId}`);
+      if (parsed) return parsed;
+    }
+    return undefined;
   }
 
-  saveIncident(incident: Incident): void {
+  saveIncident(incident: Incident, expectedVersion?: number): Incident {
+    const parsed = incidentSchema.parse(incident);
+    if (expectedVersion !== undefined) {
+      const nextVersion = expectedVersion + 1;
+      const updated: Incident = { ...parsed, version: nextVersion };
+      const result = this.db
+        .prepare(
+          'UPDATE incidents SET entity_id = ?, canonical_target_key = ?, status = ?, opened_at = ?, updated_at = ?, version = ?, incident = ? WHERE id = ? AND version = ?',
+        )
+        .run(
+          updated.entityId,
+          updated.canonicalTargetKey ?? null,
+          updated.status,
+          updated.openedAt,
+          updated.updatedAt,
+          nextVersion,
+          JSON.stringify(updated),
+          updated.id,
+          expectedVersion,
+        );
+      if (Number(result.changes) === 0) {
+        throw new IncidentConflictError(
+          `Incident ${updated.id} was modified concurrently (expected version ${expectedVersion}).`,
+        );
+      }
+      this.pruneTerminalIncidents();
+      return updated;
+    }
+
     this.db
       .prepare(
-        'INSERT INTO incidents (id, entity_id, status, opened_at, updated_at, incident) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET entity_id = excluded.entity_id, status = excluded.status, opened_at = excluded.opened_at, updated_at = excluded.updated_at, incident = excluded.incident',
+        'INSERT INTO incidents (id, entity_id, canonical_target_key, status, opened_at, updated_at, version, incident) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET entity_id = excluded.entity_id, canonical_target_key = excluded.canonical_target_key, status = excluded.status, opened_at = excluded.opened_at, updated_at = excluded.updated_at, version = excluded.version, incident = excluded.incident',
       )
-      .run(incident.id, incident.entityId, incident.status, incident.openedAt, incident.updatedAt, JSON.stringify(incident));
+      .run(
+        parsed.id,
+        parsed.entityId,
+        parsed.canonicalTargetKey ?? null,
+        parsed.status,
+        parsed.openedAt,
+        parsed.updatedAt,
+        parsed.version,
+        JSON.stringify(parsed),
+      );
+    this.pruneTerminalIncidents();
+    return parsed;
+  }
+
+  private pruneTerminalIncidents(): void {
+    const overflow = this.db
+      .prepare(
+        "SELECT id, incident FROM incidents WHERE status IN ('resolved', 'failed') ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET ?",
+      )
+      .all(MAX_NON_EXECUTED_TERMINAL_INCIDENTS) as Row[];
+    if (overflow.length === 0) return;
+
+    const del = this.db.prepare('DELETE FROM incidents WHERE id = ?');
+    for (const row of overflow) {
+      const parsed = parseJsonRow(incidentSchema, row.incident, `incidents:prune:${String(row.id)}`);
+      const hasExecuted = parsed?.plannedRemediations.some((item) => item.status === 'executed') ?? false;
+      if (!hasExecuted) {
+        del.run(String(row.id));
+      }
+    }
   }
 
   deleteIncident(id: string): boolean {
@@ -255,13 +410,64 @@ export class Store {
 
   getEntityStates(): Record<string, ObservedEntityState> | undefined {
     const row = this.db.prepare('SELECT states FROM entity_states WHERE id = 1').get() as Row | undefined;
-    return row ? observedEntityStatesSchema.parse(JSON.parse(String(row.states))) : undefined;
+    return row ? parseJsonRow(observedEntityStatesSchema, row.states, 'entity_states') : undefined;
   }
 
   saveEntityStates(states: Record<string, ObservedEntityState>): void {
+    const validated = observedEntityStatesSchema.parse(states);
     this.db
       .prepare('INSERT INTO entity_states (id, states, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET states = excluded.states, updated_at = excluded.updated_at')
-      .run(JSON.stringify(states), new Date().toISOString());
+      .run(JSON.stringify(validated), new Date().toISOString());
+  }
+
+  getFailureStreaks(): Record<string, number> {
+    const row = this.db.prepare('SELECT streaks FROM failure_streaks WHERE id = 1').get() as Row | undefined;
+    if (!row) return {};
+    return parseJsonRow(failureStreaksSchema, row.streaks, 'failure_streaks') ?? {};
+  }
+
+  saveFailureStreaks(streaks: Record<string, number>): void {
+    const validated = failureStreaksSchema.parse(streaks);
+    this.db
+      .prepare('INSERT INTO failure_streaks (id, streaks, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET streaks = excluded.streaks, updated_at = excluded.updated_at')
+      .run(JSON.stringify(validated), new Date().toISOString());
+  }
+
+  commitTopologyObservation(
+    states: Record<string, ObservedEntityState>,
+    changes: readonly EntityChange[],
+    streaks: Record<string, number>,
+    maxChangeRows = 2000,
+  ): void {
+    const validatedStates = observedEntityStatesSchema.parse(states);
+    const validatedStreaks = failureStreaksSchema.parse(streaks);
+    const validatedChanges = changes.map((change) => entityChangeSchema.parse(change));
+    const now = new Date().toISOString();
+    const insertChange = this.db.prepare(
+      'INSERT INTO entity_changes (id, entity_id, timestamp, change) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET entity_id = excluded.entity_id, timestamp = excluded.timestamp, change = excluded.change',
+    );
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare('INSERT INTO entity_states (id, states, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET states = excluded.states, updated_at = excluded.updated_at')
+        .run(JSON.stringify(validatedStates), now);
+      this.db
+        .prepare('INSERT INTO failure_streaks (id, streaks, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET streaks = excluded.streaks, updated_at = excluded.updated_at')
+        .run(JSON.stringify(validatedStreaks), now);
+      for (const change of validatedChanges) {
+        insertChange.run(change.id, change.entityId, change.timestamp, JSON.stringify(change));
+      }
+      if (validatedChanges.length > 0 && maxChangeRows >= 0) {
+        this.db
+          .prepare('DELETE FROM entity_changes WHERE id NOT IN (SELECT id FROM entity_changes ORDER BY timestamp DESC, rowid DESC LIMIT ?)')
+          .run(maxChangeRows);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   recordEntityChanges(changes: readonly EntityChange[], maxRows = 2000): void {
@@ -269,10 +475,11 @@ export class Store {
     const insert = this.db.prepare(
       'INSERT INTO entity_changes (id, entity_id, timestamp, change) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET entity_id = excluded.entity_id, timestamp = excluded.timestamp, change = excluded.change',
     );
-    this.db.exec('BEGIN');
+    this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const change of changes) {
-        insert.run(change.id, change.entityId, change.timestamp, JSON.stringify(change));
+        const validated = entityChangeSchema.parse(change);
+        insert.run(validated.id, validated.entityId, validated.timestamp, JSON.stringify(validated));
       }
       if (maxRows >= 0) {
         this.db
@@ -295,7 +502,128 @@ export class Store {
       : (this.db
           .prepare('SELECT change FROM entity_changes ORDER BY timestamp DESC, rowid DESC LIMIT ?')
           .all(limit) as Row[]);
-    return rows.map((row) => entityChangeSchema.parse(JSON.parse(String(row.change))));
+    return parseJsonRows(entityChangeSchema, rows, 'change', 'entity_changes');
+  }
+
+  appendAuditEvent(event: AuditEvent): void {
+    const validated = auditEventSchema.parse(event);
+    this.db
+      .prepare(
+        'INSERT INTO audit_log (id, timestamp, actor, role, action, target_type, target_id, outcome, detail, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(
+        validated.id,
+        validated.timestamp,
+        validated.actor,
+        validated.role,
+        validated.action,
+        validated.targetType,
+        validated.targetId,
+        validated.outcome,
+        validated.detail,
+        validated.metadata !== undefined ? JSON.stringify(validated.metadata) : null,
+      );
+  }
+
+  listAuditEvents(limit = 200): AuditEvent[] {
+    const rows = this.db
+      .prepare(
+        'SELECT id, timestamp, actor, role, action, target_type, target_id, outcome, detail, metadata FROM audit_log ORDER BY timestamp DESC, seq DESC LIMIT ?',
+      )
+      .all(limit) as Row[];
+    const results: AuditEvent[] = [];
+    for (const row of rows) {
+      let metadata: Record<string, unknown> | undefined;
+      if (row.metadata !== null && row.metadata !== undefined) {
+        try {
+          const parsedMeta: unknown = JSON.parse(String(row.metadata));
+          if (parsedMeta && typeof parsedMeta === 'object' && !Array.isArray(parsedMeta)) {
+            metadata = parsedMeta as Record<string, unknown>;
+          }
+        } catch {
+          console.warn(`[store] Skipping malformed audit_log metadata for ${String(row.id)}`);
+          continue;
+        }
+      }
+      const parsed = auditEventSchema.safeParse({
+        id: String(row.id),
+        timestamp: String(row.timestamp),
+        actor: String(row.actor),
+        role: String(row.role),
+        action: String(row.action),
+        targetType: String(row.target_type),
+        targetId: String(row.target_id),
+        outcome: String(row.outcome),
+        detail: String(row.detail),
+        ...(metadata !== undefined ? { metadata } : {}),
+      });
+      if (parsed.success) {
+        results.push(parsed.data);
+      } else {
+        console.warn(`[store] Skipping malformed audit_log row ${String(row.id)}: ${parsed.error.message}`);
+      }
+    }
+    return results;
+  }
+
+  recordRemediationAttempt(entry: RemediationLedgerEntry): void {
+    const validated = remediationLedgerEntrySchema.parse(entry);
+    this.db
+      .prepare(
+        'INSERT INTO remediation_ledger (id, timestamp, canonical_target_key, entity_id, incident_id, operation_id, action, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(
+        validated.id,
+        validated.timestamp,
+        validated.canonicalTargetKey,
+        validated.entityId,
+        validated.incidentId,
+        validated.operationId,
+        validated.action,
+        validated.outcome,
+      );
+  }
+
+  countRecentRemediations(sinceIso: string, canonicalTargetKey?: string): number {
+    const row = canonicalTargetKey
+      ? (this.db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM remediation_ledger WHERE timestamp >= ? AND canonical_target_key = ? AND outcome IN ('executing', 'executed', 'failed')",
+          )
+          .get(sinceIso, canonicalTargetKey) as Row | undefined)
+      : (this.db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM remediation_ledger WHERE timestamp >= ? AND outcome IN ('executing', 'executed', 'failed')",
+          )
+          .get(sinceIso) as Row | undefined);
+    return Number(row?.count ?? 0);
+  }
+
+  listRemediationAttempts(canonicalTargetKey: string, limit = 50): RemediationLedgerEntry[] {
+    const rows = this.db
+      .prepare(
+        'SELECT id, timestamp, canonical_target_key, entity_id, incident_id, operation_id, action, outcome FROM remediation_ledger WHERE canonical_target_key = ? ORDER BY timestamp DESC, seq DESC LIMIT ?',
+      )
+      .all(canonicalTargetKey, limit) as Row[];
+    const results: RemediationLedgerEntry[] = [];
+    for (const row of rows) {
+      const parsed = remediationLedgerEntrySchema.safeParse({
+        id: String(row.id),
+        timestamp: String(row.timestamp),
+        canonicalTargetKey: String(row.canonical_target_key),
+        entityId: String(row.entity_id),
+        incidentId: String(row.incident_id),
+        operationId: String(row.operation_id),
+        action: String(row.action),
+        outcome: String(row.outcome),
+      });
+      if (parsed.success) {
+        results.push(parsed.data);
+      } else {
+        console.warn(`[store] Skipping malformed remediation_ledger row ${String(row.id)}: ${parsed.error.message}`);
+      }
+    }
+    return results;
   }
 
   close() {
@@ -315,3 +643,30 @@ const fromRow = (row: Row): StoredConnector => ({
   lastError: row.last_error ? String(row.last_error) : undefined,
   warnings: JSON.parse(String(row.warnings)) as string[],
 });
+
+function parseJsonRow<T>(schema: z.ZodType<T>, raw: unknown, context: string): T | undefined {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(String(raw));
+  } catch (error) {
+    console.warn(`[store] Skipping malformed ${context} row (invalid JSON): ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
+  const parsed = schema.safeParse(decoded);
+  if (!parsed.success) {
+    console.warn(`[store] Skipping malformed ${context} row: ${parsed.error.message}`);
+    return undefined;
+  }
+  return parsed.data;
+}
+
+function parseJsonRows<T>(schema: z.ZodType<T>, rows: readonly Row[], column: string, context: string): T[] {
+  const results: T[] = [];
+  for (const row of rows) {
+    const parsed = parseJsonRow(schema, row[column], context);
+    if (parsed !== undefined) {
+      results.push(parsed);
+    }
+  }
+  return results;
+}

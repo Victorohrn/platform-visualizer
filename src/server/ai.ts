@@ -92,6 +92,27 @@ export function resolveAiKey(config: StoredAdvisorConfig): string {
   return config.apiKey || process.env[AI_PROVIDERS[config.provider].envKey]?.trim() || '';
 }
 
+const MAX_AI_RESPONSE_BYTES = 512 * 1024;
+const LOOPBACK_AI_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+export function assertSafeAiUrl(rawUrl: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new AiError('AI provider base URL is invalid.');
+  }
+  if (parsed.protocol === 'https:') return;
+  if (parsed.protocol !== 'http:') {
+    throw new AiError('AI provider base URL must use https:// (or http:// for localhost).');
+  }
+  if (!LOOPBACK_AI_HOSTS.has(parsed.hostname.toLowerCase()) && process.env.ALLOW_INSECURE_AI_HTTP !== 'true') {
+    throw new AiError(
+      'AI provider base URL must use https:// for non-loopback hosts (set ALLOW_INSECURE_AI_HTTP=true to allow plain HTTP).',
+    );
+  }
+}
+
 export function prepareAiConfig(config: StoredAdvisorConfig): StoredAdvisorConfig {
   const meta = AI_PROVIDERS[config.provider];
   const apiKey = resolveAiKey(config);
@@ -99,6 +120,7 @@ export function prepareAiConfig(config: StoredAdvisorConfig): StoredAdvisorConfi
     throw new AiError(`Enter an API key for ${meta.label} or set ${meta.envKey}.`);
   }
   const baseUrl = (config.baseUrl || meta.defaultBaseUrl).replace(/\/+$/, '');
+  assertSafeAiUrl(baseUrl);
   return { ...config, baseUrl, apiKey };
 }
 
@@ -109,21 +131,60 @@ function httpAdvice(status: number): string {
   return 'Check the base URL, model and deployment settings.';
 }
 
+async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+  const contentLength = response.headers.get('content-length');
+  if (contentLength) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await response.body?.cancel().catch(() => {});
+      throw new AiError(`AI provider response exceeded the ${maxBytes} byte size limit.`);
+    }
+  }
+  if (!response.body) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new AiError(`AI provider response exceeded the ${maxBytes} byte size limit.`);
+    }
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new AiError(`AI provider response exceeded the ${maxBytes} byte size limit.`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
 export async function generateAiJson<T>(
   config: StoredAdvisorConfig,
   prompts: AiPrompts,
   schema: z.ZodType<T>,
   fetchImpl: typeof fetch = fetch,
   timeoutMs = 90_000,
+  callerSignal?: AbortSignal,
 ): Promise<T> {
   const { label } = AI_PROVIDERS[config.provider];
   const adapter = adapters[config.provider];
   const timeoutSeconds = Math.round(timeoutMs / 1000);
-  const signal = AbortSignal.timeout(timeoutMs);
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
   // Provider errors can echo secrets, including the full Gemini request URL.
+  const { url, headers, body } = adapter.request(config, prompts);
+  assertSafeAiUrl(url);
   let response: Response;
   try {
-    const { url, headers, body } = adapter.request(config, prompts);
     response = await fetchImpl(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...headers },
@@ -132,7 +193,8 @@ export async function generateAiJson<T>(
       redirect: 'error',
     });
   } catch {
-    if (signal.aborted) throw new AiError(`${label} timed out after ${timeoutSeconds} seconds. Try again later.`);
+    if (callerSignal?.aborted) throw new AiError(`${label} request was cancelled.`);
+    if (timeoutSignal.aborted) throw new AiError(`${label} timed out after ${timeoutSeconds} seconds. Try again later.`);
     throw new AiError(`Could not reach ${label}. Check the base URL and network connection.`);
   }
   if (!response.ok) {
@@ -140,11 +202,14 @@ export async function generateAiJson<T>(
     throw new AiError(`${label} returned HTTP ${response.status}. ${httpAdvice(response.status)}`);
   }
   try {
-    const text = adapter.extract(await response.json()).trim();
+    const rawBody = await readBoundedText(response, MAX_AI_RESPONSE_BYTES);
+    const text = adapter.extract(JSON.parse(rawBody)).trim();
     const json = text.startsWith('{') ? text : /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(text)?.[1] ?? text;
     return schema.parse(JSON.parse(json));
-  } catch {
-    if (signal.aborted) throw new AiError(`${label} timed out after ${timeoutSeconds} seconds. Try again later.`);
+  } catch (error) {
+    if (error instanceof AiError) throw error;
+    if (callerSignal?.aborted) throw new AiError(`${label} request was cancelled.`);
+    if (timeoutSignal.aborted) throw new AiError(`${label} timed out after ${timeoutSeconds} seconds. Try again later.`);
     throw new AiError(`${label} returned an invalid JSON report. Retry with a narrower focus or a model that supports JSON output.`);
   }
 }

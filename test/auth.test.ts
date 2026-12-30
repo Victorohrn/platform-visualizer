@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { isLoopbackHost, parseAuthConfig } from '../src/server/auth.ts';
+import { isLoopbackHost, parseAuthConfig, resolveActor } from '../src/server/auth.ts';
 
 describe('isLoopbackHost', () => {
   test('recognizes loopback host values', () => {
@@ -98,5 +98,71 @@ describe('parseAuthConfig', () => {
     assert.throws(() => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'bad header' }, '0.0.0.0'), /valid HTTP header name/);
     assert.throws(() => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'X-User:foo' }, '0.0.0.0'), /valid HTTP header name/);
     assert.throws(() => parseAuthConfig({ AUTH_PROXY_HEADER: 'X-User\r\nInjected' }, '0.0.0.0'), /valid HTTP header name/);
+  });
+});
+
+describe('resolveActor', () => {
+  const headersOf = (entries: Record<string, string>) => {
+    const map = new Map(Object.entries(entries).map(([k, v]) => [k.toLowerCase(), v]));
+    return { get: (name: string) => map.get(name.toLowerCase()) };
+  };
+
+  test('resolves loopback as local-operator admin', () => {
+    assert.deepEqual(resolveActor({ mode: 'loopback' }, headersOf({}), {}), {
+      actor: 'local-operator',
+      role: 'admin',
+      authMode: 'loopback',
+    });
+  });
+
+  test('resolves password auth username and enforces MONITORING_*_USERS when configured', () => {
+    const basicAlice = `Basic ${Buffer.from('alice:secret').toString('base64')}`;
+    assert.deepEqual(
+      resolveActor({ mode: 'password', password: 'secret' }, headersOf({ authorization: basicAlice }), {}),
+      { actor: 'alice', role: 'admin', authMode: 'password' },
+    );
+    assert.deepEqual(
+      resolveActor(
+        { mode: 'password', password: 'secret' },
+        headersOf({ authorization: basicAlice }),
+        { MONITORING_APPROVER_USERS: 'bob, alice', MONITORING_ADMIN_USERS: 'root' },
+      ),
+      { actor: 'alice', role: 'approver', authMode: 'password' },
+    );
+    assert.deepEqual(
+      resolveActor(
+        { mode: 'password', password: 'secret' },
+        headersOf({}),
+        { MONITORING_ADMIN_USERS: 'root' },
+      ),
+      { actor: 'password-user', role: 'viewer', authMode: 'password' },
+    );
+  });
+
+  test('resolves proxy auth user and AUTH_PROXY_ROLE_HEADER / env RBAC roles', () => {
+    assert.deepEqual(
+      resolveActor(
+        { mode: 'proxy', userHeader: 'x-forwarded-user' },
+        headersOf({ 'x-forwarded-user': 'carol@example.com' }),
+        {},
+      ),
+      { actor: 'carol@example.com', role: 'admin', authMode: 'proxy' },
+    );
+    assert.deepEqual(
+      resolveActor(
+        { mode: 'proxy', userHeader: 'x-forwarded-user' },
+        headersOf({ 'x-forwarded-user': 'carol', 'x-roles': 'viewer, operator approver' }),
+        { AUTH_PROXY_ROLE_HEADER: 'X-Roles' },
+      ),
+      { actor: 'carol', role: 'approver', authMode: 'proxy' },
+    );
+    assert.deepEqual(
+      resolveActor(
+        { mode: 'proxy', userHeader: 'x-forwarded-user' },
+        headersOf({ 'x-forwarded-user': 'guest', 'x-roles': 'unknown-role' }),
+        { AUTH_PROXY_ROLE_HEADER: 'X-Roles' },
+      ),
+      { actor: 'guest', role: 'viewer', authMode: 'proxy' },
+    );
   });
 });

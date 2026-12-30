@@ -57,6 +57,7 @@ const STATUS_META: Record<IncidentStatus, { label: string; tone: string }> = {
   awaiting_approval: { label: 'Awaiting approval', tone: 'at-risk' },
   remediating: { label: 'Remediating', tone: 'needs' },
   verifying: { label: 'Verifying', tone: 'needs' },
+  remediated_unverified: { label: 'Remediated (unverified)', tone: 'at-risk' },
   resolved: { label: 'Resolved', tone: 'up' },
   failed: { label: 'Failed', tone: 'down' },
 };
@@ -101,9 +102,12 @@ const STEP_PHASE_TONES: Record<StepActionPhase, string> = {
 const REMEDIATION_META: Record<RemediationStatus, { label: string; tone: string }> = {
   pending_approval: { label: 'Pending approval', tone: 'at-risk' },
   approved: { label: 'Approved', tone: 'needs' },
+  executing: { label: 'Executing', tone: 'needs' },
   executed: { label: 'Executed', tone: 'up' },
   skipped: { label: 'Skipped', tone: 'low' },
   failed: { label: 'Failed', tone: 'down' },
+  expired: { label: 'Expired', tone: 'low' },
+  stale: { label: 'Stale', tone: 'at-risk' },
 };
 
 const CHANGE_TYPE_META: Record<EntityChangeType, { label: string; tone: string }> = {

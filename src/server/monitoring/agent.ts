@@ -1241,6 +1241,7 @@ async function runDiagnosticStep(
     case 'k8s_restart_workload':
     case 'k8s_scale_replicas':
     case 'k8s_cordon_node':
+    case 'k8s_uncordon_node':
     case 'k8s_verify_health':
     case 'generate_rca':
       return;
@@ -1296,6 +1297,9 @@ async function executePlannedRemediation(
       const res = await k8s.cordonNode(target.nodeName, signal);
       return res.summary;
     }
+
+    case 'k8s_uncordon_node':
+      throw new Error('k8s_uncordon_node requires the updated Kubernetes operations handler.');
 
     case 'k8s_inspect_workload':
     case 'k8s_collect_events':

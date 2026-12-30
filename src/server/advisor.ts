@@ -12,6 +12,7 @@ import {
   type AdvisorConfigInfo,
   type AdvisorConfigInput,
   type AdvisorReport,
+  type AiProviderId,
   type AiResponse,
   type AnalyzeRequest,
   type FrameworkId,
@@ -24,6 +25,27 @@ import type { Platform } from './platform.ts';
 import type { Store } from './store.ts';
 
 export class AdvisorError extends Error {}
+
+function effectiveOrigin(provider: AiProviderId, baseUrl: string): string | undefined {
+  const effective = (baseUrl.trim() || AI_PROVIDERS[provider].defaultBaseUrl).trim();
+  if (!effective) return undefined;
+  try {
+    return new URL(effective).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+function sameEffectiveOrigin(
+  previousProvider: AiProviderId,
+  previousBaseUrl: string,
+  nextProvider: AiProviderId,
+  nextBaseUrl: string,
+): boolean {
+  const prevOrigin = effectiveOrigin(previousProvider, previousBaseUrl);
+  const nextOrigin = effectiveOrigin(nextProvider, nextBaseUrl);
+  return prevOrigin !== undefined && prevOrigin === nextOrigin;
+}
 
 export function buildAdvisorPrompts(
   context: PlatformContext,
@@ -70,7 +92,11 @@ export class Advisor {
   saveConfig(input: AdvisorConfigInput): AdvisorConfigInfo {
     const { provider, model, baseUrl = '', deployment = '', apiVersion = '' } = input;
     const existing = this.store.getAdvisorConfig();
-    const apiKey = input.apiKey ?? (existing?.provider === provider ? existing.apiKey : '');
+    const canReuseKey =
+      existing !== undefined &&
+      existing.provider === provider &&
+      sameEffectiveOrigin(existing.provider, existing.baseUrl, provider, baseUrl);
+    const apiKey = input.apiKey ?? (canReuseKey ? existing.apiKey : '');
     this.store.saveAdvisorConfig({ provider, model, baseUrl, deployment, apiVersion, apiKey });
     return this.getConfig();
   }
