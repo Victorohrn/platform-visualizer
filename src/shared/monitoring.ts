@@ -153,6 +153,7 @@ export const STEP_ACTION_META = {
 export const INCIDENT_STATUSES = [
   'open',
   'investigating',
+  'investigated',
   'awaiting_approval',
   'remediating',
   'verifying',
@@ -164,8 +165,9 @@ export type IncidentStatus = (typeof INCIDENT_STATUSES)[number];
 
 export const INCIDENT_TRANSITIONS: Record<IncidentStatus, readonly IncidentStatus[]> = {
   open: ['investigating', 'resolved', 'failed'],
-  investigating: ['awaiting_approval', 'remediating', 'verifying', 'resolved', 'failed'],
-  awaiting_approval: ['remediating', 'verifying', 'resolved', 'failed'],
+  investigating: ['investigated', 'awaiting_approval', 'remediating', 'verifying', 'resolved', 'failed'],
+  investigated: ['investigating', 'resolved', 'failed'],
+  awaiting_approval: ['remediating', 'verifying', 'investigated', 'resolved', 'failed'],
   remediating: ['verifying', 'remediated_unverified', 'awaiting_approval', 'resolved', 'failed'],
   verifying: ['resolved', 'remediated_unverified', 'failed', 'awaiting_approval', 'remediating'],
   remediated_unverified: ['resolved', 'investigating', 'failed'],
@@ -555,6 +557,7 @@ export const REMEDIATION_STATUSES = [
   'approved',
   'executing',
   'executed',
+  'uncertain',
   'skipped',
   'failed',
   'expired',
@@ -565,16 +568,20 @@ export type RemediationStatus = (typeof REMEDIATION_STATUSES)[number];
 export const executionPlanSchema = z.object({
   operationId: z.string().min(1),
   clusterName: z.string().min(1),
+  clusterKey: z.string().min(1).optional(),
   connectorId: z.string().min(1),
   namespace: z.string().optional(),
   resourceKind: z.enum(['Deployment', 'StatefulSet', 'DaemonSet', 'Node']),
   resourceName: z.string().min(1),
   resourceUid: z.string().min(1),
+  sourceEntityId: z.string().min(1).optional(),
   expectedGeneration: z.number().int().nonnegative().optional(),
   expectedResourceVersion: z.string().min(1),
+  expectedReplicas: z.number().int().nonnegative().optional(),
   currentRevision: z.number().int().positive().optional(),
   targetRevision: z.number().int().positive().optional(),
   targetReplicaSet: z.string().optional(),
+  targetReplicaSetUid: z.string().min(1).optional(),
   currentTemplateHash: z.string().optional(),
   targetTemplateHash: z.string().optional(),
   restoredImages: z.array(z.string()).default([]),
@@ -684,6 +691,8 @@ export const incidentSchema = z.object({
   approvalExpiresAt: z.string().optional(),
   failureObservedAt: z.string().optional(),
   recoveredAt: z.string().optional(),
+  includeRca: z.boolean().optional(),
+  cancelled: z.boolean().optional(),
   restored: z.boolean(),
   timeline: z.array(timelineEntrySchema),
   plannedRemediations: z.array(plannedRemediationSchema),
@@ -711,6 +720,7 @@ export const monitoringConfigSchema = z.object({
   maxCordonedNodePercent: z.number().int().min(1).max(50).default(25),
   rolloutRecencyWindowMinutes: z.number().int().min(5).max(1440).default(120),
   approvalTtlMinutes: z.number().int().min(5).max(1440).default(60),
+  verifyTimeoutSeconds: z.number().int().min(5).max(600).default(120),
   autoResolveOnRecovery: z.boolean().default(true),
 });
 export type MonitoringConfig = z.infer<typeof monitoringConfigSchema>;
@@ -732,6 +742,7 @@ export const monitoringConfigInputSchema = z.strictObject({
   maxCordonedNodePercent: z.number().int().min(1).max(50).optional(),
   rolloutRecencyWindowMinutes: z.number().int().min(5).max(1440).optional(),
   approvalTtlMinutes: z.number().int().min(5).max(1440).optional(),
+  verifyTimeoutSeconds: z.number().int().min(5).max(600).optional(),
   autoResolveOnRecovery: z.boolean(),
 });
 export type MonitoringConfigInput = z.infer<typeof monitoringConfigInputSchema>;
@@ -777,7 +788,7 @@ export const remediationLedgerEntrySchema = z.object({
   incidentId: z.string().min(1),
   operationId: z.string().min(1),
   action: z.enum(PLAYBOOK_STEP_ACTIONS),
-  outcome: z.enum(['executing', 'executed', 'failed', 'skipped', 'stale', 'expired']),
+  outcome: z.enum(['executing', 'executed', 'failed', 'uncertain', 'skipped', 'stale', 'expired']),
 });
 export type RemediationLedgerEntry = z.infer<typeof remediationLedgerEntrySchema>;
 
@@ -850,31 +861,48 @@ function isTriggerStatus(status: Entity['status']): status is TriggerStatus {
   return status === 'down' || status === 'unknown';
 }
 
+export function playbookMatchesTarget(
+  playbook: Playbook,
+  entity: Entity,
+  connectorTypes: readonly string[],
+  options?: { ignoreStatus?: boolean },
+): boolean {
+  const { match } = playbook;
+  if (!options?.ignoreStatus) {
+    if (!isTriggerStatus(entity.status) || !match.triggerStatus.includes(entity.status)) {
+      return false;
+    }
+  }
+  if (match.connectorTypes.length > 0) {
+    const normalizedTypes = new Set(connectorTypes.map((type) => type.toLowerCase()));
+    if (!match.connectorTypes.some((type) => normalizedTypes.has(type.toLowerCase()))) {
+      return false;
+    }
+  }
+  if (match.entityKinds.length > 0 && !match.entityKinds.includes(entity.kind)) {
+    return false;
+  }
+  if (match.groupPattern) {
+    if (!entity.group || !matchesWildcard(entity.group, match.groupPattern)) {
+      return false;
+    }
+  }
+  if (match.namePattern && !matchesWildcard(entity.name, match.namePattern)) {
+    return false;
+  }
+  return true;
+}
+
 export function matchPlaybook(
   playbooks: readonly Playbook[],
   entity: Entity,
   connectorTypes: readonly string[],
 ): Playbook | undefined {
   if (!isTriggerStatus(entity.status)) return undefined;
-  const normalizedTypes = new Set(connectorTypes.map((type) => type.toLowerCase()));
 
-  const candidates = playbooks.filter((playbook) => {
-    if (!playbook.enabled) return false;
-    const { match } = playbook;
-    if (!match.triggerStatus.includes(entity.status as TriggerStatus)) return false;
-    if (
-      match.connectorTypes.length > 0 &&
-      !match.connectorTypes.some((type) => normalizedTypes.has(type.toLowerCase()))
-    ) {
-      return false;
-    }
-    if (match.entityKinds.length > 0 && !match.entityKinds.includes(entity.kind)) return false;
-    if (match.groupPattern) {
-      if (!entity.group || !matchesWildcard(entity.group, match.groupPattern)) return false;
-    }
-    if (match.namePattern && !matchesWildcard(entity.name, match.namePattern)) return false;
-    return true;
-  });
+  const candidates = playbooks.filter(
+    (playbook) => playbook.enabled && playbookMatchesTarget(playbook, entity, connectorTypes),
+  );
 
   if (candidates.length === 0) return undefined;
 

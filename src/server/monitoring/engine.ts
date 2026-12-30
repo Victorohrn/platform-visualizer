@@ -62,8 +62,8 @@ export interface MonitorEngineOptions {
   verifyOptions?: Pick<VerifyHealthOptions, 'timeoutMs' | 'pollIntervalMs'>;
 }
 
-const SYSTEM_ACTOR: ActorContext = { actor: 'system-monitor', role: 'admin', authMode: 'loopback' };
-const LOCAL_ACTOR: ActorContext = { actor: 'local-operator', role: 'admin', authMode: 'loopback' };
+const SYSTEM_ACTOR: ActorContext = { actor: 'system-monitor', role: 'admin', authMode: 'loopback', verifiedIdentity: true };
+const LOCAL_ACTOR: ActorContext = { actor: 'local-operator', role: 'admin', authMode: 'loopback', verifiedIdentity: true };
 const SHUTDOWN_DRAIN_MS = 10_000;
 
 const KIND_PRIORITY: Record<string, number> = {

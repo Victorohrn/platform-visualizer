@@ -9,6 +9,8 @@ export interface ActorContext {
   actor: string;
   role: MonitoringRole;
   authMode: AuthConfig['mode'];
+  verifiedIdentity: boolean;
+  roleUnconfigured?: boolean;
 }
 
 export interface HeaderLookup {
@@ -29,6 +31,26 @@ function parseHeaderName(value: string): string {
     throw new Error(`AUTH_PROXY_HEADER "${value}" is not a valid HTTP header name.`);
   }
   return value.toLowerCase();
+}
+
+function parseUserList(raw: string | undefined): Set<string> {
+  if (!raw) return new Set();
+  return new Set(
+    raw
+      .split(',')
+      .map((entry) => entry.trim().toLowerCase())
+      .filter(Boolean),
+  );
+}
+
+export function hasExplicitRbacConfig(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.AUTH_PROXY_ROLE_HEADER?.trim()) return true;
+  return (
+    parseUserList(env.MONITORING_ADMIN_USERS).size > 0 ||
+    parseUserList(env.MONITORING_APPROVER_USERS).size > 0 ||
+    parseUserList(env.MONITORING_OPERATOR_USERS).size > 0 ||
+    parseUserList(env.MONITORING_VIEWER_USERS).size > 0
+  );
 }
 
 export function parseAuthConfig(env: NodeJS.ProcessEnv, host: string): AuthConfig {
@@ -81,36 +103,21 @@ export function parseAuthConfig(env: NodeJS.ProcessEnv, host: string): AuthConfi
     );
   }
 
+  if (
+    config.mode === 'password' &&
+    (hasExplicitRbacConfig(env) || env.MONITORING_REQUIRE_SEPARATE_APPROVER?.trim().toLowerCase() === 'true')
+  ) {
+    throw new Error(
+      'Per-user monitoring RBAC and separate-approver policies require AUTH_MODE=proxy with AUTH_PROXY_HEADER. Shared PLATFORM_PASSWORD mode has a single principal.',
+    );
+  }
+
   return config;
 }
 
 function sanitizeActor(raw: string | undefined, fallback: string): string {
   const cleaned = (raw ?? '').replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 100);
   return cleaned.length > 0 ? cleaned : fallback;
-}
-
-function extractBasicAuthUser(headerValue: string | undefined): string | undefined {
-  if (!headerValue) return undefined;
-  const match = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(headerValue.trim());
-  if (!match) return undefined;
-  try {
-    const decoded = Buffer.from(match[1]!, 'base64').toString('utf8');
-    const colonIndex = decoded.indexOf(':');
-    const username = colonIndex >= 0 ? decoded.slice(0, colonIndex) : decoded;
-    return username.trim() || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function parseUserList(raw: string | undefined): Set<string> {
-  if (!raw) return new Set();
-  return new Set(
-    raw
-      .split(',')
-      .map((entry) => entry.trim().toLowerCase())
-      .filter(Boolean),
-  );
 }
 
 function resolveEnvRole(actor: string, env: NodeJS.ProcessEnv): { configured: boolean; role?: MonitoringRole } {
@@ -164,24 +171,32 @@ export function resolveActor(
 ): ActorContext {
   switch (auth.mode) {
     case 'loopback':
-      return { actor: 'local-operator', role: 'admin', authMode: 'loopback' };
-    case 'password': {
-      const authHeader = headers.get('authorization') ?? headers.get('Authorization');
-      const actor = sanitizeActor(extractBasicAuthUser(authHeader), 'password-user');
-      const envRole = resolveEnvRole(actor, env);
-      const role: MonitoringRole = envRole.configured ? (envRole.role ?? 'viewer') : 'admin';
-      return { actor, role, authMode: 'password' };
-    }
+      return { actor: 'local-operator', role: 'admin', authMode: 'loopback', verifiedIdentity: true };
+    case 'password':
+      return { actor: 'shared-password-operator', role: 'admin', authMode: 'password', verifiedIdentity: false };
     case 'proxy': {
-      const rawUser = auth.userHeader ? headers.get(auth.userHeader) : undefined;
-      const actor = sanitizeActor(rawUser, 'proxy-user');
+      if (!auth.userHeader) {
+        return { actor: 'anonymous-proxy', role: 'viewer', authMode: 'proxy', verifiedIdentity: false };
+      }
+      const actor = sanitizeActor(headers.get(auth.userHeader), '');
+      if (!actor) {
+        return { actor: 'anonymous-proxy', role: 'viewer', authMode: 'proxy', verifiedIdentity: false };
+      }
       const headerRole = resolveProxyHeaderRole(headers, env);
       const envRole = resolveEnvRole(actor, env);
       const roleEnforcementEnabled = headerRole.configured || envRole.configured;
-      const role: MonitoringRole = roleEnforcementEnabled
-        ? (higherRole(headerRole.role, envRole.role) ?? 'viewer')
-        : 'admin';
-      return { actor, role, authMode: 'proxy' };
+      if (roleEnforcementEnabled) {
+        const role: MonitoringRole = higherRole(headerRole.role, envRole.role) ?? 'viewer';
+        return { actor, role, authMode: 'proxy', verifiedIdentity: true };
+      }
+      const requireRbac = env.MONITORING_REQUIRE_RBAC?.trim().toLowerCase() === 'true';
+      return {
+        actor,
+        role: requireRbac ? 'viewer' : 'admin',
+        authMode: 'proxy',
+        verifiedIdentity: true,
+        roleUnconfigured: true,
+      };
     }
     default: {
       const _exhaustive: never = auth;

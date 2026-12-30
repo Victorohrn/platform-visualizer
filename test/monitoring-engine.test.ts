@@ -670,7 +670,12 @@ test('RBAC roles, anti-escalation, separate approver, disabled playbook rejectio
   // Viewer can read actor, incidents, audit -> 200; denied on troubleshoot & config update -> 403
   const actorRes = await api('actor', 'GET', undefined, { 'x-user': 'valerie', 'x-role': 'viewer' });
   assert.equal(actorRes.status, 200);
-  assert.deepEqual(await actorRes.json(), { actor: 'valerie', role: 'viewer', authMode: 'proxy' });
+  assert.deepEqual(await actorRes.json(), {
+    actor: 'valerie',
+    role: 'viewer',
+    authMode: 'proxy',
+    verifiedIdentity: true,
+  });
 
   assert.equal((await api('incidents', 'GET', undefined, { 'x-user': 'valerie', 'x-role': 'viewer' })).status, 200);
   assert.equal((await api('troubleshoot', 'POST', { entityId }, { 'x-user': 'valerie', 'x-role': 'viewer' })).status, 403);

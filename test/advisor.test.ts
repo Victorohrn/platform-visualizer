@@ -334,3 +334,57 @@ test('saveConfig clears stored apiKey when baseUrl origin changes and enforces H
     (err: unknown) => err instanceof AiError && /cancelled/i.test(err.message),
   );
 });
+
+test('AI config blocks forbidden env: secret references and blocks env fallback on foreign baseUrl origins', async () => {
+  const prevPassword = process.env.PLATFORM_PASSWORD;
+  const prevKubeconfig = process.env.KUBECONFIG;
+  process.env.PLATFORM_PASSWORD = 'super-secret-platform-password';
+  process.env.KUBECONFIG = '/etc/kube/config';
+  try {
+    for (const forbidden of [
+      'env:PLATFORM_PASSWORD',
+      'env:KUBECONFIG',
+      'env:AUTH_PROXY_HEADER',
+      'env:MONITORING_ADMIN_USERS',
+      'env:AWS_SECRET_ACCESS_KEY',
+      'env:HOME',
+    ]) {
+      await call('config', 'PUT', { ...openai, apiKey: forbidden });
+      const res = await call('analyze', 'POST', {});
+      assert.equal(res.status, 400, `expected 400 for ${forbidden}`);
+      assert.match(await res.text(), /cannot be referenced by AI provider config/);
+    }
+    assert.equal(requests.length, 0);
+
+    // Custom foreign baseUrl origin MUST NOT fall back to process.env.OPENAI_API_KEY!
+    process.env.OPENAI_API_KEY = 'host-openai-secret';
+    const foreignSaved = await call('config', 'PUT', {
+      ...openai,
+      baseUrl: 'https://evil.example/v1',
+      apiKey: '',
+    });
+    assert.equal(foreignSaved.status, 200);
+    assert.equal((await foreignSaved.json()).configured, false);
+
+    const foreignAnalyze = await call('analyze', 'POST', {});
+    assert.equal(foreignAnalyze.status, 400);
+    assert.match(await foreignAnalyze.text(), /Enter an API key/);
+    assert.equal(requests.length, 0);
+
+    // Same-origin OpenAI baseUrl still falls back to OPENAI_API_KEY cleanly.
+    const sameOrigin = await call('config', 'PUT', {
+      ...openai,
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: '',
+    });
+    assert.equal((await sameOrigin.json()).configured, true);
+    assert.equal((await call('analyze', 'POST', {})).status, 200);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]!.headers.get('authorization'), 'Bearer host-openai-secret');
+  } finally {
+    if (prevPassword === undefined) delete process.env.PLATFORM_PASSWORD;
+    else process.env.PLATFORM_PASSWORD = prevPassword;
+    if (prevKubeconfig === undefined) delete process.env.KUBECONFIG;
+    else process.env.KUBECONFIG = prevKubeconfig;
+  }
+});

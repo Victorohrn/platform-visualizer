@@ -141,3 +141,119 @@ test('sha256Hex returns deterministic SHA-256 hex digests', () => {
     '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824',
   );
 });
+
+test('redactText redacts numeric, boolean, null, and unquoted JSON sensitive values while keeping valid JSON', () => {
+  const input = JSON.stringify({
+    password: 12345,
+    pin: 9999,
+    secret: true,
+    token: null,
+    apiKey: 998877,
+    replicas: 3,
+    enabled: true,
+  });
+  const redacted = redactText(input);
+  const parsed = JSON.parse(redacted) as Record<string, unknown>;
+  assert.equal(parsed.password, '[REDACTED]');
+  assert.equal(parsed.pin, '[REDACTED]');
+  assert.equal(parsed.secret, '[REDACTED]');
+  assert.equal(parsed.token, '[REDACTED]');
+  assert.equal(parsed.apiKey, '[REDACTED]');
+  assert.equal(parsed.replicas, 3);
+  assert.equal(parsed.enabled, true);
+
+  assert.equal(redactText('{"password": hunter2}'), '{"password": "[REDACTED]"}');
+});
+
+test('redactText redacts multiword passwords, passphrases, and space-separated env assignments', () => {
+  assert.equal(redactText('password=my secret pass'), 'password=[REDACTED]');
+  assert.equal(redactText('password="my secret pass"'), 'password=[REDACTED]');
+  assert.equal(redactText('password=my secret pass; host=db.internal'), 'password=[REDACTED]; host=db.internal');
+  assert.equal(redactText('password=my secret pass, user=app'), 'password=[REDACTED], user=app');
+  assert.equal(redactText('password=my secret pass\nnext=ok'), 'password=[REDACTED]\nnext=ok');
+  assert.equal(redactText('passphrase: my secret phrase'), 'passphrase: [REDACTED]');
+  assert.equal(redactText('passphrase=mysecret'), 'passphrase=[REDACTED]');
+  assert.equal(redactText('PGPASSWORD hunter2'), 'PGPASSWORD [REDACTED]');
+  assert.equal(redactText('The environment variable OPENAI_API_KEY is not set'), 'The environment variable OPENAI_API_KEY is not set');
+});
+
+test('redactText redacts Cookie, Set-Cookie, URL query secrets, CLI flags, Slack webhooks, and Sentry DSNs', () => {
+  assert.equal(
+    redactText('Cookie: session=abc; csrf=xyz; auth_token=123'),
+    'Cookie: session=[REDACTED]; csrf=[REDACTED]; auth_token=[REDACTED]',
+  );
+  assert.equal(
+    redactText('Set-Cookie: sid=secret123; Path=/; HttpOnly; Secure'),
+    'Set-Cookie: sid=[REDACTED]; Path=/; HttpOnly; Secure',
+  );
+  assert.equal(
+    redactText('GET https://api.example.com/v1?user=app&password=secret&token=xyz&api_key=123&sig=abc'),
+    'GET https://api.example.com/v1?user=app&password=[REDACTED]&token=[REDACTED]&api_key=[REDACTED]&sig=[REDACTED]',
+  );
+  assert.equal(redactText('mysql -u root -pSuperSecret prod_db'), 'mysql -u root -p[REDACTED] prod_db');
+  assert.equal(redactText('mysql -u root -p SuperSecret prod_db'), 'mysql -u root -p [REDACTED] prod_db');
+  assert.equal(redactText('tool --password=SuperSecret --host=db'), 'tool --password=[REDACTED] --host=db');
+  assert.equal(redactText('tool --password SuperSecret --host=db'), 'tool --password [REDACTED] --host=db');
+  assert.equal(redactText('tool --token=abc --api-key=xyz'), 'tool --token=[REDACTED] --api-key=[REDACTED]');
+  assert.equal(
+    redactText(`POST https://hooks.slack.com/services/${['T00000000', 'B00000000', 'XXXXXXXXXXXXXXXXXXXXXXXX'].join('/')}`),
+    'POST https://hooks.slack.com/services/[REDACTED]',
+  );
+  assert.equal(
+    redactText('Sentry DSN https://deadbeef1234@o123.ingest.sentry.io/456'),
+    'Sentry DSN https://[REDACTED]@o123.ingest.sentry.io/456',
+  );
+
+  // Redaction is idempotent across repeated invocations.
+  const combined =
+    'Cookie: session=abc; csrf=xyz\nDB_PASSWORD=hunter2\nhttps://deadbeef@o123.ingest.sentry.io/456?token=abc';
+  const once = redactText(combined);
+  assert.equal(redactText(once), once);
+});
+
+test('redactRecord replaces entire sensitive-key values and structured env { name, value } entries', () => {
+  for (const key of [
+    'passphrase',
+    'pin',
+    'userPin',
+    'dsn',
+    'sentryDsn',
+    'webhook',
+    'cookie',
+    'set-cookie',
+    'private',
+    'cert',
+    'tlsCert',
+    'key_id',
+    'secret_key',
+    'access_key',
+  ]) {
+    assert.equal(isSensitiveKey(key), true, `expected ${key} to be sensitive`);
+  }
+  assert.equal(isSensitiveKey('alpine'), false);
+  assert.equal(isSensitiveKey('certain'), false);
+
+  const cleaned = redactRecord({
+    credentials: { user: 'root', pass: 'hunter2' },
+    cookies: ['a=1', 'b=2'],
+    pin: 9999,
+    secret: true,
+    token: null,
+    env: [
+      { name: 'DB_PASSWORD', value: 1234 },
+      { name: 'SENTRY_DSN', value: 'https://deadbeef@o123.ingest.sentry.io/1' },
+      { name: 'APP_ENV', value: 'production' },
+    ],
+  }) as Record<string, unknown>;
+
+  assert.equal(cleaned.credentials, '[REDACTED]');
+  assert.equal(cleaned.cookies, '[REDACTED]');
+  assert.equal(cleaned.pin, '[REDACTED]');
+  assert.equal(cleaned.secret, '[REDACTED]');
+  assert.equal(cleaned.token, '[REDACTED]');
+  assert.deepEqual(cleaned.env, [
+    { name: 'DB_PASSWORD', value: '[REDACTED]' },
+    { name: 'SENTRY_DSN', value: '[REDACTED]' },
+    { name: 'APP_ENV', value: 'production' },
+  ]);
+});

@@ -82,14 +82,52 @@ const adapters: Record<AiProviderId, Adapter> = {
   },
 };
 
+const FORBIDDEN_ENV_PATTERNS: readonly RegExp[] = [
+  /^PLATFORM_PASSWORD$/i,
+  /^AUTH_PROXY_/i,
+  /^MONITORING_/i,
+  /^KUBECONFIG$/i,
+  /^DATABASE_URL$/i,
+  /^AWS_SECRET_/i,
+  /^AWS_SESSION_TOKEN$/i,
+  /^GOOGLE_APPLICATION_CREDENTIALS$/i,
+  /^SSH_/i,
+  /^HOME$/i,
+  /^PATH$/i,
+  /^USER$/i,
+];
+
+function isForbiddenEnvVar(name: string): boolean {
+  return FORBIDDEN_ENV_PATTERNS.some((pattern) => pattern.test(name));
+}
+
+export function usesDefaultProviderOrigin(baseUrl: string, defaultBaseUrl: string): boolean {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return true;
+  if (!defaultBaseUrl.trim()) return false;
+  try {
+    return new URL(trimmed).origin === new URL(defaultBaseUrl).origin;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveAiKey(config: StoredAdvisorConfig): string {
   const name = /^env:([A-Za-z_][A-Za-z0-9_]*)$/.exec(config.apiKey)?.[1];
   if (name) {
+    if (isForbiddenEnvVar(name)) {
+      throw new AiError(`Environment variable ${name} cannot be referenced by AI provider config.`);
+    }
     const value = process.env[name]?.trim();
     if (!value) throw new AiError(`The environment variable ${name} is not set`);
     return value;
   }
-  return config.apiKey || process.env[AI_PROVIDERS[config.provider].envKey]?.trim() || '';
+  if (config.apiKey) return config.apiKey;
+  const meta = AI_PROVIDERS[config.provider];
+  if (!usesDefaultProviderOrigin(config.baseUrl, meta.defaultBaseUrl)) {
+    return '';
+  }
+  return process.env[meta.envKey]?.trim() || '';
 }
 
 const MAX_AI_RESPONSE_BYTES = 512 * 1024;

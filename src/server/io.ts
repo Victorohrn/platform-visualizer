@@ -9,6 +9,7 @@ export interface RequestOptions {
   body?: unknown;
   signal?: AbortSignal;
   socketPath?: string;
+  maxBytes?: number;
   tls?: { ca?: string; cert?: string; key?: string; insecure?: boolean };
 }
 
@@ -27,6 +28,7 @@ export class HttpError extends Error {
 }
 
 const REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_RESPONSE_BYTES = 20 * 1024 * 1024;
 
 /** `fetch` cannot use unix sockets or per-request certificates, and connectors need both. */
 export function request(url: string | URL, options: RequestOptions = {}): Promise<Reply> {
@@ -46,10 +48,15 @@ export function request(url: string | URL, options: RequestOptions = {}): Promis
   const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   const where = `${target.host || options.socketPath}${target.pathname}`;
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
 
   return new Promise((resolve, reject) => {
-    const fail = (error: Error) =>
+    let settled = false;
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
       reject(timeout.aborted ? new Error(`No answer from ${where} within ${REQUEST_TIMEOUT_MS / 1000} seconds`) : error);
+    };
     const send = target.protocol === 'https:' ? https.request : http.request;
     const outgoing = send(
       target,
@@ -64,11 +71,33 @@ export function request(url: string | URL, options: RequestOptions = {}): Promis
         rejectUnauthorized: !options.tls?.insecure,
       },
       (incoming) => {
+        const declaredLength = Number(incoming.headers['content-length']);
+        if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+          settled = true;
+          incoming.destroy();
+          outgoing.destroy();
+          reject(new Error(`Response from ${where} exceeded the ${maxBytes} byte limit`));
+          return;
+        }
         const chunks: Buffer[] = [];
-        incoming.on('data', (chunk: Buffer) => chunks.push(chunk));
+        let totalBytes = 0;
+        incoming.on('data', (chunk: Buffer) => {
+          if (settled) return;
+          totalBytes += chunk.byteLength;
+          if (totalBytes > maxBytes) {
+            settled = true;
+            incoming.destroy();
+            outgoing.destroy();
+            reject(new Error(`Response from ${where} exceeded the ${maxBytes} byte limit`));
+            return;
+          }
+          chunks.push(chunk);
+        });
         incoming.on('error', fail);
         incoming.on('end', () => {
-          const body = Buffer.concat(chunks);
+          if (settled) return;
+          settled = true;
+          const body = Buffer.concat(chunks, totalBytes);
           const status = incoming.statusCode ?? 0;
           if (status >= 200 && status < 300) resolve({ status, headers: incoming.headers, body });
           else reject(new HttpError(status, `${where} answered ${status}${explain(body)}`));

@@ -20,7 +20,7 @@ import {
   type PlatformContext,
   type PlatformDetection,
 } from '../shared/advisor.ts';
-import { AiError, generateAiJson, prepareAiConfig, type AiPrompts } from './ai.ts';
+import { AiError, generateAiJson, prepareAiConfig, usesDefaultProviderOrigin, type AiPrompts } from './ai.ts';
 import type { Platform } from './platform.ts';
 import type { Store } from './store.ts';
 
@@ -86,7 +86,8 @@ export class Advisor {
   getConfig(): AdvisorConfigInfo {
     const config = this.store.getAdvisorConfig();
     const meta = AI_PROVIDERS[config?.provider ?? 'openai'];
-    return sanitizeAdvisorConfig(config, Boolean(process.env[meta.envKey]?.trim()));
+    const envKeyAllowed = !config || usesDefaultProviderOrigin(config.baseUrl, meta.defaultBaseUrl);
+    return sanitizeAdvisorConfig(config, envKeyAllowed && Boolean(process.env[meta.envKey]?.trim()));
   }
 
   saveConfig(input: AdvisorConfigInput): AdvisorConfigInfo {

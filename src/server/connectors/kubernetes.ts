@@ -27,7 +27,18 @@ type Ingress = Resource<{ ingressClassName?: string; defaultBackend?: Backend; r
 
 interface Connection { server: string; tls: RequestOptions['tls']; headers: Record<string, string>; name: string }
 
-export async function readKubeconfig(source: string, contextName: string, baseDirectory: string, signal?: AbortSignal): Promise<Connection> {
+export interface ReadKubeconfigOptions {
+  inlineSource?: boolean;
+  allowFileRefs?: boolean;
+}
+
+export async function readKubeconfig(
+  source: string,
+  contextName: string,
+  baseDirectory: string,
+  signal?: AbortSignal,
+  options?: ReadKubeconfigOptions,
+): Promise<Connection> {
   const config = parseYaml<{
     'current-context'?: string;
     contexts?: { name: string; context: { cluster: string; user: string } }[];
@@ -41,14 +52,40 @@ export async function readKubeconfig(source: string, contextName: string, baseDi
   if (!cluster?.server) throw new Error(`The kubeconfig has no cluster named "${context.cluster}"`);
   const user = config.users?.find((u) => u.name === context.user)?.user ?? {};
 
+  const disallowFileRefs =
+    process.env.KUBECONFIG_DISALLOW_FILE_REFS === 'true' ||
+    options?.allowFileRefs === false ||
+    (options?.inlineSource === true && options?.allowFileRefs !== true);
+
   const pem = async (holder: Record<string, any>, key: string): Promise<string | undefined> => {
     if (holder[`${key}-data`]) return Buffer.from(String(holder[`${key}-data`]), 'base64').toString('utf8');
-    return holder[key] ? readFile(resolve(baseDirectory, String(holder[key])), 'utf8') : undefined;
+    if (holder[key]) {
+      if (disallowFileRefs) {
+        throw new Error(
+          `Kubeconfig file reference "${key}" is not allowed for inline kubeconfigs or when KUBECONFIG_DISALLOW_FILE_REFS=true. Embed "${key}-data" inline instead.`,
+        );
+      }
+      return readFile(resolve(baseDirectory, String(holder[key])), 'utf8');
+    }
+    return undefined;
   };
   let cert = await pem(user, 'client-certificate');
   let key = await pem(user, 'client-key');
-  let token: string | undefined = user.token ?? (user.tokenFile ? (await readFile(resolve(baseDirectory, user.tokenFile), 'utf8')).trim() : undefined);
+  let token: string | undefined = user.token;
+  if (!token && user.tokenFile) {
+    if (disallowFileRefs) {
+      throw new Error(
+        'Kubeconfig file reference "tokenFile" is not allowed for inline kubeconfigs or when KUBECONFIG_DISALLOW_FILE_REFS=true. Embed "token" inline instead.',
+      );
+    }
+    token = (await readFile(resolve(baseDirectory, String(user.tokenFile)), 'utf8')).trim();
+  }
   if (user.exec) {
+    if (process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG === 'true') {
+      throw new Error(
+        'Kubeconfig exec credential plugins are disabled by MONITORING_DISALLOW_EXEC_KUBECONFIG=true.',
+      );
+    }
     const env = Object.fromEntries((user.exec.env ?? []).map((e: { name: string; value: string }) => [e.name, e.value]));
     const execInfo = JSON.stringify({ apiVersion: user.exec.apiVersion, kind: 'ExecCredential', spec: { interactive: false } });
     const { status } = parseJson<{ status?: Record<string, string> }>(`The answer of "${user.exec.command}"`, await run(user.exec.command, user.exec.args ?? [], { signal, env: { ...env, KUBERNETES_EXEC_INFO: execInfo } }));
@@ -75,11 +112,20 @@ export const kubernetes: ConnectorDefinition = {
     { key: 'kubeconfig', label: 'Kubeconfig contents', type: 'secret', help: 'Used instead of the file when filled in.' },
     { key: 'context', label: 'Context', type: 'text', help: 'Leave empty for the current context.' },
     { key: 'exclude', label: 'Namespaces to leave out', type: 'text', default: 'kube-system kube-public kube-node-lease' },
+    { key: 'remediationKubeconfig', label: 'Remediation kubeconfig (optional)', type: 'secret', help: 'Separate least-privilege kubeconfig used only for monitoring remediation writes. Keeps the discovery kubeconfig read-only.' },
+    { key: 'remediationContext', label: 'Remediation context (optional)', type: 'text', help: 'Context inside the remediation kubeconfig.' },
   ],
   async collect(context) {
     const { config, signal } = context;
+    const inlineKubeconfig = text(config, 'kubeconfig');
     const path = (text(config, 'path') || DEFAULT_KUBECONFIG).replace(/^~(?=\/)/, homedir());
-    const connection = await readKubeconfig(text(config, 'kubeconfig') || (await readFile(path, 'utf8')), text(config, 'context'), dirname(path), signal);
+    const connection = await readKubeconfig(
+      inlineKubeconfig || (await readFile(path, 'utf8')),
+      text(config, 'context'),
+      dirname(path),
+      signal,
+      { inlineSource: Boolean(inlineKubeconfig) },
+    );
 
     const all = async <T>(resource: string): Promise<T[]> => {
       const items: T[] = [];

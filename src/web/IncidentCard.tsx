@@ -36,6 +36,7 @@ import { mapHash, SeverityTag } from './parts.tsx';
 const STATUS_META: Record<IncidentStatus, { label: string; tone: string }> = {
   open: { label: 'Open', tone: 'down' },
   investigating: { label: 'Investigating', tone: 'needs' },
+  investigated: { label: 'Investigated', tone: 'at-risk' },
   awaiting_approval: { label: 'Awaiting approval', tone: 'at-risk' },
   remediating: { label: 'Remediating', tone: 'needs' },
   verifying: { label: 'Verifying', tone: 'needs' },
@@ -86,6 +87,7 @@ const REMEDIATION_META: Record<RemediationStatus, { label: string; tone: string 
   approved: { label: 'Approved', tone: 'needs' },
   executing: { label: 'Executing', tone: 'needs' },
   executed: { label: 'Executed', tone: 'up' },
+  uncertain: { label: 'Uncertain', tone: 'at-risk' },
   skipped: { label: 'Skipped', tone: 'low' },
   failed: { label: 'Failed', tone: 'down' },
   expired: { label: 'Expired', tone: 'low' },

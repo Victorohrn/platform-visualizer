@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import * as http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, test } from 'node:test';
-import { IncidentConflictError, Store } from '../src/server/store.ts';
+import { readKubeconfig } from '../src/server/connectors/kubernetes.ts';
+import { request } from '../src/server/io.ts';
+import { IncidentConflictError, Store, hasProtectedRemediation } from '../src/server/store.ts';
 import { type Entity, type Topology } from '../src/shared/model.ts';
 import {
   BUILTIN_PLAYBOOKS,
@@ -31,6 +34,7 @@ import {
   mergePlaybooks,
   monitoringConfigInputSchema,
   playbookInputSchema,
+  playbookMatchesTarget,
   playbookSchema,
   remediationLedgerEntrySchema,
   scanResponseSchema,
@@ -693,7 +697,7 @@ test('Store enforces optimistic concurrency, quarantines corrupt rows, commits a
   const rawDb = new DatabaseSync(join(directory, 'platform-visualizer.db'));
   try {
     const versionRow = rawDb.prepare('PRAGMA user_version').get() as { user_version: number };
-    assert.equal(versionRow.user_version, 2);
+    assert.equal(versionRow.user_version, 3);
     rawDb
       .prepare(
         "INSERT INTO incidents (id, entity_id, status, opened_at, updated_at, version, incident) VALUES ('inc-corrupt-json', 'e1', 'open', '2026-01-01T10:00:00Z', '2026-01-01T10:03:00Z', 1, '{not-json')",
@@ -824,5 +828,498 @@ test('Store migrates legacy incidents table lacking version and canonical_target
     }
   } finally {
     rmSync(legacyDir, { recursive: true, force: true });
+  }
+});
+
+test('investigated status, uncertain remediation, extended schemas, and playbookMatchesTarget', () => {
+  assert.ok(INCIDENT_STATUSES.includes('investigated'));
+  assert.equal(isActiveIncidentStatus('investigated'), true);
+  assert.equal(canTransitionIncident('investigating', 'investigated'), true);
+  assert.equal(canTransitionIncident('awaiting_approval', 'investigated'), true);
+  assert.equal(canTransitionIncident('investigated', 'investigating'), true);
+  assert.equal(canTransitionIncident('investigated', 'resolved'), true);
+  assert.equal(canTransitionIncident('investigated', 'failed'), true);
+  assert.equal(canTransitionIncident('investigated', 'remediating'), false);
+
+  assert.ok(REMEDIATION_STATUSES.includes('uncertain'));
+  assert.equal(DEFAULT_MONITORING_CONFIG.verifyTimeoutSeconds, 120);
+  assert.equal(
+    monitoringConfigInputSchema.parse({
+      enabled: true,
+      cooldownMinutes: 10,
+      autoResolveOnRecovery: true,
+      verifyTimeoutSeconds: 45,
+    }).verifyTimeoutSeconds,
+    45,
+  );
+  assert.throws(() =>
+    monitoringConfigInputSchema.parse({
+      enabled: true,
+      cooldownMinutes: 10,
+      autoResolveOnRecovery: true,
+      verifyTimeoutSeconds: 2,
+    }),
+  );
+
+  const plan = executionPlanSchema.parse({
+    operationId: 'op-ext',
+    clusterName: 'prod',
+    clusterKey: 'k8s-cluster:uid-1',
+    connectorId: 'k8s-1',
+    namespace: 'prod',
+    resourceKind: 'Deployment',
+    resourceName: 'api',
+    resourceUid: 'uid-dep',
+    sourceEntityId: 'k8s:service:prod/api-svc',
+    expectedGeneration: 3,
+    expectedResourceVersion: '99',
+    expectedReplicas: 2,
+    targetReplicaSetUid: 'uid-rs-prev',
+    capturedAt: '2026-01-01T10:00:00.000Z',
+    expiresAt: '2026-01-01T11:00:00.000Z',
+    playbookId: 'builtin-k8s-workload-recovery',
+  });
+  assert.equal(plan.targetReplicaSetUid, 'uid-rs-prev');
+  assert.equal(plan.sourceEntityId, 'k8s:service:prod/api-svc');
+  assert.equal(plan.expectedReplicas, 2);
+  assert.equal(plan.clusterKey, 'k8s-cluster:uid-1');
+
+  const inc = incidentSchema.parse(
+    makeIncident({
+      id: 'inc-inv',
+      status: 'investigated',
+      includeRca: true,
+      cancelled: false,
+      plannedRemediations: [
+        {
+          stepId: 's1',
+          action: 'k8s_restart_workload',
+          title: 'Restart',
+          target: 'prod/api',
+          rationale: 'Network dropped mid-request',
+          status: 'uncertain',
+        },
+      ],
+    }),
+  );
+  assert.equal(inc.includeRca, true);
+  assert.equal(inc.cancelled, false);
+  assert.equal(hasProtectedRemediation(inc), 1);
+
+  store.createIncident(inc);
+  assert.deepEqual(
+    store.listActiveIncidents().map((i) => i.id),
+    ['inc-inv'],
+  );
+
+  // playbookMatchesTarget enforces connectorTypes, entityKinds, groupPattern, namePattern, and optional status
+  const k8sWorkloadPb = BUILTIN_PLAYBOOKS.find((p) => p.id === 'builtin-k8s-workload-recovery')!;
+  const upWorkload = makeEntity({ kind: 'workload', name: 'api', group: 'prod', status: 'up' });
+  const downNode = makeEntity({ kind: 'server', name: 'node-1', status: 'down' });
+  assert.equal(playbookMatchesTarget(k8sWorkloadPb, upWorkload, ['kubernetes']), false);
+  assert.equal(playbookMatchesTarget(k8sWorkloadPb, upWorkload, ['kubernetes'], { ignoreStatus: true }), true);
+  assert.equal(playbookMatchesTarget(k8sWorkloadPb, upWorkload, ['proxmox'], { ignoreStatus: true }), false);
+  assert.equal(playbookMatchesTarget(k8sWorkloadPb, downNode, ['kubernetes'], { ignoreStatus: true }), false);
+
+  const scopedPb: Playbook = {
+    ...k8sWorkloadPb,
+    id: 'scoped-pb',
+    match: {
+      connectorTypes: ['kubernetes'],
+      entityKinds: ['workload'],
+      triggerStatus: ['down'],
+      groupPattern: 'prod-*',
+      namePattern: 'pay-*',
+    },
+  };
+  assert.equal(
+    playbookMatchesTarget(scopedPb, makeEntity({ group: 'prod-eu', name: 'pay-api', status: 'up' }), ['kubernetes'], {
+      ignoreStatus: true,
+    }),
+    true,
+  );
+  assert.equal(
+    playbookMatchesTarget(scopedPb, makeEntity({ group: 'staging', name: 'pay-api', status: 'down' }), ['kubernetes'], {
+      ignoreStatus: true,
+    }),
+    false,
+  );
+  assert.equal(
+    playbookMatchesTarget(scopedPb, makeEntity({ group: 'prod-eu', name: 'billing-api', status: 'down' }), ['kubernetes'], {
+      ignoreStatus: true,
+    }),
+    false,
+  );
+});
+
+test('Store enforces insert-only createIncident/createPlaybook, SQL protected pruning, ledger updates, bounded retention, and commitDetectionAtomic', () => {
+  const inc1 = makeIncident({ id: 'inc-unique', status: 'open' });
+  store.createIncident(inc1);
+  assert.throws(() => store.createIncident(inc1), IncidentConflictError);
+
+  const pb: Playbook = {
+    id: 'pb-unique',
+    name: 'Unique Playbook',
+    description: '',
+    instructions: '',
+    enabled: true,
+    builtin: false,
+    mode: 'dry_run',
+    match: { connectorTypes: [], entityKinds: [], triggerStatus: ['down'] },
+    steps: [{ id: 's1', action: 'generate_rca', title: 'RCA', continueOnError: true }],
+  };
+  store.createPlaybook(pb);
+  assert.throws(() => store.createPlaybook(pb));
+
+  // Ledger outcome update & uncertain counting
+  store.recordRemediationAttempt({
+    id: 'led-1',
+    timestamp: '2026-01-01T10:00:00.000Z',
+    canonicalTargetKey: 'k8s-1:prod:Deployment:api',
+    entityId: 'e1',
+    incidentId: 'inc-unique',
+    operationId: 'op-uncertain',
+    action: 'k8s_restart_workload',
+    outcome: 'executing',
+  });
+  store.updateRemediationLedgerOutcome('op-uncertain', 'uncertain');
+  const attempts = store.listRemediationAttempts('k8s-1:prod:Deployment:api');
+  assert.equal(attempts[0]?.outcome, 'uncertain');
+  assert.equal(store.countRecentRemediations('2026-01-01T09:00:00.000Z', 'k8s-1:prod:Deployment:api'), 1);
+
+  // Bounded retention on audit_log and remediation_ledger
+  for (let i = 0; i < 5; i++) {
+    store.appendAuditEvent(
+      {
+        id: `aud-b-${i}`,
+        timestamp: `2026-01-01T10:0${i}:00.000Z`,
+        actor: 'alice',
+        role: 'admin',
+        action: 'test.action',
+        targetType: 'incident',
+        targetId: `inc-${i}`,
+        outcome: 'succeeded',
+        detail: `detail ${i}`,
+      },
+      3,
+    );
+  }
+  assert.deepEqual(
+    store.listAuditEvents(10).map((e) => e.id),
+    ['aud-b-4', 'aud-b-3', 'aud-b-2'],
+  );
+
+  for (let i = 0; i < 5; i++) {
+    store.recordRemediationAttempt(
+      {
+        id: `rem-b-${i}`,
+        timestamp: `2026-01-01T11:0${i}:00.000Z`,
+        canonicalTargetKey: 'k8s-1:prod:Deployment:bounded',
+        entityId: 'e-bounded',
+        incidentId: 'inc-unique',
+        operationId: `op-b-${i}`,
+        action: 'k8s_restart_workload',
+        outcome: 'executed',
+      },
+      3,
+    );
+  }
+  assert.equal(store.listRemediationAttempts('k8s-1:prod:Deployment:bounded', 10).length, 3);
+
+  // Structured failure streaks & commitDetectionAtomic (both success and rollback)
+  const seeded = diffTopologyStates(
+    undefined,
+    { entities: [makeEntity({ id: 'e-det', status: 'down' })], links: [] },
+    new Map([['k8s-1', 'kubernetes']]),
+    '2026-01-01T12:00:00.000Z',
+  );
+  const detInc = makeIncident({ id: 'inc-det-new', entityId: 'e-det', status: 'open', version: 1 });
+  const updatedExisting = { ...inc1, status: 'investigating' as const, updatedAt: '2026-01-01T12:00:00.000Z' };
+  const result = store.commitDetectionAtomic(
+    seeded.next,
+    [
+      {
+        id: 'chg-det',
+        timestamp: '2026-01-01T12:00:00.000Z',
+        entityId: 'e-det',
+        entityName: 'api',
+        entityKind: 'workload',
+        connectorTypes: ['kubernetes'],
+        changeType: 'status_changed',
+        summary: 'api down',
+      },
+    ],
+    {
+      'e-det': {
+        count: 2,
+        lastObservationAt: '2026-01-01T12:00:00.000Z',
+        incidentOpened: true,
+        lastStatus: 'down',
+      },
+    },
+    [detInc],
+    [updatedExisting],
+  );
+  assert.equal(result.created.length, 1);
+  assert.equal(result.updated[0]?.version, 2);
+  assert.deepEqual(store.getFailureStreakEntries()['e-det'], {
+    count: 2,
+    lastObservationAt: '2026-01-01T12:00:00.000Z',
+    incidentOpened: true,
+    lastStatus: 'down',
+  });
+  assert.equal(store.getIncident('inc-det-new')?.id, 'inc-det-new');
+  assert.equal(store.getIncident('inc-unique')?.version, 2);
+
+  // Duplicate newIncident inside commitDetectionAtomic rolls back streak & change writes!
+  assert.throws(
+    () =>
+      store.commitDetectionAtomic(
+        seeded.next,
+        [
+          {
+            id: 'chg-rollback',
+            timestamp: '2026-01-01T12:05:00.000Z',
+            entityId: 'e-det',
+            entityName: 'api',
+            entityKind: 'workload',
+            connectorTypes: ['kubernetes'],
+            changeType: 'status_changed',
+            summary: 'should rollback',
+          },
+        ],
+        { 'e-det': { count: 99, lastObservationAt: '2026-01-01T12:05:00.000Z' } },
+        [detInc],
+        [],
+      ),
+    IncidentConflictError,
+  );
+  assert.equal(store.getFailureStreakEntries()['e-det']?.count, 2);
+  assert.equal(
+    store.listEntityChanges({ entityId: 'e-det' }).some((c) => c.id === 'chg-rollback'),
+    false,
+  );
+
+  // SQL-only protected incident pruning preserves executed/executing/uncertain terminal incidents beyond 500 cap
+  const protectedExecuted = makeIncident({
+    id: 'inc-prot-exec',
+    status: 'resolved',
+    openedAt: '2025-01-01T00:00:00.000Z',
+    updatedAt: '2025-01-01T00:00:00.000Z',
+    plannedRemediations: [
+      {
+        stepId: 's1',
+        action: 'k8s_rollback_deployment',
+        title: 'Rollback',
+        target: 'prod/api',
+        rationale: 'Rolled back',
+        status: 'executed',
+      },
+    ],
+  });
+  const protectedUncertain = makeIncident({
+    id: 'inc-prot-uncertain',
+    status: 'failed',
+    openedAt: '2025-01-01T00:00:01.000Z',
+    updatedAt: '2025-01-01T00:00:01.000Z',
+    plannedRemediations: [
+      {
+        stepId: 's1',
+        action: 'k8s_restart_workload',
+        title: 'Restart',
+        target: 'prod/api',
+        rationale: 'Timeout',
+        status: 'uncertain',
+      },
+    ],
+  });
+  store.createIncident(protectedExecuted);
+  store.createIncident(protectedUncertain);
+
+  const rawDb = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    const insert = rawDb.prepare(
+      'INSERT INTO incidents (id, entity_id, canonical_target_key, status, opened_at, updated_at, version, has_protected_remediation, incident) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    rawDb.exec('BEGIN IMMEDIATE');
+    for (let i = 0; i < 504; i++) {
+      const ts = new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString();
+      const inc = makeIncident({
+        id: `inc-unprot-${String(i).padStart(4, '0')}`,
+        status: 'resolved',
+        openedAt: ts,
+        updatedAt: ts,
+        plannedRemediations: [],
+      });
+      insert.run(inc.id, inc.entityId, null, inc.status, inc.openedAt, inc.updatedAt, 1, 0, JSON.stringify(inc));
+    }
+    rawDb.exec('COMMIT');
+  } finally {
+    rawDb.close();
+  }
+
+  // Trigger pure-SQL prune via one more saveIncident
+  store.createIncident(
+    makeIncident({
+      id: 'inc-unprot-trigger',
+      status: 'resolved',
+      openedAt: '2026-06-01T00:00:00.000Z',
+      updatedAt: '2026-06-01T00:00:00.000Z',
+      plannedRemediations: [],
+    }),
+  );
+
+  assert.equal(store.getIncident('inc-prot-exec')?.id, 'inc-prot-exec');
+  assert.equal(store.getIncident('inc-prot-uncertain')?.id, 'inc-prot-uncertain');
+  assert.equal(store.getIncident('inc-unprot-0000'), undefined);
+  assert.equal(store.getIncident('inc-unprot-0004'), undefined);
+  assert.equal(store.getIncident('inc-unprot-0005')?.id, 'inc-unprot-0005');
+  assert.equal(store.getIncident('inc-unprot-trigger')?.id, 'inc-unprot-trigger');
+});
+
+test('Store migration v2 -> v3 backfills has_protected_remediation on existing rows', () => {
+  const migDir = mkdtempSync(join(tmpdir(), 'pv-v2-store-'));
+  try {
+    const dbPath = join(migDir, 'platform-visualizer.db');
+    const v2Db = new DatabaseSync(dbPath);
+    const execInc = makeIncident({
+      id: 'inc-v2-exec',
+      status: 'resolved',
+      plannedRemediations: [
+        {
+          stepId: 's1',
+          action: 'k8s_rollback_deployment',
+          title: 'Rollback',
+          target: 'prod/api',
+          rationale: 'Done',
+          status: 'executed',
+        },
+      ],
+    });
+    v2Db.exec(`
+      CREATE TABLE incidents (
+        id TEXT PRIMARY KEY,
+        entity_id TEXT NOT NULL,
+        canonical_target_key TEXT,
+        status TEXT NOT NULL,
+        opened_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        incident TEXT NOT NULL
+      ) STRICT;
+    `);
+    v2Db
+      .prepare(
+        'INSERT INTO incidents (id, entity_id, canonical_target_key, status, opened_at, updated_at, version, incident) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(execInc.id, execInc.entityId, null, execInc.status, execInc.openedAt, execInc.updatedAt, 1, JSON.stringify(execInc));
+    v2Db.close();
+
+    const migrated = new Store(migDir);
+    migrated.close();
+
+    const verifyDb = new DatabaseSync(dbPath);
+    try {
+      const row = verifyDb
+        .prepare('SELECT has_protected_remediation FROM incidents WHERE id = ?')
+        .get('inc-v2-exec') as { has_protected_remediation: number };
+      assert.equal(row.has_protected_remediation, 1);
+    } finally {
+      verifyDb.close();
+    }
+  } finally {
+    rmSync(migDir, { recursive: true, force: true });
+  }
+});
+
+test('readKubeconfig enforces MONITORING_DISALLOW_EXEC_KUBECONFIG and blocks file refs on inline kubeconfigs', async () => {
+  const secretFile = join(directory, 'secret.txt');
+  writeFileSync(secretFile, 'top-secret-file-contents', 'utf8');
+
+  const execConfig = `
+current-context: ctx-exec
+contexts: [{ name: ctx-exec, context: { cluster: c1, user: u1 } }]
+clusters: [{ name: c1, cluster: { server: "https://k8s.local:6443" } }]
+users: [{ name: u1, user: { exec: { apiVersion: client.authentication.k8s.io/v1, command: echo, args: ['{"status":{"token":"tok"}}'] } } }]
+`;
+  const prevExecFlag = process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG;
+  process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG = 'true';
+  try {
+    await assert.rejects(
+      readKubeconfig(execConfig, '', directory),
+      /MONITORING_DISALLOW_EXEC_KUBECONFIG=true/,
+    );
+  } finally {
+    if (prevExecFlag === undefined) delete process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG;
+    else process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG = prevExecFlag;
+  }
+
+  const fileRefTokenConfig = `
+current-context: ctx-file
+contexts: [{ name: ctx-file, context: { cluster: c1, user: u1 } }]
+clusters: [{ name: c1, cluster: { server: "https://k8s.local:6443" } }]
+users: [{ name: u1, user: { tokenFile: "${secretFile}" } }]
+`;
+  const fileRefCaConfig = `
+current-context: ctx-ca
+contexts: [{ name: ctx-ca, context: { cluster: c1, user: u1 } }]
+clusters: [{ name: c1, cluster: { server: "https://k8s.local:6443", certificate-authority: "${secretFile}" } }]
+users: [{ name: u1, user: { token: "inline-tok" } }]
+`;
+  const inlineDataConfig = `
+current-context: ctx-inline
+contexts: [{ name: ctx-inline, context: { cluster: c1, user: u1 } }]
+clusters: [{ name: c1, cluster: { server: "https://k8s.local:6443", certificate-authority-data: "${Buffer.from('INLINE-CA').toString('base64')}" } }]
+users: [{ name: u1, user: { token: "inline-tok" } }]
+`;
+
+  // File-based kubeconfig still allows tokenFile when not inline
+  const diskConn = await readKubeconfig(fileRefTokenConfig, '', directory);
+  assert.equal(diskConn.headers.authorization, 'Bearer top-secret-file-contents');
+
+  // Inline pasted kubeconfig rejects tokenFile and certificate-authority file references
+  await assert.rejects(
+    readKubeconfig(fileRefTokenConfig, '', directory, undefined, { inlineSource: true }),
+    /tokenFile.*not allowed/i,
+  );
+  await assert.rejects(
+    readKubeconfig(fileRefCaConfig, '', directory, undefined, { inlineSource: true }),
+    /certificate-authority.*not allowed/i,
+  );
+
+  // KUBECONFIG_DISALLOW_FILE_REFS=true rejects file references even without inlineSource
+  const prevFileRefFlag = process.env.KUBECONFIG_DISALLOW_FILE_REFS;
+  process.env.KUBECONFIG_DISALLOW_FILE_REFS = 'true';
+  try {
+    await assert.rejects(
+      readKubeconfig(fileRefTokenConfig, '', directory),
+      /KUBECONFIG_DISALLOW_FILE_REFS=true/,
+    );
+  } finally {
+    if (prevFileRefFlag === undefined) delete process.env.KUBECONFIG_DISALLOW_FILE_REFS;
+    else process.env.KUBECONFIG_DISALLOW_FILE_REFS = prevFileRefFlag;
+  }
+
+  // Inline base64 *-data and inline token remain allowed with inlineSource: true
+  const inlineConn = await readKubeconfig(inlineDataConfig, '', directory, undefined, { inlineSource: true });
+  assert.equal(inlineConn.tls?.ca, 'INLINE-CA');
+  assert.equal(inlineConn.headers.authorization, 'Bearer inline-tok');
+});
+
+test('io.request enforces maxBytes limit on incoming responses', async () => {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('x'.repeat(2048));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const url = `http://127.0.0.1:${address.port}/big`;
+  try {
+    await assert.rejects(request(url, { maxBytes: 512 }), /exceeded the 512 byte limit/);
+    const ok = await request(url, { maxBytes: 4096 });
+    assert.equal(ok.body.byteLength, 2048);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });

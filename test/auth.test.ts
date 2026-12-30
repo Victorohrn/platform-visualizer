@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { isLoopbackHost, parseAuthConfig, resolveActor } from '../src/server/auth.ts';
+import { hasExplicitRbacConfig, isLoopbackHost, parseAuthConfig, resolveActor } from '../src/server/auth.ts';
 
 describe('isLoopbackHost', () => {
   test('recognizes loopback host values', () => {
@@ -99,6 +99,27 @@ describe('parseAuthConfig', () => {
     assert.throws(() => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'X-User:foo' }, '0.0.0.0'), /valid HTTP header name/);
     assert.throws(() => parseAuthConfig({ AUTH_PROXY_HEADER: 'X-User\r\nInjected' }, '0.0.0.0'), /valid HTTP header name/);
   });
+
+  test('refuses per-user RBAC and separate-approver policies in shared password mode', () => {
+    const rbacEnvs: NodeJS.ProcessEnv[] = [
+      { PLATFORM_PASSWORD: 'secret', MONITORING_ADMIN_USERS: 'alice' },
+      { PLATFORM_PASSWORD: 'secret', MONITORING_APPROVER_USERS: 'bob' },
+      { PLATFORM_PASSWORD: 'secret', MONITORING_OPERATOR_USERS: 'carol' },
+      { PLATFORM_PASSWORD: 'secret', MONITORING_VIEWER_USERS: 'dave' },
+      { PLATFORM_PASSWORD: 'secret', AUTH_PROXY_ROLE_HEADER: 'X-Roles' },
+      { PLATFORM_PASSWORD: 'secret', MONITORING_REQUIRE_SEPARATE_APPROVER: 'true' },
+      { AUTH_MODE: 'password', PLATFORM_PASSWORD: 'secret', MONITORING_REQUIRE_SEPARATE_APPROVER: 'true' },
+    ];
+    for (const env of rbacEnvs) {
+      assert.throws(
+        () => parseAuthConfig(env, '0.0.0.0'),
+        /Per-user monitoring RBAC and separate-approver policies require AUTH_MODE=proxy with AUTH_PROXY_HEADER/,
+      );
+    }
+    assert.equal(hasExplicitRbacConfig({}), false);
+    assert.equal(hasExplicitRbacConfig({ AUTH_PROXY_ROLE_HEADER: 'X-Roles' }), true);
+    assert.equal(hasExplicitRbacConfig({ MONITORING_APPROVER_USERS: 'alice' }), true);
+  });
 });
 
 describe('resolveActor', () => {
@@ -107,19 +128,25 @@ describe('resolveActor', () => {
     return { get: (name: string) => map.get(name.toLowerCase()) };
   };
 
-  test('resolves loopback as local-operator admin', () => {
+  test('resolves loopback as verified local-operator admin', () => {
     assert.deepEqual(resolveActor({ mode: 'loopback' }, headersOf({}), {}), {
       actor: 'local-operator',
       role: 'admin',
       authMode: 'loopback',
+      verifiedIdentity: true,
     });
   });
 
-  test('resolves password auth username and enforces MONITORING_*_USERS when configured', () => {
+  test('resolves password auth always as shared-password-operator ignoring Basic username', () => {
     const basicAlice = `Basic ${Buffer.from('alice:secret').toString('base64')}`;
     assert.deepEqual(
       resolveActor({ mode: 'password', password: 'secret' }, headersOf({ authorization: basicAlice }), {}),
-      { actor: 'alice', role: 'admin', authMode: 'password' },
+      {
+        actor: 'shared-password-operator',
+        role: 'admin',
+        authMode: 'password',
+        verifiedIdentity: false,
+      },
     );
     assert.deepEqual(
       resolveActor(
@@ -127,26 +154,61 @@ describe('resolveActor', () => {
         headersOf({ authorization: basicAlice }),
         { MONITORING_APPROVER_USERS: 'bob, alice', MONITORING_ADMIN_USERS: 'root' },
       ),
-      { actor: 'alice', role: 'approver', authMode: 'password' },
-    );
-    assert.deepEqual(
-      resolveActor(
-        { mode: 'password', password: 'secret' },
-        headersOf({}),
-        { MONITORING_ADMIN_USERS: 'root' },
-      ),
-      { actor: 'password-user', role: 'viewer', authMode: 'password' },
+      {
+        actor: 'shared-password-operator',
+        role: 'admin',
+        authMode: 'password',
+        verifiedIdentity: false,
+      },
     );
   });
 
-  test('resolves proxy auth user and AUTH_PROXY_ROLE_HEADER / env RBAC roles', () => {
+  test('fails closed to viewer in headerless proxy mode or missing user header', () => {
+    assert.deepEqual(resolveActor({ mode: 'proxy' }, headersOf({}), {}), {
+      actor: 'anonymous-proxy',
+      role: 'viewer',
+      authMode: 'proxy',
+      verifiedIdentity: false,
+    });
+    assert.deepEqual(
+      resolveActor({ mode: 'proxy', userHeader: 'x-forwarded-user' }, headersOf({}), {}),
+      {
+        actor: 'anonymous-proxy',
+        role: 'viewer',
+        authMode: 'proxy',
+        verifiedIdentity: false,
+      },
+    );
+  });
+
+  test('resolves proxy auth user, unconfigured RBAC flag, and AUTH_PROXY_ROLE_HEADER / env RBAC roles', () => {
     assert.deepEqual(
       resolveActor(
         { mode: 'proxy', userHeader: 'x-forwarded-user' },
         headersOf({ 'x-forwarded-user': 'carol@example.com' }),
         {},
       ),
-      { actor: 'carol@example.com', role: 'admin', authMode: 'proxy' },
+      {
+        actor: 'carol@example.com',
+        role: 'admin',
+        authMode: 'proxy',
+        verifiedIdentity: true,
+        roleUnconfigured: true,
+      },
+    );
+    assert.deepEqual(
+      resolveActor(
+        { mode: 'proxy', userHeader: 'x-forwarded-user' },
+        headersOf({ 'x-forwarded-user': 'carol@example.com' }),
+        { MONITORING_REQUIRE_RBAC: 'true' },
+      ),
+      {
+        actor: 'carol@example.com',
+        role: 'viewer',
+        authMode: 'proxy',
+        verifiedIdentity: true,
+        roleUnconfigured: true,
+      },
     );
     assert.deepEqual(
       resolveActor(
@@ -154,7 +216,7 @@ describe('resolveActor', () => {
         headersOf({ 'x-forwarded-user': 'carol', 'x-roles': 'viewer, operator approver' }),
         { AUTH_PROXY_ROLE_HEADER: 'X-Roles' },
       ),
-      { actor: 'carol', role: 'approver', authMode: 'proxy' },
+      { actor: 'carol', role: 'approver', authMode: 'proxy', verifiedIdentity: true },
     );
     assert.deepEqual(
       resolveActor(
@@ -162,7 +224,7 @@ describe('resolveActor', () => {
         headersOf({ 'x-forwarded-user': 'guest', 'x-roles': 'unknown-role' }),
         { AUTH_PROXY_ROLE_HEADER: 'X-Roles' },
       ),
-      { actor: 'guest', role: 'viewer', authMode: 'proxy' },
+      { actor: 'guest', role: 'viewer', authMode: 'proxy', verifiedIdentity: true },
     );
   });
 });
