@@ -2,6 +2,19 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { advisorReportSchema, storedAdvisorConfigSchema, type AdvisorReport, type StoredAdvisorConfig } from '../shared/advisor.ts';
+import {
+  DEFAULT_MONITORING_CONFIG,
+  entityChangeSchema,
+  incidentSchema,
+  monitoringConfigSchema,
+  observedEntityStatesSchema,
+  playbookSchema,
+  type EntityChange,
+  type Incident,
+  type MonitoringConfig,
+  type ObservedEntityState,
+  type Playbook,
+} from '../shared/monitoring.ts';
 import type { Config, Snapshot } from './connectors/contract.ts';
 
 export interface StoredConnector {
@@ -55,6 +68,39 @@ export class Store {
         generated_at TEXT NOT NULL,
         report TEXT NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS monitoring_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        config TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS playbooks (
+        id TEXT PRIMARY KEY,
+        playbook TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS incidents (
+        id TEXT PRIMARY KEY,
+        entity_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        opened_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        incident TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_incidents_entity_status ON incidents (entity_id, status);
+      CREATE INDEX IF NOT EXISTS idx_incidents_updated_at ON incidents (updated_at DESC);
+      CREATE TABLE IF NOT EXISTS entity_states (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        states TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS entity_changes (
+        id TEXT PRIMARY KEY,
+        entity_id TEXT NOT NULL,
+        timestamp TEXT NOT NULL,
+        change TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_entity_changes_timestamp ON entity_changes (timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_entity_changes_entity_timestamp ON entity_changes (entity_id, timestamp DESC);
     `);
   }
 
@@ -132,6 +178,124 @@ export class Store {
 
   clearAdvisorReports(): void {
     this.db.prepare('DELETE FROM advisor_reports').run();
+  }
+
+  getMonitoringConfig(): MonitoringConfig {
+    const row = this.db.prepare('SELECT config FROM monitoring_config WHERE id = 1').get() as Row | undefined;
+    return row ? monitoringConfigSchema.parse(JSON.parse(String(row.config))) : { ...DEFAULT_MONITORING_CONFIG };
+  }
+
+  saveMonitoringConfig(config: MonitoringConfig): void {
+    this.db
+      .prepare('INSERT INTO monitoring_config (id, config, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET config = excluded.config, updated_at = excluded.updated_at')
+      .run(JSON.stringify(config), new Date().toISOString());
+  }
+
+  listStoredPlaybooks(): Playbook[] {
+    const rows = this.db.prepare('SELECT playbook FROM playbooks ORDER BY rowid').all() as Row[];
+    return rows.map((row) => playbookSchema.parse(JSON.parse(String(row.playbook))));
+  }
+
+  getStoredPlaybook(id: string): Playbook | undefined {
+    const row = this.db.prepare('SELECT playbook FROM playbooks WHERE id = ?').get(id) as Row | undefined;
+    return row ? playbookSchema.parse(JSON.parse(String(row.playbook))) : undefined;
+  }
+
+  savePlaybook(playbook: Playbook): void {
+    this.db
+      .prepare('INSERT INTO playbooks (id, playbook, updated_at) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET playbook = excluded.playbook, updated_at = excluded.updated_at')
+      .run(playbook.id, JSON.stringify(playbook), playbook.updatedAt ?? new Date().toISOString());
+  }
+
+  deletePlaybook(id: string): boolean {
+    const result = this.db.prepare('DELETE FROM playbooks WHERE id = ?').run(id);
+    return Number(result.changes) > 0;
+  }
+
+  listIncidents(limit = 100): Incident[] {
+    const rows = this.db
+      .prepare('SELECT incident FROM incidents ORDER BY updated_at DESC, rowid DESC LIMIT ?')
+      .all(limit) as Row[];
+    return rows.map((row) => incidentSchema.parse(JSON.parse(String(row.incident))));
+  }
+
+  getIncident(id: string): Incident | undefined {
+    const row = this.db.prepare('SELECT incident FROM incidents WHERE id = ?').get(id) as Row | undefined;
+    return row ? incidentSchema.parse(JSON.parse(String(row.incident))) : undefined;
+  }
+
+  getActiveIncidentForEntity(entityId: string): Incident | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT incident FROM incidents WHERE entity_id = ? AND status NOT IN ('resolved', 'failed') ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+      )
+      .get(entityId) as Row | undefined;
+    return row ? incidentSchema.parse(JSON.parse(String(row.incident))) : undefined;
+  }
+
+  getLatestIncidentForEntity(entityId: string): Incident | undefined {
+    const row = this.db
+      .prepare('SELECT incident FROM incidents WHERE entity_id = ? ORDER BY opened_at DESC, updated_at DESC, rowid DESC LIMIT 1')
+      .get(entityId) as Row | undefined;
+    return row ? incidentSchema.parse(JSON.parse(String(row.incident))) : undefined;
+  }
+
+  saveIncident(incident: Incident): void {
+    this.db
+      .prepare(
+        'INSERT INTO incidents (id, entity_id, status, opened_at, updated_at, incident) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET entity_id = excluded.entity_id, status = excluded.status, opened_at = excluded.opened_at, updated_at = excluded.updated_at, incident = excluded.incident',
+      )
+      .run(incident.id, incident.entityId, incident.status, incident.openedAt, incident.updatedAt, JSON.stringify(incident));
+  }
+
+  deleteIncident(id: string): boolean {
+    const result = this.db.prepare('DELETE FROM incidents WHERE id = ?').run(id);
+    return Number(result.changes) > 0;
+  }
+
+  getEntityStates(): Record<string, ObservedEntityState> | undefined {
+    const row = this.db.prepare('SELECT states FROM entity_states WHERE id = 1').get() as Row | undefined;
+    return row ? observedEntityStatesSchema.parse(JSON.parse(String(row.states))) : undefined;
+  }
+
+  saveEntityStates(states: Record<string, ObservedEntityState>): void {
+    this.db
+      .prepare('INSERT INTO entity_states (id, states, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET states = excluded.states, updated_at = excluded.updated_at')
+      .run(JSON.stringify(states), new Date().toISOString());
+  }
+
+  recordEntityChanges(changes: readonly EntityChange[], maxRows = 2000): void {
+    if (changes.length === 0) return;
+    const insert = this.db.prepare(
+      'INSERT INTO entity_changes (id, entity_id, timestamp, change) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET entity_id = excluded.entity_id, timestamp = excluded.timestamp, change = excluded.change',
+    );
+    this.db.exec('BEGIN');
+    try {
+      for (const change of changes) {
+        insert.run(change.id, change.entityId, change.timestamp, JSON.stringify(change));
+      }
+      if (maxRows >= 0) {
+        this.db
+          .prepare('DELETE FROM entity_changes WHERE id NOT IN (SELECT id FROM entity_changes ORDER BY timestamp DESC, rowid DESC LIMIT ?)')
+          .run(maxRows);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  listEntityChanges(options?: { entityId?: string; limit?: number }): EntityChange[] {
+    const limit = options?.limit ?? 100;
+    const rows = options?.entityId
+      ? (this.db
+          .prepare('SELECT change FROM entity_changes WHERE entity_id = ? ORDER BY timestamp DESC, rowid DESC LIMIT ?')
+          .all(options.entityId, limit) as Row[])
+      : (this.db
+          .prepare('SELECT change FROM entity_changes ORDER BY timestamp DESC, rowid DESC LIMIT ?')
+          .all(limit) as Row[]);
+    return rows.map((row) => entityChangeSchema.parse(JSON.parse(String(row.change))));
   }
 
   close() {

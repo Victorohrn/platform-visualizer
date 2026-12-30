@@ -1,0 +1,769 @@
+import { z } from 'zod';
+import { SEVERITIES } from './access.ts';
+import { KIND_NAMES, type Entity, type Topology } from './model.ts';
+
+export const PLAYBOOK_MODES = ['autonomous', 'approval_required', 'dry_run'] as const;
+export type PlaybookMode = (typeof PLAYBOOK_MODES)[number];
+
+export const PLAYBOOK_STEP_ACTIONS = [
+  'k8s_inspect_workload',
+  'k8s_collect_events',
+  'k8s_collect_logs',
+  'k8s_rollback_deployment',
+  'k8s_restart_workload',
+  'k8s_scale_replicas',
+  'k8s_inspect_node',
+  'k8s_cordon_node',
+  'k8s_verify_health',
+  'topology_check_dependencies',
+  'correlate_changes',
+  'generate_rca',
+] as const;
+export type PlaybookStepAction = (typeof PLAYBOOK_STEP_ACTIONS)[number];
+
+export type StepActionPhase = 'diagnostic' | 'remediation' | 'verification' | 'rca';
+
+export interface StepActionMeta {
+  readonly label: string;
+  readonly phase: StepActionPhase;
+  readonly mutating: boolean;
+  readonly description: string;
+  readonly connectors: readonly string[];
+}
+
+export const STEP_ACTION_META = {
+  k8s_inspect_workload: {
+    label: 'Inspect Kubernetes workload',
+    phase: 'diagnostic',
+    mutating: false,
+    description: 'Read workload replica status, rollout revisions, pod conditions, and container states.',
+    connectors: ['kubernetes'],
+  },
+  k8s_collect_events: {
+    label: 'Collect Kubernetes events',
+    phase: 'diagnostic',
+    mutating: false,
+    description: 'Fetch recent warning and normal Kubernetes events for the target namespace or object.',
+    connectors: ['kubernetes'],
+  },
+  k8s_collect_logs: {
+    label: 'Collect pod logs',
+    phase: 'diagnostic',
+    mutating: false,
+    description: 'Read recent container logs from unhealthy or restarting pods.',
+    connectors: ['kubernetes'],
+  },
+  k8s_rollback_deployment: {
+    label: 'Rollback deployment',
+    phase: 'remediation',
+    mutating: true,
+    description: 'Roll back a Kubernetes Deployment to its previous ReplicaSet revision.',
+    connectors: ['kubernetes'],
+  },
+  k8s_restart_workload: {
+    label: 'Restart workload',
+    phase: 'remediation',
+    mutating: true,
+    description: 'Trigger a rolling restart of the Kubernetes workload by updating its pod template annotation.',
+    connectors: ['kubernetes'],
+  },
+  k8s_scale_replicas: {
+    label: 'Scale workload replicas',
+    phase: 'remediation',
+    mutating: true,
+    description: 'Adjust the desired replica count of a Kubernetes workload.',
+    connectors: ['kubernetes'],
+  },
+  k8s_inspect_node: {
+    label: 'Inspect Kubernetes node',
+    phase: 'diagnostic',
+    mutating: false,
+    description: 'Read node conditions, pressure signals, capacity, and scheduled pods.',
+    connectors: ['kubernetes'],
+  },
+  k8s_cordon_node: {
+    label: 'Cordon Kubernetes node',
+    phase: 'remediation',
+    mutating: true,
+    description: 'Mark an unhealthy Kubernetes node unschedulable so new pods are placed elsewhere.',
+    connectors: ['kubernetes'],
+  },
+  k8s_verify_health: {
+    label: 'Verify Kubernetes health',
+    phase: 'verification',
+    mutating: false,
+    description: 'Re-check workload or node readiness after remediation steps complete.',
+    connectors: ['kubernetes'],
+  },
+  topology_check_dependencies: {
+    label: 'Check topology dependencies',
+    phase: 'diagnostic',
+    mutating: false,
+    description: 'Inspect upstream dependencies and downstream blast radius in the platform topology.',
+    connectors: [],
+  },
+  correlate_changes: {
+    label: 'Correlate recent changes',
+    phase: 'diagnostic',
+    mutating: false,
+    description: 'Correlate recent topology diffs, rollout revisions, and events leading up to the outage.',
+    connectors: [],
+  },
+  generate_rca: {
+    label: 'Generate root cause analysis',
+    phase: 'rca',
+    mutating: false,
+    description: 'Synthesize collected evidence into a structured root cause analysis report.',
+    connectors: [],
+  },
+} as const satisfies Record<PlaybookStepAction, StepActionMeta>;
+
+export const INCIDENT_STATUSES = [
+  'open',
+  'investigating',
+  'awaiting_approval',
+  'remediating',
+  'verifying',
+  'resolved',
+  'failed',
+] as const;
+export type IncidentStatus = (typeof INCIDENT_STATUSES)[number];
+
+export const INCIDENT_TRANSITIONS: Record<IncidentStatus, readonly IncidentStatus[]> = {
+  open: ['investigating', 'resolved', 'failed'],
+  investigating: ['awaiting_approval', 'remediating', 'verifying', 'resolved', 'failed'],
+  awaiting_approval: ['remediating', 'verifying', 'resolved', 'failed'],
+  remediating: ['verifying', 'awaiting_approval', 'resolved', 'failed'],
+  verifying: ['resolved', 'failed', 'awaiting_approval', 'remediating'],
+  resolved: [],
+  failed: [],
+};
+
+export const ACTIVE_INCIDENT_STATUSES = INCIDENT_STATUSES.filter(
+  (status) => INCIDENT_TRANSITIONS[status].length > 0,
+);
+
+export function canTransitionIncident(from: IncidentStatus, to: IncidentStatus): boolean {
+  return INCIDENT_TRANSITIONS[from].includes(to);
+}
+
+export function isActiveIncidentStatus(status: IncidentStatus): boolean {
+  return INCIDENT_TRANSITIONS[status].length > 0;
+}
+
+export const RCA_CATEGORIES = [
+  'deployment_change',
+  'config_change',
+  'resource_exhaustion',
+  'dependency_outage',
+  'image_pull',
+  'node_failure',
+  'network_issue',
+  'transient_failure',
+  'unknown',
+] as const;
+export type RcaCategory = (typeof RCA_CATEGORIES)[number];
+
+export const RCA_CATEGORY_LABELS: Record<RcaCategory, string> = {
+  deployment_change: 'Deployment change',
+  config_change: 'Configuration change',
+  resource_exhaustion: 'Resource exhaustion',
+  dependency_outage: 'Dependency outage',
+  image_pull: 'Image pull failure',
+  node_failure: 'Node failure',
+  network_issue: 'Network issue',
+  transient_failure: 'Transient failure',
+  unknown: 'Unknown',
+};
+
+export const TRIGGER_STATUSES = ['down', 'unknown'] as const;
+export type TriggerStatus = (typeof TRIGGER_STATUSES)[number];
+
+const ENTITY_STATUSES = ['up', 'down', 'unknown'] as const;
+
+const attributeValueSchema = z.union([z.string(), z.number(), z.boolean()]);
+const attributesSchema = z.record(z.string(), attributeValueSchema);
+
+export const playbookStepSchema = z.object({
+  id: z.string().trim().min(1),
+  action: z.enum(PLAYBOOK_STEP_ACTIONS),
+  title: z.string().trim().min(1).max(200),
+  description: z.string().trim().max(1000).optional(),
+  continueOnError: z.boolean().default(true),
+  params: attributesSchema.optional(),
+});
+export type PlaybookStep = z.infer<typeof playbookStepSchema>;
+
+const playbookStepInputSchema = z.strictObject({
+  id: z.string().trim().min(1).max(100).optional(),
+  action: z.enum(PLAYBOOK_STEP_ACTIONS),
+  title: z.string().trim().min(1, 'Specify a step title').max(200),
+  description: z.string().trim().max(1000).optional(),
+  continueOnError: z.boolean().default(true),
+  params: attributesSchema.optional(),
+});
+
+export const playbookMatchSchema = z.object({
+  connectorTypes: z.array(z.string().trim().min(1)).default([]),
+  entityKinds: z.array(z.enum(KIND_NAMES)).default([]),
+  triggerStatus: z.array(z.enum(TRIGGER_STATUSES)).min(1).default(['down']),
+  groupPattern: z.string().trim().max(200).optional(),
+  namePattern: z.string().trim().max(200).optional(),
+});
+export type PlaybookMatch = z.infer<typeof playbookMatchSchema>;
+
+const playbookMatchInputSchema = z.strictObject({
+  connectorTypes: z.array(z.string().trim().min(1)).default([]),
+  entityKinds: z.array(z.enum(KIND_NAMES)).default([]),
+  triggerStatus: z.array(z.enum(TRIGGER_STATUSES)).min(1).default(['down']),
+  groupPattern: z.string().trim().max(200).optional(),
+  namePattern: z.string().trim().max(200).optional(),
+});
+
+export const playbookSchema = z.object({
+  id: z.string().trim().min(1),
+  name: z.string().trim().min(1).max(200),
+  description: z.string().trim().max(1000).default(''),
+  instructions: z.string().trim().max(4000).default(''),
+  enabled: z.boolean(),
+  builtin: z.boolean().default(false),
+  mode: z.enum(PLAYBOOK_MODES),
+  match: playbookMatchSchema,
+  steps: z.array(playbookStepSchema).min(1),
+  updatedAt: z.string().optional(),
+});
+export type Playbook = z.infer<typeof playbookSchema>;
+
+export const playbookInputSchema = z
+  .strictObject({
+    name: z.string().trim().min(1, 'Specify a playbook name').max(200),
+    description: z.string().trim().max(1000).default(''),
+    instructions: z.string().trim().max(4000).default(''),
+    enabled: z.boolean().default(true),
+    mode: z.enum(PLAYBOOK_MODES),
+    match: playbookMatchInputSchema,
+    steps: z.array(playbookStepInputSchema).min(1, 'Add at least one step'),
+  })
+  .transform((input) => {
+    const usedIds = new Set<string>();
+    const steps: PlaybookStep[] = input.steps.map((step, index) => {
+      const baseId = step.id ?? `step-${index + 1}`;
+      let id = baseId;
+      let suffix = 2;
+      while (usedIds.has(id)) {
+        id = `${baseId}-${suffix++}`;
+      }
+      usedIds.add(id);
+      return {
+        id,
+        action: step.action,
+        title: step.title,
+        ...(step.description ? { description: step.description } : {}),
+        continueOnError: step.continueOnError,
+        ...(step.params ? { params: step.params } : {}),
+      };
+    });
+    const groupPattern = input.match.groupPattern || undefined;
+    const namePattern = input.match.namePattern || undefined;
+    return {
+      name: input.name,
+      description: input.description,
+      instructions: input.instructions,
+      enabled: input.enabled,
+      mode: input.mode,
+      match: {
+        connectorTypes: input.match.connectorTypes,
+        entityKinds: input.match.entityKinds,
+        triggerStatus: input.match.triggerStatus,
+        ...(groupPattern ? { groupPattern } : {}),
+        ...(namePattern ? { namePattern } : {}),
+      },
+      steps,
+    };
+  });
+export type PlaybookInput = z.input<typeof playbookInputSchema>;
+export type NormalizedPlaybookInput = z.infer<typeof playbookInputSchema>;
+
+function builtinStep(id: string, action: PlaybookStepAction, title = STEP_ACTION_META[action].label): PlaybookStep {
+  return { id, action, title, continueOnError: true };
+}
+
+export const BUILTIN_PLAYBOOKS: readonly Playbook[] = [
+  {
+    id: 'builtin-k8s-workload-recovery',
+    name: 'Kubernetes Workload Recovery',
+    description: 'Diagnose an unhealthy Kubernetes workload, correlate changes, propose rollback or restart, verify health, and generate an RCA.',
+    instructions: 'Inspect pods, events, logs, and ReplicaSet revisions first. If a recent rollout introduced image pull failures, bad config, or crash loops compared to a previous healthy revision, roll back the Deployment. Otherwise perform a rolling restart only if upstream dependencies are healthy. Verify readiness before concluding RCA.',
+    enabled: true,
+    builtin: true,
+    mode: 'approval_required',
+    match: {
+      connectorTypes: ['kubernetes'],
+      entityKinds: ['workload'],
+      triggerStatus: ['down'],
+    },
+    steps: [
+      builtinStep('inspect-workload', 'k8s_inspect_workload'),
+      builtinStep('collect-events', 'k8s_collect_events'),
+      builtinStep('collect-logs', 'k8s_collect_logs'),
+      builtinStep('check-dependencies', 'topology_check_dependencies'),
+      builtinStep('correlate-changes', 'correlate_changes'),
+      builtinStep('rollback-deployment', 'k8s_rollback_deployment'),
+      builtinStep('restart-workload', 'k8s_restart_workload'),
+      builtinStep('verify-health', 'k8s_verify_health'),
+      builtinStep('generate-rca', 'generate_rca'),
+    ],
+  },
+  {
+    id: 'builtin-k8s-service-outage',
+    name: 'Kubernetes Service & Ingress Outage',
+    description: 'Trace downstream and backing workload failures for a Kubernetes service or ingress, remediate with approval, verify health, and generate an RCA.',
+    instructions: 'Follow topology routes_to links from the failing Ingress or Service to its backing Kubernetes workload, diagnose and restore that workload, then trace whether a rollout or upstream dependency caused the outage.',
+    enabled: true,
+    builtin: true,
+    mode: 'approval_required',
+    match: {
+      connectorTypes: ['kubernetes'],
+      entityKinds: ['service', 'ingress'],
+      triggerStatus: ['down'],
+    },
+    steps: [
+      builtinStep('check-dependencies', 'topology_check_dependencies'),
+      builtinStep('inspect-workload', 'k8s_inspect_workload'),
+      builtinStep('collect-events', 'k8s_collect_events'),
+      builtinStep('collect-logs', 'k8s_collect_logs'),
+      builtinStep('correlate-changes', 'correlate_changes'),
+      builtinStep('rollback-deployment', 'k8s_rollback_deployment'),
+      builtinStep('restart-workload', 'k8s_restart_workload'),
+      builtinStep('verify-health', 'k8s_verify_health'),
+      builtinStep('generate-rca', 'generate_rca'),
+    ],
+  },
+  {
+    id: 'builtin-k8s-node-triage',
+    name: 'Kubernetes Node Triage',
+    description: 'Inspect an unhealthy Kubernetes node, gather events and workload impact, propose cordoning with approval, and produce an RCA.',
+    instructions: 'Inspect Node conditions (Ready, MemoryPressure, DiskPressure, PIDPressure, NetworkUnavailable) and node events, calculate workload blast radius, cordon the node to prevent new scheduling if NotReady persists, and summarize root cause.',
+    enabled: true,
+    builtin: true,
+    mode: 'approval_required',
+    match: {
+      connectorTypes: ['kubernetes'],
+      entityKinds: ['server'],
+      triggerStatus: ['down'],
+    },
+    steps: [
+      builtinStep('inspect-node', 'k8s_inspect_node'),
+      builtinStep('collect-events', 'k8s_collect_events'),
+      builtinStep('check-dependencies', 'topology_check_dependencies'),
+      builtinStep('correlate-changes', 'correlate_changes'),
+      builtinStep('cordon-node', 'k8s_cordon_node'),
+      builtinStep('generate-rca', 'generate_rca'),
+    ],
+  },
+  {
+    id: 'builtin-generic-outage-rca',
+    name: 'Generic Outage Investigation & RCA',
+    description: 'Automatically check topology dependencies, correlate recent changes, and produce a root cause analysis for any down entity.',
+    instructions: 'Trace upstream dependencies to determine whether this outage is primary or cascading, correlate recent topology state and attribute changes, and produce a clear root cause analysis.',
+    enabled: true,
+    builtin: true,
+    mode: 'autonomous',
+    match: {
+      connectorTypes: [],
+      entityKinds: [],
+      triggerStatus: ['down'],
+    },
+    steps: [
+      builtinStep('check-dependencies', 'topology_check_dependencies'),
+      builtinStep('correlate-changes', 'correlate_changes'),
+      builtinStep('generate-rca', 'generate_rca'),
+    ],
+  },
+];
+
+export const observedEntityStateSchema = z.object({
+  id: z.string().min(1),
+  kind: z.enum(KIND_NAMES),
+  name: z.string(),
+  group: z.string().optional(),
+  status: z.enum(ENTITY_STATUSES),
+  attributes: attributesSchema,
+  connectorTypes: z.array(z.string()),
+  lastSeenAt: z.string().min(1),
+});
+export type ObservedEntityState = z.infer<typeof observedEntityStateSchema>;
+
+export const observedEntityStatesSchema = z.record(z.string(), observedEntityStateSchema);
+
+export const ENTITY_CHANGE_TYPES = ['status_changed', 'attributes_changed', 'appeared', 'disappeared'] as const;
+export type EntityChangeType = (typeof ENTITY_CHANGE_TYPES)[number];
+
+export const entityChangeSchema = z.object({
+  id: z.string().min(1),
+  timestamp: z.string().min(1),
+  entityId: z.string().min(1),
+  entityName: z.string(),
+  entityKind: z.enum(KIND_NAMES),
+  group: z.string().optional(),
+  connectorTypes: z.array(z.string()),
+  changeType: z.enum(ENTITY_CHANGE_TYPES),
+  summary: z.string().min(1),
+  before: z.record(z.string(), z.unknown()).optional(),
+  after: z.record(z.string(), z.unknown()).optional(),
+});
+export type EntityChange = z.infer<typeof entityChangeSchema>;
+
+export const TIMELINE_PHASES = [
+  'detection',
+  'diagnostic',
+  'decision',
+  'approval',
+  'remediation',
+  'verification',
+  'rca',
+  'resolution',
+] as const;
+export type TimelinePhase = (typeof TIMELINE_PHASES)[number];
+
+export const TIMELINE_STATUSES = ['info', 'ok', 'warning', 'error'] as const;
+export type TimelineStatus = (typeof TIMELINE_STATUSES)[number];
+
+export const timelineEntrySchema = z.object({
+  id: z.string().min(1),
+  timestamp: z.string().min(1),
+  stepId: z.string().optional(),
+  action: z.enum(PLAYBOOK_STEP_ACTIONS).optional(),
+  phase: z.enum(TIMELINE_PHASES),
+  status: z.enum(TIMELINE_STATUSES),
+  title: z.string().min(1),
+  detail: z.string(),
+  data: z.record(z.string(), z.unknown()).optional(),
+});
+export type TimelineEntry = z.infer<typeof timelineEntrySchema>;
+
+export const REMEDIATION_STATUSES = ['pending_approval', 'approved', 'executed', 'skipped', 'failed'] as const;
+export type RemediationStatus = (typeof REMEDIATION_STATUSES)[number];
+
+export const plannedRemediationSchema = z.object({
+  stepId: z.string().min(1),
+  action: z.enum(PLAYBOOK_STEP_ACTIONS),
+  title: z.string().min(1),
+  target: z.string().min(1),
+  rationale: z.string(),
+  params: attributesSchema.optional(),
+  status: z.enum(REMEDIATION_STATUSES),
+  result: z.string().optional(),
+});
+export type PlannedRemediation = z.infer<typeof plannedRemediationSchema>;
+
+export const SUSPECTED_CHANGE_SOURCES = [
+  'kubernetes_revision',
+  'kubernetes_event',
+  'topology_history',
+  'dependency',
+] as const;
+export type SuspectedChangeSource = (typeof SUSPECTED_CHANGE_SOURCES)[number];
+
+export const changeCorrelationSchema = z.object({
+  changeDetected: z.boolean(),
+  summary: z.string().min(1),
+  suspectedChange: z
+    .object({
+      source: z.enum(SUSPECTED_CHANGE_SOURCES),
+      description: z.string().min(1),
+      changedAt: z.string().optional(),
+      actor: z.string().optional(),
+      diff: z.array(z.string()).optional(),
+    })
+    .optional(),
+});
+export type ChangeCorrelation = z.infer<typeof changeCorrelationSchema>;
+
+export const RCA_CONFIDENCE_LEVELS = ['high', 'medium', 'low'] as const;
+export type RcaConfidence = (typeof RCA_CONFIDENCE_LEVELS)[number];
+
+export const rcaReportSchema = z.object({
+  summary: z.string().min(1),
+  rootCauseCategory: z.enum(RCA_CATEGORIES),
+  rootCause: z.string().min(1),
+  confidence: z.enum(RCA_CONFIDENCE_LEVELS),
+  generatedBy: z.enum(['ai', 'heuristic']),
+  changeCorrelation: changeCorrelationSchema,
+  impact: z.object({
+    entityId: z.string().min(1),
+    entityName: z.string(),
+    downstreamDown: z.array(z.string()),
+    downstreamAtRisk: z.array(z.string()),
+    durationSeconds: z.number().nonnegative().optional(),
+  }),
+  evidence: z.array(z.string()),
+  restorationActions: z.array(z.string()),
+  preventiveActions: z.array(z.string()),
+  generatedAt: z.string().min(1),
+});
+export type RcaReport = z.infer<typeof rcaReportSchema>;
+
+export const incidentSchema = z.object({
+  id: z.string().min(1),
+  entityId: z.string().min(1),
+  entityName: z.string(),
+  entityKind: z.enum(KIND_NAMES),
+  group: z.string().optional(),
+  connectorId: z.string().optional(),
+  connectorType: z.string().optional(),
+  playbookId: z.string().min(1),
+  playbookName: z.string().min(1),
+  mode: z.enum(PLAYBOOK_MODES),
+  status: z.enum(INCIDENT_STATUSES),
+  severity: z.enum(SEVERITIES),
+  triggerReason: z.string().min(1),
+  openedAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+  resolvedAt: z.string().optional(),
+  restored: z.boolean(),
+  timeline: z.array(timelineEntrySchema),
+  plannedRemediations: z.array(plannedRemediationSchema),
+  rca: rcaReportSchema.optional(),
+  lastError: z.string().optional(),
+});
+export type Incident = z.infer<typeof incidentSchema>;
+
+export const monitoringConfigSchema = z.object({
+  enabled: z.boolean(),
+  cooldownMinutes: z.number().int().min(0).max(1440),
+  autoResolveOnRecovery: z.boolean(),
+});
+export type MonitoringConfig = z.infer<typeof monitoringConfigSchema>;
+
+export const monitoringConfigInputSchema = z.strictObject({
+  enabled: z.boolean(),
+  cooldownMinutes: z.number().int().min(0).max(1440),
+  autoResolveOnRecovery: z.boolean(),
+});
+export type MonitoringConfigInput = z.infer<typeof monitoringConfigInputSchema>;
+
+export const DEFAULT_MONITORING_CONFIG: MonitoringConfig = {
+  enabled: true,
+  cooldownMinutes: 15,
+  autoResolveOnRecovery: true,
+};
+
+export const triggerTroubleshootingSchema = z.strictObject({
+  entityId: z.string().trim().min(1, 'Specify an entity ID'),
+  playbookId: z.string().trim().min(1).optional(),
+  mode: z.enum(PLAYBOOK_MODES).optional(),
+});
+export type TriggerTroubleshootingInput = z.infer<typeof triggerTroubleshootingSchema>;
+
+export const approveRemediationSchema = z.strictObject({
+  decision: z.enum(['approve', 'skip']),
+  note: z.string().trim().max(500).optional(),
+});
+export type ApproveRemediationInput = z.infer<typeof approveRemediationSchema>;
+
+export function mergePlaybooks(overrides: readonly Playbook[]): Playbook[] {
+  const overrideById = new Map(overrides.map((playbook) => [playbook.id, playbook]));
+  const builtinIds = new Set<string>();
+  const merged: Playbook[] = [];
+
+  for (const builtin of BUILTIN_PLAYBOOKS) {
+    builtinIds.add(builtin.id);
+    const override = overrideById.get(builtin.id);
+    merged.push(override ? { ...override, id: builtin.id, builtin: true } : builtin);
+  }
+
+  for (const playbook of overrides) {
+    if (!builtinIds.has(playbook.id)) {
+      merged.push({ ...playbook, builtin: false });
+    }
+  }
+
+  return merged;
+}
+
+function matchesWildcard(value: string, pattern: string): boolean {
+  const collapsed = pattern.replace(/\*+/g, '*');
+  const escaped = collapsed.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`, 'i').test(value);
+}
+
+function patternSpecificity(pattern: string): number {
+  const literalLength = pattern.replace(/\*/g, '').length;
+  const exactBonus = pattern.includes('*') ? 0 : 5;
+  return exactBonus + Math.min(literalLength, 100) / 100;
+}
+
+function matchSpecificity(match: PlaybookMatch): number {
+  let score = 0;
+  if (match.namePattern) score += 40 + patternSpecificity(match.namePattern);
+  if (match.groupPattern) score += 30 + patternSpecificity(match.groupPattern);
+  if (match.entityKinds.length > 0) score += 20 + 1 / match.entityKinds.length;
+  if (match.connectorTypes.length > 0) score += 10 + 1 / match.connectorTypes.length;
+  return score;
+}
+
+function isTriggerStatus(status: Entity['status']): status is TriggerStatus {
+  return status === 'down' || status === 'unknown';
+}
+
+export function matchPlaybook(
+  playbooks: readonly Playbook[],
+  entity: Entity,
+  connectorTypes: readonly string[],
+): Playbook | undefined {
+  if (!isTriggerStatus(entity.status)) return undefined;
+  const normalizedTypes = new Set(connectorTypes.map((type) => type.toLowerCase()));
+
+  const candidates = playbooks.filter((playbook) => {
+    if (!playbook.enabled) return false;
+    const { match } = playbook;
+    if (!match.triggerStatus.includes(entity.status as TriggerStatus)) return false;
+    if (
+      match.connectorTypes.length > 0 &&
+      !match.connectorTypes.some((type) => normalizedTypes.has(type.toLowerCase()))
+    ) {
+      return false;
+    }
+    if (match.entityKinds.length > 0 && !match.entityKinds.includes(entity.kind)) return false;
+    if (match.groupPattern) {
+      if (!entity.group || !matchesWildcard(entity.group, match.groupPattern)) return false;
+    }
+    if (match.namePattern && !matchesWildcard(entity.name, match.namePattern)) return false;
+    return true;
+  });
+
+  if (candidates.length === 0) return undefined;
+
+  candidates.sort(
+    (a, b) =>
+      Number(a.builtin) - Number(b.builtin) ||
+      matchSpecificity(b.match) - matchSpecificity(a.match) ||
+      a.id.localeCompare(b.id),
+  );
+  return candidates[0];
+}
+
+function formatKeyList(keys: string[]): string {
+  if (keys.length <= 5) return keys.join(', ');
+  return `${keys.slice(0, 5).join(', ')} and ${keys.length - 5} more`;
+}
+
+export function diffTopologyStates(
+  previous: Record<string, ObservedEntityState> | undefined,
+  topology: Topology,
+  connectorTypeById: ReadonlyMap<string, string>,
+  now: string,
+): { next: Record<string, ObservedEntityState>; changes: EntityChange[] } {
+  const next: Record<string, ObservedEntityState> = {};
+
+  for (const entity of topology.entities) {
+    const connectorTypes = [
+      ...new Set(
+        entity.sources
+          .map((sourceId) => connectorTypeById.get(sourceId))
+          .filter((type): type is string => Boolean(type)),
+      ),
+    ].sort();
+    next[entity.id] = {
+      id: entity.id,
+      kind: entity.kind,
+      name: entity.name,
+      ...(entity.group !== undefined ? { group: entity.group } : {}),
+      status: entity.status,
+      attributes: { ...entity.attributes },
+      connectorTypes,
+      lastSeenAt: now,
+    };
+  }
+
+  if (previous === undefined) {
+    return { next, changes: [] };
+  }
+
+  const changes: EntityChange[] = [];
+
+  for (const [id, current] of Object.entries(next)) {
+    const prior = previous[id];
+    if (!prior) {
+      changes.push({
+        id: crypto.randomUUID(),
+        timestamp: now,
+        entityId: current.id,
+        entityName: current.name,
+        entityKind: current.kind,
+        ...(current.group !== undefined ? { group: current.group } : {}),
+        connectorTypes: current.connectorTypes,
+        changeType: 'appeared',
+        summary: `${current.name} appeared (${current.status})`,
+        after: { status: current.status, attributes: current.attributes },
+      });
+      continue;
+    }
+
+    if (prior.status !== current.status) {
+      changes.push({
+        id: crypto.randomUUID(),
+        timestamp: now,
+        entityId: current.id,
+        entityName: current.name,
+        entityKind: current.kind,
+        ...(current.group !== undefined ? { group: current.group } : {}),
+        connectorTypes: current.connectorTypes,
+        changeType: 'status_changed',
+        summary: `${current.name} status changed from ${prior.status} to ${current.status}`,
+        before: { status: prior.status },
+        after: { status: current.status },
+      });
+    }
+
+    const allKeys = new Set([...Object.keys(prior.attributes), ...Object.keys(current.attributes)]);
+    const changedKeys: string[] = [];
+    const beforeAttrs: Record<string, unknown> = {};
+    const afterAttrs: Record<string, unknown> = {};
+
+    for (const key of [...allKeys].sort()) {
+      const beforeVal = prior.attributes[key];
+      const afterVal = current.attributes[key];
+      if (beforeVal !== afterVal) {
+        changedKeys.push(key);
+        if (beforeVal !== undefined) beforeAttrs[key] = beforeVal;
+        if (afterVal !== undefined) afterAttrs[key] = afterVal;
+      }
+    }
+
+    if (changedKeys.length > 0) {
+      changes.push({
+        id: crypto.randomUUID(),
+        timestamp: now,
+        entityId: current.id,
+        entityName: current.name,
+        entityKind: current.kind,
+        ...(current.group !== undefined ? { group: current.group } : {}),
+        connectorTypes: current.connectorTypes,
+        changeType: 'attributes_changed',
+        summary: `${current.name} attributes changed: ${formatKeyList(changedKeys)}`,
+        before: beforeAttrs,
+        after: afterAttrs,
+      });
+    }
+  }
+
+  for (const [id, prior] of Object.entries(previous)) {
+    if (id in next) continue;
+    changes.push({
+      id: crypto.randomUUID(),
+      timestamp: now,
+      entityId: prior.id,
+      entityName: prior.name,
+      entityKind: prior.kind,
+      ...(prior.group !== undefined ? { group: prior.group } : {}),
+      connectorTypes: prior.connectorTypes,
+      changeType: 'disappeared',
+      summary: `${prior.name} disappeared from topology (was ${prior.status})`,
+      before: { status: prior.status, attributes: prior.attributes },
+    });
+  }
+
+  return { next, changes };
+}
