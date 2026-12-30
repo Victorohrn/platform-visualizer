@@ -93,9 +93,14 @@ In loopback mode (`127.0.0.1`), local access runs as `local-operator` (`admin`).
 - **Connectors**: `env:NAME` references in connector configuration only allow variables matching `PV_*` (`/^PV_[A-Z0-9_]+$/`). All other host environment variables are rejected.
 - **AI providers**: `env:NAME` references in AI Advisor configuration only allow `PV_*` variables, or the selected provider's own default environment variable (for example `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`) when using that provider's default origin.
 
-## Immutable Audit Log
+## Tamper-Evident Audit Log & SIEM Export
 
-Every connector mutation, sync trigger, AI advisor configuration/analysis action, monitoring configuration change, playbook edit, scan, troubleshooting trigger, approval decision, manual resolution, incident deletion, and RBAC denial is recorded in SQLite (`audit_log`) and readable via `GET /api/monitoring/audit`. Incidents with `executing`, `executed`, or `uncertain` remediations cannot be deleted so the audit trail remains intact.
+Every connector mutation, sync trigger, AI advisor configuration/analysis action, monitoring configuration change, playbook edit, scan, troubleshooting trigger, approval decision, manual resolution, incident deletion, and RBAC denial is recorded and readable via `GET /api/monitoring/audit` (with optional `?outcome=allowed|denied|succeeded|failed` filtering).
+
+- **SHA-256 hash chain (`audit_log`)**: Operational events (`allowed`, `succeeded`, `failed`) are written to `audit_log` inside an atomic SQLite transaction with `prevHash` (linking to the previous row's `entryHash`, or `genesis` for the first entry) and `entryHash` (SHA-256 digest of the event payload and `prevHash`). Any local tampering with stored fields or deleted intermediate rows breaks verification (`Store.verifyAuditLogChain()`).
+- **Separate denial retention and coalescing (`audit_denials`)**: RBAC denials (`outcome = 'denied'`) are stored in a dedicated `audit_denials` table with its own retention cap (`2,000` rows) and 60-second `(actor, action)` coalescing (`count`, `coalescedCount`, `firstTimestamp`, `lastTimestamp` in `metadata`). Repeated HTTP `403` floods cannot evict operational records in `audit_log`.
+- **Structured JSON SIEM export (`AUDIT_LOG_STDOUT`)**: Every recorded event (both `audit_log` and `audit_denials`) is emitted as a single JSON line (`{"type":"audit_event",...}`) to `stdout` by default so container log collectors can ship events to an external SIEM or WORM archive. Set `AUDIT_LOG_STDOUT=false` to disable stdout emission. Local SQLite hash chaining is tamper-evident only; shipping stdout events to an external SIEM or WORM store provides host-independent immutability.
+- **Protected incident records**: Incidents with `executing`, `executed`, or `uncertain` remediations cannot be deleted so the remediation trail remains intact.
 
 ## Kubernetes Permissions and Credential Separation
 

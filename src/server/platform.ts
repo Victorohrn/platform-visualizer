@@ -202,8 +202,8 @@ export class Platform {
     return this.monitor.listChanges(options);
   }
 
-  auditEvents(limit?: number): AuditEvent[] {
-    return this.monitor.listAuditEvents(limit);
+  auditEvents(limit?: number, outcome?: AuditOutcome): AuditEvent[] {
+    return this.monitor.listAuditEvents(limit, outcome);
   }
 
   recordMonitoringAccessDenied(

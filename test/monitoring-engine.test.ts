@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, test } from 'node:test';
 import { createApp } from '../src/server/app.ts';
 import { kubernetes } from '../src/server/connectors/kubernetes.ts';
@@ -1700,4 +1701,352 @@ test('Astra P0-J & P1: deleted no-RCA playbook never generates RCA on skip, expl
     !rcaInc.rca?.hypotheses?.some((h) => h.category === 'transient_failure'),
     'transient_failure hypothesis must NOT appear when a recent rollout diff was detected',
   );
+});
+
+test('403 denial floods coalesce per (actor, action), cap audit_denials separately, and never evict operational audit_log entries', async () => {
+  const floodDir = mkdtempSync(join(tmpdir(), 'pv-audit-flood-'));
+  let emittedCount = 0;
+  const floodStore = new Store(floodDir, {
+    auditStdout: () => {
+      emittedCount += 1;
+    },
+  });
+
+  try {
+    // Seed operational audit events (config, approval, mutation) into audit_log with a small audit_log cap
+    const operationalIds: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const id = `op-audit-${i}`;
+      operationalIds.push(id);
+      floodStore.appendAuditEvent(
+        {
+          id,
+          timestamp: new Date(clockMs + i * 1_000).toISOString(),
+          actor: 'alice',
+          role: 'admin',
+          action: i === 0 ? 'monitoring.config.update' : i === 1 ? 'monitoring.incident.approve' : 'k8s.rollback_deployment',
+          targetType: 'incident',
+          targetId: `inc-${i}`,
+          outcome: i === 1 ? 'allowed' : 'succeeded',
+          detail: `Operational audit record ${i}`,
+        },
+        10,
+      );
+    }
+
+    // 1. Flood 1,500 repeated denials for the same (actor, action) within the 60s coalesce window -> 1 coalesced row
+    const floodStart = clockMs + 10_000;
+    const expectedLastTs = new Date(floodStart + 1_499 * 10).toISOString();
+    for (let i = 0; i < 1_500; i++) {
+      floodStore.appendAuditEvent(
+        {
+          id: `deny-same-${i}`,
+          timestamp: new Date(floodStart + i * 10).toISOString(),
+          actor: 'valerie',
+          role: 'viewer',
+          action: 'monitoring.config.update',
+          targetType: 'monitoring_config',
+          targetId: 'default',
+          outcome: 'denied',
+          detail: 'Role "viewer" is not permitted to perform "monitoring.config.update"',
+        },
+        10,
+        { denialCoalesceWindowMs: 60_000, maxDenialRows: 5 },
+      );
+    }
+
+    const deniedAfterSameFlood = floodStore.listAuditEvents(50, { outcome: 'denied' });
+    assert.equal(deniedAfterSameFlood.length, 1);
+    assert.equal(deniedAfterSameFlood[0]!.metadata?.count, 1_500);
+    assert.equal(deniedAfterSameFlood[0]!.metadata?.coalescedCount, 1_500);
+    assert.equal(deniedAfterSameFlood[0]!.metadata?.firstTimestamp, new Date(floodStart).toISOString());
+    assert.equal(deniedAfterSameFlood[0]!.metadata?.lastTimestamp, expectedLastTs);
+
+    // Denial after coalesce window elapses creates a new bucket row
+    floodStore.appendAuditEvent(
+      {
+        id: 'deny-same-after-window',
+        timestamp: new Date(floodStart + 120_000).toISOString(),
+        actor: 'valerie',
+        role: 'viewer',
+        action: 'monitoring.config.update',
+        targetType: 'monitoring_config',
+        targetId: 'default',
+        outcome: 'denied',
+        detail: 'Denied after window elapsed',
+      },
+      10,
+      { denialCoalesceWindowMs: 60_000, maxDenialRows: 5 },
+    );
+    assert.equal(floodStore.listAuditEvents(50, { outcome: 'denied' }).length, 2);
+
+    // 2. Flood 25 distinct actions exceeding maxDenialRows=5 -> audit_denials capped at 5, audit_log untouched
+    for (let i = 0; i < 25; i++) {
+      floodStore.appendAuditEvent(
+        {
+          id: `deny-distinct-${i}`,
+          timestamp: new Date(floodStart + 130_000 + i * 1_000).toISOString(),
+          actor: 'valerie',
+          role: 'viewer',
+          action: `forbidden.action.${i}`,
+          targetType: 'connector',
+          targetId: `c-${i}`,
+          outcome: 'denied',
+          detail: `Denied action ${i}`,
+        },
+        10,
+        { denialCoalesceWindowMs: 60_000, maxDenialRows: 5 },
+      );
+    }
+
+    const deniedCapped = floodStore.listAuditEvents(50, { outcome: 'denied' });
+    assert.equal(deniedCapped.length, 5);
+    assert.equal(emittedCount, 4 + 1_500 + 1 + 25);
+
+    const succeededEvents = floodStore.listAuditEvents(50, { outcome: 'succeeded' });
+    const allowedEvents = floodStore.listAuditEvents(50, { outcome: 'allowed' });
+    const preservedIds = [...succeededEvents, ...allowedEvents].map((e) => e.id).sort();
+    assert.deepEqual(preservedIds, [...operationalIds].sort());
+    assert.deepEqual(floodStore.verifyAuditLogChain(), { valid: true, checked: 4 });
+  } finally {
+    floodStore.close();
+    rmSync(floodDir, { recursive: true, force: true });
+  }
+});
+
+test('audit_log SHA-256 hash chain verifies valid entries and detects direct SQLite tampering of detail or actor', () => {
+  for (let i = 0; i < 4; i++) {
+    store.appendAuditEvent({
+      id: `chain-${i}`,
+      timestamp: new Date(clockMs + i * 1_000).toISOString(),
+      actor: `admin-${i}`,
+      role: 'admin',
+      action: 'monitoring.config.update',
+      targetType: 'monitoring_config',
+      targetId: 'default',
+      outcome: 'succeeded',
+      detail: `Original detail ${i}`,
+      metadata: { step: i },
+    });
+  }
+
+  const listed = store.listAuditEvents(10, { outcome: 'succeeded' });
+  // Listed newest-first: chain-3, chain-2, chain-1, chain-0
+  assert.equal(listed.length, 4);
+  assert.equal(listed[3]!.prevHash, 'genesis');
+  assert.equal(listed[2]!.prevHash, listed[3]!.entryHash);
+  assert.equal(listed[1]!.prevHash, listed[2]!.entryHash);
+  assert.equal(listed[0]!.prevHash, listed[1]!.entryHash);
+  assert.deepEqual(store.verifyAuditLogChain(), { valid: true, checked: 4 });
+
+  // Tamper with detail on chain-1 directly in SQLite
+  const dbPath = join(directory, 'platform-visualizer.db');
+  const rawDb = new DatabaseSync(dbPath);
+  try {
+    rawDb.prepare("UPDATE audit_log SET detail = 'Tampered detail' WHERE id = 'chain-1'").run();
+    assert.deepEqual(store.verifyAuditLogChain(), { valid: false, checked: 2, brokenAtId: 'chain-1' });
+
+    // Restore detail and tamper with actor on chain-2
+    rawDb.prepare("UPDATE audit_log SET detail = 'Original detail 1' WHERE id = 'chain-1'").run();
+    assert.deepEqual(store.verifyAuditLogChain(), { valid: true, checked: 4 });
+
+    rawDb.prepare("UPDATE audit_log SET actor = 'spoofed-actor' WHERE id = 'chain-2'").run();
+    assert.deepEqual(store.verifyAuditLogChain(), { valid: false, checked: 3, brokenAtId: 'chain-2' });
+  } finally {
+    rawDb.close();
+  }
+});
+
+test('audit events emit structured JSON SIEM lines to stdout sink and respect AUDIT_LOG_STDOUT=false', () => {
+  const prevEnv = process.env.AUDIT_LOG_STDOUT;
+  const sinkDir = mkdtempSync(join(tmpdir(), 'pv-audit-siem-'));
+  const capturedLines: string[] = [];
+  const siemStore = new Store(sinkDir, {
+    auditStdout: (line) => capturedLines.push(line),
+  });
+
+  try {
+    delete process.env.AUDIT_LOG_STDOUT;
+    siemStore.appendAuditEvent({
+      id: 'siem-op-1',
+      timestamp: new Date(clockMs).toISOString(),
+      actor: 'alice',
+      role: 'admin',
+      action: 'monitoring.config.update',
+      targetType: 'monitoring_config',
+      targetId: 'default',
+      outcome: 'succeeded',
+      detail: 'Enabled remediation',
+    });
+    siemStore.appendAuditEvent({
+      id: 'siem-deny-1',
+      timestamp: new Date(clockMs + 1_000).toISOString(),
+      actor: 'valerie',
+      role: 'viewer',
+      action: 'monitoring.config.update',
+      targetType: 'monitoring_config',
+      targetId: 'default',
+      outcome: 'denied',
+      detail: 'Forbidden',
+    });
+
+    assert.equal(capturedLines.length, 2);
+    const first = JSON.parse(capturedLines[0]!) as Record<string, unknown>;
+    assert.equal(first.type, 'audit_event');
+    assert.equal(first.id, 'siem-op-1');
+    assert.equal(first.prevHash, 'genesis');
+    assert.match(String(first.entryHash), /^[0-9a-f]{64}$/);
+
+    const second = JSON.parse(capturedLines[1]!) as Record<string, unknown>;
+    assert.equal(second.type, 'audit_event');
+    assert.equal(second.id, 'siem-deny-1');
+    assert.equal(second.outcome, 'denied');
+
+    // Suppress via AUDIT_LOG_STDOUT=false
+    process.env.AUDIT_LOG_STDOUT = 'false';
+    siemStore.appendAuditEvent({
+      id: 'siem-suppressed-1',
+      timestamp: new Date(clockMs + 2_000).toISOString(),
+      actor: 'alice',
+      role: 'admin',
+      action: 'monitoring.config.update',
+      targetType: 'monitoring_config',
+      targetId: 'default',
+      outcome: 'succeeded',
+      detail: 'Suppressed stdout',
+    });
+    siemStore.appendAuditEvent({
+      id: 'siem-suppressed-2',
+      timestamp: new Date(clockMs + 3_000).toISOString(),
+      actor: 'valerie',
+      role: 'viewer',
+      action: 'monitoring.config.update',
+      targetType: 'monitoring_config',
+      targetId: 'default',
+      outcome: 'denied',
+      detail: 'Suppressed denial stdout',
+    });
+    assert.equal(capturedLines.length, 2);
+
+    // Default process.stdout sink writes when enabled and is suppressed when AUDIT_LOG_STDOUT=false
+    const defaultStoreDir = mkdtempSync(join(tmpdir(), 'pv-audit-default-'));
+    const defaultStore = new Store(defaultStoreDir);
+    const writes: string[] = [];
+    const origWrite = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      writes.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      delete process.env.AUDIT_LOG_STDOUT;
+      defaultStore.appendAuditEvent({
+        id: 'siem-default-enabled',
+        timestamp: new Date(clockMs + 3_500).toISOString(),
+        actor: 'alice',
+        role: 'admin',
+        action: 'monitoring.config.update',
+        targetType: 'monitoring_config',
+        targetId: 'default',
+        outcome: 'succeeded',
+        detail: 'Writes to default stdout',
+      });
+      assert.equal(writes.length, 1);
+      const parsedDefault = JSON.parse(writes[0]!.trim()) as Record<string, unknown>;
+      assert.equal(parsedDefault.type, 'audit_event');
+      assert.equal(parsedDefault.id, 'siem-default-enabled');
+
+      process.env.AUDIT_LOG_STDOUT = 'false';
+      defaultStore.appendAuditEvent({
+        id: 'siem-default-suppressed',
+        timestamp: new Date(clockMs + 4_000).toISOString(),
+        actor: 'alice',
+        role: 'admin',
+        action: 'monitoring.config.update',
+        targetType: 'monitoring_config',
+        targetId: 'default',
+        outcome: 'succeeded',
+        detail: 'Must not write to stdout',
+      });
+      assert.equal(writes.length, 1);
+    } finally {
+      process.stdout.write = origWrite;
+      defaultStore.close();
+      rmSync(defaultStoreDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevEnv === undefined) {
+      delete process.env.AUDIT_LOG_STDOUT;
+    } else {
+      process.env.AUDIT_LOG_STDOUT = prevEnv;
+    }
+    siemStore.close();
+    rmSync(sinkDir, { recursive: true, force: true });
+  }
+});
+
+test('GET /api/monitoring/audit?outcome= filters out denials and validates outcome query parameter', async () => {
+  process.env.AUTH_PROXY_ROLE_HEADER = 'X-Roles';
+  const proxyAuth = { mode: 'proxy', userHeader: 'x-user' } as const;
+  const mockK8sConnector: ConnectorDefinition = {
+    ...kubernetes,
+    collect: async () => currentSnapshot,
+  };
+  const proxyPlatform = new Platform(store, new Map([['kubernetes', mockK8sConnector]]), {
+    auth: proxyAuth,
+    monitoring: {
+      k8sClientFactory: async () => k8sOps,
+      now: () => new Date(clockMs),
+      verifyOptions: { timeoutMs: 50, pollIntervalMs: 5 },
+    },
+  });
+  const proxyApp = createApp(proxyPlatform, { auth: proxyAuth });
+
+  try {
+    // Admin updates monitoring config -> succeeded in audit_log
+    const okRes = await proxyApp.request('http://localhost/api/monitoring/config', {
+      method: 'PUT',
+      headers: { host: 'localhost', 'content-type': 'application/json', 'x-user': 'alice', 'x-roles': 'admin' },
+      body: JSON.stringify({ enabled: true, cooldownMinutes: 20, autoResolveOnRecovery: true }),
+    });
+    assert.equal(okRes.status, 200);
+
+    // Viewer attempts 10 forbidden config updates -> coalesced denial in audit_denials
+    for (let i = 0; i < 10; i++) {
+      const denyRes = await proxyApp.request('http://localhost/api/monitoring/config', {
+        method: 'PUT',
+        headers: { host: 'localhost', 'content-type': 'application/json', 'x-user': 'valerie', 'x-roles': 'viewer' },
+        body: JSON.stringify({ enabled: false, cooldownMinutes: 15, autoResolveOnRecovery: true }),
+      });
+      assert.equal(denyRes.status, 403);
+    }
+
+    // Filtered ?outcome=succeeded excludes all denials and returns hash-chained operational records
+    const succeededRes = await proxyApp.request('http://localhost/api/monitoring/audit?outcome=succeeded', {
+      headers: { host: 'localhost', 'x-user': 'valerie', 'x-roles': 'viewer' },
+    });
+    assert.equal(succeededRes.status, 200);
+    const succeededEvents = (await succeededRes.json()) as AuditEvent[];
+    assert.ok(succeededEvents.length >= 1);
+    assert.ok(succeededEvents.every((e) => e.outcome === 'succeeded'));
+    assert.ok(succeededEvents.every((e) => Boolean(e.prevHash && e.entryHash)));
+
+    // Filtered ?outcome=denied returns only coalesced denials with count=10
+    const deniedRes = await proxyApp.request('http://localhost/api/monitoring/audit?outcome=denied', {
+      headers: { host: 'localhost', 'x-user': 'valerie', 'x-roles': 'viewer' },
+    });
+    assert.equal(deniedRes.status, 200);
+    const deniedEvents = (await deniedRes.json()) as AuditEvent[];
+    assert.equal(deniedEvents.length, 1);
+    assert.equal(deniedEvents[0]!.actor, 'valerie');
+    assert.equal(deniedEvents[0]!.metadata?.coalescedCount, 10);
+
+    // Invalid outcome returns 400
+    const badRes = await proxyApp.request('http://localhost/api/monitoring/audit?outcome=unknown', {
+      headers: { host: 'localhost', 'x-user': 'valerie', 'x-roles': 'viewer' },
+    });
+    assert.equal(badRes.status, 400);
+  } finally {
+    delete process.env.AUTH_PROXY_ROLE_HEADER;
+    await proxyPlatform.stop();
+  }
 });

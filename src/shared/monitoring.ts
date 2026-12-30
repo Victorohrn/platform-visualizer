@@ -765,6 +765,7 @@ export function isNamespaceAllowed(
 
 export const AUDIT_OUTCOMES = ['allowed', 'denied', 'succeeded', 'failed'] as const;
 export type AuditOutcome = (typeof AUDIT_OUTCOMES)[number];
+export const auditOutcomeSchema = z.enum(AUDIT_OUTCOMES);
 
 export const auditEventSchema = z.object({
   id: z.string().min(1),
@@ -774,9 +775,11 @@ export const auditEventSchema = z.object({
   action: z.string().min(1),
   targetType: z.string().min(1),
   targetId: z.string().min(1),
-  outcome: z.enum(AUDIT_OUTCOMES),
+  outcome: auditOutcomeSchema,
   detail: z.string(),
   metadata: z.record(z.string(), z.unknown()).optional(),
+  prevHash: z.string().optional(),
+  entryHash: z.string().optional(),
 });
 export type AuditEvent = z.infer<typeof auditEventSchema>;
 

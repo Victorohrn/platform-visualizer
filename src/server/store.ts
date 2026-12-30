@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -13,6 +14,7 @@ import {
   playbookSchema,
   remediationLedgerEntrySchema,
   type AuditEvent,
+  type AuditOutcome,
   type EntityChange,
   type Incident,
   type MonitoringConfig,
@@ -45,8 +47,25 @@ const failureStreaksStorageSchema = z.record(
 
 const MAX_NON_EXECUTED_TERMINAL_INCIDENTS = 500;
 const MAX_AUDIT_LOG_ROWS = 10_000;
+const MAX_AUDIT_DENIAL_ROWS = 2_000;
+const DEFAULT_DENIAL_COALESCE_WINDOW_MS = 60_000;
 const MAX_REMEDIATION_LEDGER_ROWS = 5_000;
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
+
+export interface StoreOptions {
+  auditStdout?: (line: string) => void;
+}
+
+export interface AppendAuditEventOptions {
+  denialCoalesceWindowMs?: number;
+  maxDenialRows?: number;
+}
+
+export interface AuditChainVerification {
+  valid: boolean;
+  checked: number;
+  brokenAtId?: string;
+}
 
 export function hasProtectedRemediation(incident: Pick<Incident, 'plannedRemediations'>): 0 | 1 {
   return incident.plannedRemediations.some(
@@ -75,8 +94,10 @@ type Row = Record<string, string | number | null>;
 
 export class Store {
   private readonly db: DatabaseSync;
+  private readonly auditStdout?: (line: string) => void;
 
-  constructor(dataDirectory: string) {
+  constructor(dataDirectory: string, options: StoreOptions = {}) {
+    this.auditStdout = options.auditStdout;
     mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
     const file = join(dataDirectory, 'platform-visualizer.db');
     this.db = new DatabaseSync(file);
@@ -155,9 +176,28 @@ export class Store {
         target_id TEXT NOT NULL,
         outcome TEXT NOT NULL,
         detail TEXT NOT NULL,
-        metadata TEXT
+        metadata TEXT,
+        prev_hash TEXT,
+        entry_hash TEXT
       ) STRICT;
       CREATE INDEX IF NOT EXISTS idx_audit_log_timestamp ON audit_log (timestamp DESC, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_audit_log_outcome_ts ON audit_log (outcome, timestamp DESC, seq DESC);
+      CREATE TABLE IF NOT EXISTS audit_denials (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        timestamp TEXT NOT NULL,
+        first_timestamp TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        role TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        count INTEGER NOT NULL DEFAULT 1,
+        metadata TEXT
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_audit_denials_actor_action_ts ON audit_denials (actor, action, timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_audit_denials_timestamp ON audit_denials (timestamp DESC, seq DESC);
       CREATE TABLE IF NOT EXISTS remediation_ledger (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         id TEXT NOT NULL UNIQUE,
@@ -202,10 +242,21 @@ export class Store {
         }
       }
     }
+    const auditColumns = this.db.prepare('PRAGMA table_info(audit_log)').all() as Row[];
+    const auditColNames = new Set(auditColumns.map((c) => String(c.name)));
+    if (!auditColNames.has('prev_hash')) {
+      this.db.exec('ALTER TABLE audit_log ADD COLUMN prev_hash TEXT;');
+    }
+    if (!auditColNames.has('entry_hash')) {
+      this.db.exec('ALTER TABLE audit_log ADD COLUMN entry_hash TEXT;');
+    }
     this.db.exec(
       `CREATE INDEX IF NOT EXISTS idx_incidents_target_status ON incidents (canonical_target_key, status);
        CREATE INDEX IF NOT EXISTS idx_incidents_prune ON incidents (status, has_protected_remediation, updated_at DESC);
        CREATE INDEX IF NOT EXISTS idx_remediation_ledger_op ON remediation_ledger (operation_id);
+       CREATE INDEX IF NOT EXISTS idx_audit_log_outcome_ts ON audit_log (outcome, timestamp DESC, seq DESC);
+       CREATE INDEX IF NOT EXISTS idx_audit_denials_actor_action_ts ON audit_denials (actor, action, timestamp DESC);
+       CREATE INDEX IF NOT EXISTS idx_audit_denials_timestamp ON audit_denials (timestamp DESC, seq DESC);
        PRAGMA user_version = ${SCHEMA_VERSION};`,
     );
   }
@@ -695,75 +746,282 @@ export class Store {
     return parseJsonRows(entityChangeSchema, rows, 'change', 'entity_changes');
   }
 
-  appendAuditEvent(event: AuditEvent, maxRows = MAX_AUDIT_LOG_ROWS): void {
-    const validated = auditEventSchema.parse(event);
-    this.db
-      .prepare(
-        'INSERT INTO audit_log (id, timestamp, actor, role, action, target_type, target_id, outcome, detail, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      )
-      .run(
-        validated.id,
-        validated.timestamp,
-        validated.actor,
-        validated.role,
-        validated.action,
-        validated.targetType,
-        validated.targetId,
-        validated.outcome,
-        validated.detail,
-        validated.metadata !== undefined ? JSON.stringify(validated.metadata) : null,
-      );
-    if (maxRows >= 0) {
-      const countRow = this.db.prepare('SELECT COUNT(*) AS count FROM audit_log').get() as Row | undefined;
-      if (Number(countRow?.count ?? 0) > maxRows) {
-        this.db
-          .prepare(
-            'DELETE FROM audit_log WHERE seq IN (SELECT seq FROM audit_log ORDER BY seq DESC LIMIT -1 OFFSET ?)',
-          )
-          .run(maxRows);
-      }
+  private emitAuditStdout(event: AuditEvent): void {
+    if (process.env.AUDIT_LOG_STDOUT?.trim().toLowerCase() === 'false') {
+      return;
+    }
+    const line = JSON.stringify({ type: 'audit_event', ...event });
+    if (this.auditStdout) {
+      this.auditStdout(line);
+    } else {
+      process.stdout.write(`${line}\n`);
     }
   }
 
-  listAuditEvents(limit = 200): AuditEvent[] {
+  appendAuditEvent(
+    event: AuditEvent,
+    maxRows = MAX_AUDIT_LOG_ROWS,
+    options?: AppendAuditEventOptions,
+  ): void {
+    const validated = auditEventSchema.parse(event);
+    let emittedEvent: AuditEvent;
+
+    if (validated.outcome === 'denied') {
+      const denialCoalesceWindowMs = options?.denialCoalesceWindowMs ?? DEFAULT_DENIAL_COALESCE_WINDOW_MS;
+      const maxDenialRows = options?.maxDenialRows ?? MAX_AUDIT_DENIAL_ROWS;
+
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const existing = this.db
+          .prepare(
+            'SELECT seq, id, timestamp, first_timestamp, count, metadata FROM audit_denials WHERE actor = ? AND action = ? ORDER BY timestamp DESC, seq DESC LIMIT 1',
+          )
+          .get(validated.actor, validated.action) as Row | undefined;
+
+        const eventMs = Date.parse(validated.timestamp);
+        const existingMs = existing ? Date.parse(String(existing.timestamp)) : Number.NaN;
+        const canCoalesce =
+          existing !== undefined &&
+          denialCoalesceWindowMs > 0 &&
+          Number.isFinite(eventMs) &&
+          Number.isFinite(existingMs) &&
+          eventMs >= existingMs &&
+          eventMs - existingMs <= denialCoalesceWindowMs;
+
+        if (canCoalesce) {
+          const nextCount = Number(existing.count ?? 1) + 1;
+          const firstTimestamp = String(existing.first_timestamp ?? existing.timestamp);
+          const baseMeta = parseOptionalMetadata(existing.metadata) ?? {};
+          const mergedMetadata: Record<string, unknown> = {
+            ...baseMeta,
+            ...(validated.metadata ?? {}),
+            count: nextCount,
+            coalescedCount: nextCount,
+            firstTimestamp,
+            lastTimestamp: validated.timestamp,
+          };
+          this.db
+            .prepare(
+              'UPDATE audit_denials SET timestamp = ?, role = ?, target_type = ?, target_id = ?, detail = ?, count = ?, metadata = ? WHERE seq = ?',
+            )
+            .run(
+              validated.timestamp,
+              validated.role,
+              validated.targetType,
+              validated.targetId,
+              validated.detail,
+              nextCount,
+              JSON.stringify(mergedMetadata),
+              Number(existing.seq),
+            );
+          emittedEvent = {
+            ...validated,
+            metadata: mergedMetadata,
+          };
+        } else {
+          const initialMetadata: Record<string, unknown> = {
+            ...(validated.metadata ?? {}),
+            count: 1,
+            coalescedCount: 1,
+            firstTimestamp: validated.timestamp,
+            lastTimestamp: validated.timestamp,
+          };
+          this.db
+            .prepare(
+              'INSERT INTO audit_denials (id, timestamp, first_timestamp, actor, role, action, target_type, target_id, detail, count, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)',
+            )
+            .run(
+              validated.id,
+              validated.timestamp,
+              validated.timestamp,
+              validated.actor,
+              validated.role,
+              validated.action,
+              validated.targetType,
+              validated.targetId,
+              validated.detail,
+              JSON.stringify(initialMetadata),
+            );
+          emittedEvent = {
+            ...validated,
+            metadata: initialMetadata,
+          };
+        }
+
+        if (maxDenialRows >= 0) {
+          const countRow = this.db.prepare('SELECT COUNT(*) AS count FROM audit_denials').get() as Row | undefined;
+          if (Number(countRow?.count ?? 0) > maxDenialRows) {
+            this.db
+              .prepare(
+                'DELETE FROM audit_denials WHERE seq IN (SELECT seq FROM audit_denials ORDER BY timestamp DESC, seq DESC LIMIT -1 OFFSET ?)',
+              )
+              .run(maxDenialRows);
+          }
+        }
+        this.db.exec('COMMIT');
+      } catch (error) {
+        this.db.exec('ROLLBACK');
+        throw error;
+      }
+
+      this.emitAuditStdout(emittedEvent);
+      return;
+    }
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const latestRow = this.db
+        .prepare('SELECT entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1')
+        .get() as Row | undefined;
+      const prevHash =
+        latestRow && typeof latestRow.entry_hash === 'string' && latestRow.entry_hash.length > 0
+          ? latestRow.entry_hash
+          : 'genesis';
+      const entryHash = computeAuditEntryHash(prevHash, validated);
+
+      this.db
+        .prepare(
+          'INSERT INTO audit_log (id, timestamp, actor, role, action, target_type, target_id, outcome, detail, metadata, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          validated.id,
+          validated.timestamp,
+          validated.actor,
+          validated.role,
+          validated.action,
+          validated.targetType,
+          validated.targetId,
+          validated.outcome,
+          validated.detail,
+          validated.metadata !== undefined ? JSON.stringify(validated.metadata) : null,
+          prevHash,
+          entryHash,
+        );
+      if (maxRows >= 0) {
+        const countRow = this.db.prepare('SELECT COUNT(*) AS count FROM audit_log').get() as Row | undefined;
+        if (Number(countRow?.count ?? 0) > maxRows) {
+          this.db
+            .prepare(
+              'DELETE FROM audit_log WHERE seq IN (SELECT seq FROM audit_log ORDER BY seq DESC LIMIT -1 OFFSET ?)',
+            )
+            .run(maxRows);
+        }
+      }
+      this.db.exec('COMMIT');
+      emittedEvent = { ...validated, prevHash, entryHash };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+
+    this.emitAuditStdout(emittedEvent);
+  }
+
+  verifyAuditLogChain(): AuditChainVerification {
     const rows = this.db
       .prepare(
-        'SELECT id, timestamp, actor, role, action, target_type, target_id, outcome, detail, metadata FROM audit_log ORDER BY timestamp DESC, seq DESC LIMIT ?',
+        'SELECT seq, id, timestamp, actor, role, action, target_type, target_id, outcome, detail, metadata, prev_hash, entry_hash FROM audit_log ORDER BY seq ASC',
       )
-      .all(limit) as Row[];
-    const results: AuditEvent[] = [];
+      .all() as Row[];
+
+    let checked = 0;
+    let previousEntryHash: string | undefined;
+
     for (const row of rows) {
+      const id = String(row.id);
+      const entryHash = row.entry_hash;
+
+      if (entryHash === null || entryHash === undefined) {
+        if (previousEntryHash !== undefined) {
+          return { valid: false, checked, brokenAtId: id };
+        }
+        continue;
+      }
+
+      checked += 1;
+      if (row.prev_hash === null || row.prev_hash === undefined) {
+        return { valid: false, checked, brokenAtId: id };
+      }
+
+      const prevHash = String(row.prev_hash);
+      if (previousEntryHash !== undefined && prevHash !== previousEntryHash) {
+        return { valid: false, checked, brokenAtId: id };
+      }
+
       let metadata: Record<string, unknown> | undefined;
       if (row.metadata !== null && row.metadata !== undefined) {
         try {
-          const parsedMeta: unknown = JSON.parse(String(row.metadata));
-          if (parsedMeta && typeof parsedMeta === 'object' && !Array.isArray(parsedMeta)) {
-            metadata = parsedMeta as Record<string, unknown>;
+          const decoded: unknown = JSON.parse(String(row.metadata));
+          if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+            return { valid: false, checked, brokenAtId: id };
           }
+          metadata = decoded as Record<string, unknown>;
         } catch {
-          console.warn(`[store] Skipping malformed audit_log metadata for ${String(row.id)}`);
-          continue;
+          return { valid: false, checked, brokenAtId: id };
         }
       }
-      const parsed = auditEventSchema.safeParse({
-        id: String(row.id),
+
+      const expectedHash = computeAuditEntryHash(prevHash, {
+        id,
         timestamp: String(row.timestamp),
         actor: String(row.actor),
-        role: String(row.role),
+        role: String(row.role) as AuditEvent['role'],
         action: String(row.action),
         targetType: String(row.target_type),
         targetId: String(row.target_id),
-        outcome: String(row.outcome),
+        outcome: String(row.outcome) as AuditOutcome,
         detail: String(row.detail),
         ...(metadata !== undefined ? { metadata } : {}),
       });
-      if (parsed.success) {
-        results.push(parsed.data);
-      } else {
-        console.warn(`[store] Skipping malformed audit_log row ${String(row.id)}: ${parsed.error.message}`);
+
+      if (expectedHash !== String(entryHash)) {
+        return { valid: false, checked, brokenAtId: id };
       }
+
+      previousEntryHash = String(entryHash);
     }
-    return results;
+
+    return { valid: true, checked };
+  }
+
+  listAuditEvents(limit = 200, options?: { outcome?: AuditOutcome }): AuditEvent[] {
+    if (options?.outcome === 'denied') {
+      const rows = this.db
+        .prepare(
+          'SELECT seq, id, timestamp, first_timestamp, actor, role, action, target_type, target_id, detail, count, metadata FROM audit_denials ORDER BY timestamp DESC, seq DESC LIMIT ?',
+        )
+        .all(limit) as Row[];
+      return parseAuditDenialRows(rows).map((item) => item.event);
+    }
+
+    if (options?.outcome !== undefined) {
+      const rows = this.db
+        .prepare(
+          'SELECT seq, id, timestamp, actor, role, action, target_type, target_id, outcome, detail, metadata, prev_hash, entry_hash FROM audit_log WHERE outcome = ? ORDER BY timestamp DESC, seq DESC LIMIT ?',
+        )
+        .all(options.outcome, limit) as Row[];
+      return parseAuditLogRows(rows).map((item) => item.event);
+    }
+
+    const logRows = this.db
+      .prepare(
+        'SELECT seq, id, timestamp, actor, role, action, target_type, target_id, outcome, detail, metadata, prev_hash, entry_hash FROM audit_log ORDER BY timestamp DESC, seq DESC LIMIT ?',
+      )
+      .all(limit) as Row[];
+    const denialRows = this.db
+      .prepare(
+        'SELECT seq, id, timestamp, first_timestamp, actor, role, action, target_type, target_id, detail, count, metadata FROM audit_denials ORDER BY timestamp DESC, seq DESC LIMIT ?',
+      )
+      .all(limit) as Row[];
+
+    const merged = [...parseAuditLogRows(logRows), ...parseAuditDenialRows(denialRows)];
+    merged.sort(
+      (a, b) =>
+        b.event.timestamp.localeCompare(a.event.timestamp) ||
+        b.seq - a.seq ||
+        b.event.id.localeCompare(a.event.id),
+    );
+    return merged.slice(0, limit).map((item) => item.event);
   }
 
   recordRemediationAttempt(entry: RemediationLedgerEntry, maxRows = MAX_REMEDIATION_LEDGER_ROWS): void {
@@ -860,6 +1118,120 @@ const fromRow = (row: Row): StoredConnector => ({
   lastError: row.last_error ? String(row.last_error) : undefined,
   warnings: JSON.parse(String(row.warnings)) as string[],
 });
+
+function computeAuditEntryHash(
+  prevHash: string,
+  event: Pick<
+    AuditEvent,
+    'id' | 'timestamp' | 'actor' | 'role' | 'action' | 'targetType' | 'targetId' | 'outcome' | 'detail' | 'metadata'
+  >,
+): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify({
+        prevHash,
+        id: event.id,
+        timestamp: event.timestamp,
+        actor: event.actor,
+        role: event.role,
+        action: event.action,
+        targetType: event.targetType,
+        targetId: event.targetId,
+        outcome: event.outcome,
+        detail: event.detail,
+        metadata: event.metadata ?? null,
+      }),
+    )
+    .digest('hex');
+}
+
+function parseOptionalMetadata(raw: unknown): Record<string, unknown> | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  const decoded: unknown = JSON.parse(String(raw));
+  if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
+    return decoded as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+function parseAuditLogRows(rows: readonly Row[]): { seq: number; event: AuditEvent }[] {
+  const results: { seq: number; event: AuditEvent }[] = [];
+  for (const row of rows) {
+    let metadata: Record<string, unknown> | undefined;
+    if (row.metadata !== null && row.metadata !== undefined) {
+      try {
+        metadata = parseOptionalMetadata(row.metadata);
+      } catch {
+        console.warn(`[store] Skipping malformed audit_log metadata for ${String(row.id)}`);
+        continue;
+      }
+    }
+    const prevHash = typeof row.prev_hash === 'string' && row.prev_hash.length > 0 ? row.prev_hash : undefined;
+    const entryHash = typeof row.entry_hash === 'string' && row.entry_hash.length > 0 ? row.entry_hash : undefined;
+    const parsed = auditEventSchema.safeParse({
+      id: String(row.id),
+      timestamp: String(row.timestamp),
+      actor: String(row.actor),
+      role: String(row.role),
+      action: String(row.action),
+      targetType: String(row.target_type),
+      targetId: String(row.target_id),
+      outcome: String(row.outcome),
+      detail: String(row.detail),
+      ...(metadata !== undefined ? { metadata } : {}),
+      ...(prevHash !== undefined ? { prevHash } : {}),
+      ...(entryHash !== undefined ? { entryHash } : {}),
+    });
+    if (parsed.success) {
+      results.push({ seq: Number(row.seq ?? 0), event: parsed.data });
+    } else {
+      console.warn(`[store] Skipping malformed audit_log row ${String(row.id)}: ${parsed.error.message}`);
+    }
+  }
+  return results;
+}
+
+function parseAuditDenialRows(rows: readonly Row[]): { seq: number; event: AuditEvent }[] {
+  const results: { seq: number; event: AuditEvent }[] = [];
+  for (const row of rows) {
+    let metadata: Record<string, unknown> | undefined;
+    if (row.metadata !== null && row.metadata !== undefined) {
+      try {
+        metadata = parseOptionalMetadata(row.metadata);
+      } catch {
+        console.warn(`[store] Skipping malformed audit_denials metadata for ${String(row.id)}`);
+        continue;
+      }
+    }
+    const count = Number(row.count ?? 1);
+    const firstTimestamp = String(row.first_timestamp ?? row.timestamp);
+    const mergedMetadata: Record<string, unknown> = {
+      ...(metadata ?? {}),
+      count,
+      coalescedCount: count,
+      firstTimestamp,
+      lastTimestamp: String(row.timestamp),
+    };
+    const parsed = auditEventSchema.safeParse({
+      id: String(row.id),
+      timestamp: String(row.timestamp),
+      actor: String(row.actor),
+      role: String(row.role),
+      action: String(row.action),
+      targetType: String(row.target_type),
+      targetId: String(row.target_id),
+      outcome: 'denied',
+      detail: String(row.detail),
+      metadata: mergedMetadata,
+    });
+    if (parsed.success) {
+      results.push({ seq: Number(row.seq ?? 0), event: parsed.data });
+    } else {
+      console.warn(`[store] Skipping malformed audit_denials row ${String(row.id)}: ${parsed.error.message}`);
+    }
+  }
+  return results;
+}
 
 function isUniqueConstraintError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;

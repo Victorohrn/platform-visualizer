@@ -6,11 +6,14 @@ import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import { advisorConfigInputSchema, analyzeRequestSchema } from '../shared/advisor.ts';
 import {
+  AUDIT_OUTCOMES,
   approveRemediationSchema,
+  auditOutcomeSchema,
   hasMonitoringRole,
   monitoringConfigInputSchema,
   playbookInputSchema,
   triggerTroubleshootingSchema,
+  type AuditOutcome,
   type MonitoringRole,
 } from '../shared/monitoring.ts';
 import { resolveActor, type ActorContext, type AuthConfig } from './auth.ts';
@@ -285,7 +288,16 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
       }
       limit = Math.min(parsed, 500);
     }
-    return c.json(platform.auditEvents(limit));
+    const rawOutcome = c.req.query('outcome')?.trim();
+    let outcome: AuditOutcome | undefined;
+    if (rawOutcome !== undefined && rawOutcome !== '') {
+      const parsedOutcome = auditOutcomeSchema.safeParse(rawOutcome);
+      if (!parsedOutcome.success) {
+        throw new InputError(`outcome must be one of: ${AUDIT_OUTCOMES.join(', ')}`);
+      }
+      outcome = parsedOutcome.data;
+    }
+    return c.json(platform.auditEvents(limit, outcome));
   });
   app.get('/api/connector-types', (c) => c.json(platform.connectorTypes()));
   app.get('/api/suggestions', async (c) => c.json(await platform.suggestions()));

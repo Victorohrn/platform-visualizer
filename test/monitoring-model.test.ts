@@ -698,7 +698,7 @@ test('Store enforces optimistic concurrency, quarantines corrupt rows, commits a
   const rawDb = new DatabaseSync(join(directory, 'platform-visualizer.db'));
   try {
     const versionRow = rawDb.prepare('PRAGMA user_version').get() as { user_version: number };
-    assert.equal(versionRow.user_version, 3);
+    assert.equal(versionRow.user_version, 4);
     rawDb
       .prepare(
         "INSERT INTO incidents (id, entity_id, status, opened_at, updated_at, version, incident) VALUES ('inc-corrupt-json', 'e1', 'open', '2026-01-01T10:00:00Z', '2026-01-01T10:03:00Z', 1, '{not-json')",
@@ -754,7 +754,15 @@ test('Store enforces optimistic concurrency, quarantines corrupt rows, commits a
     metadata: { revision: 3 },
   });
   store.appendAuditEvent(auditEvent);
-  assert.deepEqual(store.listAuditEvents(10), [auditEvent]);
+  const listedAudit = store.listAuditEvents(10);
+  assert.equal(listedAudit.length, 1);
+  assert.equal(listedAudit[0]!.prevHash, 'genesis');
+  assert.match(listedAudit[0]!.entryHash ?? '', /^[0-9a-f]{64}$/);
+  assert.deepEqual(
+    { ...listedAudit[0], prevHash: undefined, entryHash: undefined },
+    { ...auditEvent, prevHash: undefined, entryHash: undefined },
+  );
+  assert.deepEqual(store.verifyAuditLogChain(), { valid: true, checked: 1 });
   assert.equal('deleteAuditEvent' in store, false);
 
   // Remediation ledger
@@ -814,6 +822,21 @@ test('Store migrates legacy incidents table lacking version and canonical_target
         updated_at TEXT NOT NULL,
         incident TEXT NOT NULL
       ) STRICT;
+      CREATE TABLE audit_log (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        timestamp TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        role TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        metadata TEXT
+      ) STRICT;
+      INSERT INTO audit_log (id, timestamp, actor, role, action, target_type, target_id, outcome, detail, metadata)
+      VALUES ('aud-legacy', '2026-01-01T00:00:00.000Z', 'alice', 'admin', 'legacy.action', 'incident', 'inc-0', 'succeeded', 'pre-hash row', NULL);
     `);
     legacyDb.close();
 
@@ -824,6 +847,23 @@ test('Store migrates legacy incidents table lacking version and canonical_target
       assert.equal(migrated.getActiveIncidentByTargetKey('k8s:prod:Deployment:api')?.id, 'inc-migrated');
       const bumped = migrated.saveIncident({ ...inc, status: 'resolved' }, 1);
       assert.equal(bumped.version, 2);
+
+      migrated.appendAuditEvent({
+        id: 'aud-post-mig',
+        timestamp: '2026-01-01T00:01:00.000Z',
+        actor: 'alice',
+        role: 'admin',
+        action: 'post.migration',
+        targetType: 'incident',
+        targetId: 'inc-migrated',
+        outcome: 'succeeded',
+        detail: 'post-hash row',
+      });
+      assert.deepEqual(migrated.verifyAuditLogChain(), { valid: true, checked: 1 });
+      const listed = migrated.listAuditEvents(10);
+      assert.equal(listed[0]?.id, 'aud-post-mig');
+      assert.equal(listed[0]?.prevHash, 'genesis');
+      assert.equal(listed[1]?.id, 'aud-legacy');
     } finally {
       migrated.close();
     }

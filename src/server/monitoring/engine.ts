@@ -187,8 +187,8 @@ export class MonitorEngine {
     });
   }
 
-  listAuditEvents(limit = 200): AuditEvent[] {
-    return this.store.listAuditEvents(limit);
+  listAuditEvents(limit = 200, outcome?: AuditOutcome): AuditEvent[] {
+    return this.store.listAuditEvents(limit, outcome ? { outcome } : undefined);
   }
 
   private reconcileInterruptedIncidents(): void {
