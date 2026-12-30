@@ -30,4 +30,4 @@ Run `pnpm typecheck`, `pnpm test`, and `pnpm build` before you commit. After a c
 - Connectors only read. They never change the system they look at.
 - Keep host names, ports, and variable names from a source. Never store the values of environment variables or Terraform outputs.
 - Outside loopback the app must refuse to start without a password or an auth proxy. `test/auth.test.ts` guards this.
-- `assets/demo.json` is the storyboard of the README GIF. After a change that the GIF shows, rebuild it with the `repo-standard` skill.
+- `assets/demo.json` is the storyboard of the README GIF. After a change that the GIF shows, run `pnpm build` and rebuild the GIF with the `repo-standard` skill.
