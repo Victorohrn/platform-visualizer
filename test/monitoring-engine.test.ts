@@ -388,25 +388,31 @@ test('remediation opt-in is OFF by default, emergencyStop blocks mutations, and 
   store.recordSuccess(connectorId, currentSnapshot, []);
   makeAutonomousPlaybooks();
 
-  // 1. Default config has remediationEnabled: false -> ZERO mutations!
+  // 1. Default config has remediationEnabled: false -> ZERO mutations and stays active 'investigated' (outage ongoing)!
   const apiEntity = platform.topology().entities.find((e) => e.name === 'api')!;
   const incReadOnly = await platform.triggerTroubleshooting({ entityId: apiEntity.id, mode: 'autonomous' });
-  assert.equal(incReadOnly.status, 'resolved');
+  assert.equal(incReadOnly.status, 'investigated');
+  assert.equal(incReadOnly.restored, false);
+  assert.equal(incReadOnly.resolvedAt, undefined);
   assert.equal(incReadOnly.plannedRemediations.length, 0);
   assert.ok(!k8sCalls.some((c) => c.startsWith('rollbackDeployment') || c.startsWith('restartWorkload')));
   assert.ok(incReadOnly.timeline.some((t) => t.detail.includes('remediationEnabled=false')));
+  await platform.resolveIncident(incReadOnly.id);
 
   // 2. Enable remediation, but set emergencyStop: true -> STILL zero mutations!
   enableRemediation({ emergencyStop: true });
   const incStopped = await platform.triggerTroubleshooting({ entityId: apiEntity.id, mode: 'autonomous' });
+  assert.equal(incStopped.status, 'investigated');
   assert.equal(incStopped.plannedRemediations.length, 0);
   assert.ok(incStopped.timeline.some((t) => t.detail.includes('emergency stop')));
+  await platform.resolveIncident(incStopped.id);
 
   // 3. Disable emergencyStop, test kube-system denylist -> blocks mutation on kube-system!
   enableRemediation({ emergencyStop: false });
   const dnsEntity = platform.topology().entities.find((e) => e.name === 'coredns')!;
   currentInspection = makeWorkloadInspection({ namespace: 'kube-system', name: 'coredns' });
   const incDeniedNs = await platform.triggerTroubleshooting({ entityId: dnsEntity.id, mode: 'autonomous' });
+  assert.equal(incDeniedNs.status, 'investigated');
   assert.equal(incDeniedNs.plannedRemediations.length, 0);
   assert.ok(!k8sCalls.some((c) => c.startsWith('rollbackDeployment')));
   assert.ok(incDeniedNs.timeline.some((t) => t.detail.includes('Namespace "kube-system" is blocked')));
@@ -455,30 +461,42 @@ test('approval target drift (Service re-route blue->green, resourceVersion chang
 
   const driftRes1 = await api(`incidents/${pausedRoute.id}/approve`, 'POST', { decision: 'approve' });
   assert.equal(driftRes1.status, 409);
+  assert.equal(store.getIncident(pausedRoute.id)!.status, 'failed');
   assert.equal(store.getIncident(pausedRoute.id)!.plannedRemediations[0]!.status, 'stale');
   assert.ok(!k8sCalls.some((c) => c.startsWith('rollbackDeployment')));
-  await platform.resolveIncident(pausedRoute.id);
 
-  // Case B: Deployment resourceVersion changed in cluster after approval request -> 409 stale, zero mutations!
+  // Case B: Deployment generation changed in cluster after approval request -> 409 stale, zero mutations, transitions to failed!
   const blueEntity = platform.topology().entities.find((e) => e.name === 'blue')!;
-  const pausedRv = await platform.triggerTroubleshooting({ entityId: blueEntity.id });
-  assert.equal(pausedRv.status, 'awaiting_approval');
+  const pausedGen = await platform.triggerTroubleshooting({ entityId: blueEntity.id });
+  assert.equal(pausedGen.status, 'awaiting_approval');
 
-  currentInspection = makeWorkloadInspection({ name: 'blue', uid: 'uid-blue', resourceVersion: '105' });
-  const driftRes2 = await api(`incidents/${pausedRv.id}/approve`, 'POST', { decision: 'approve' });
+  currentInspection = makeWorkloadInspection({ name: 'blue', uid: 'uid-blue', resourceVersion: '105', generation: 3 });
+  const driftRes2 = await api(`incidents/${pausedGen.id}/approve`, 'POST', { decision: 'approve' });
   assert.equal(driftRes2.status, 409);
-  assert.equal(store.getIncident(pausedRv.id)!.plannedRemediations[0]!.status, 'stale');
+  assert.equal(store.getIncident(pausedGen.id)!.status, 'failed');
+  assert.equal(store.getIncident(pausedGen.id)!.plannedRemediations[0]!.status, 'stale');
   assert.ok(!k8sCalls.some((c) => c.startsWith('rollbackDeployment')));
-  await platform.resolveIncident(pausedRv.id);
 
-  // Case C: Approval TTL expired -> 409 expired, zero mutations!
+  // Case C: Approval TTL expired -> 409 expired, transitions to failed (second click returns 400, cannot resolve without execution)!
+  currentInspection = makeWorkloadInspection({ name: 'blue', uid: 'uid-blue', resourceVersion: '100', generation: 2 });
   const pausedExp = await platform.triggerTroubleshooting({ entityId: blueEntity.id });
   assert.equal(pausedExp.status, 'awaiting_approval');
   clockMs += 15 * 60_000; // > 10 min TTL
   const expRes = await api(`incidents/${pausedExp.id}/approve`, 'POST', { decision: 'approve' });
   assert.equal(expRes.status, 409);
+  assert.equal(store.getIncident(pausedExp.id)!.status, 'failed');
   assert.equal(store.getIncident(pausedExp.id)!.plannedRemediations[0]!.status, 'expired');
+  const secondClick = await api(`incidents/${pausedExp.id}/approve`, 'POST', { decision: 'approve' });
+  assert.equal(secondClick.status, 400, 'expired approval must transition out of awaiting_approval so second click cannot proceed');
   assert.ok(!k8sCalls.some((c) => c.startsWith('rollbackDeployment')));
+
+  // Case D (Fable P1): Benign controller status bump changing ONLY resourceVersion (same uid, generation, revision, target RS hash) SUCCEEDS!
+  const pausedRvOnly = await platform.triggerTroubleshooting({ entityId: blueEntity.id });
+  assert.equal(pausedRvOnly.status, 'awaiting_approval');
+  currentInspection = makeWorkloadInspection({ name: 'blue', uid: 'uid-blue', resourceVersion: '199', generation: 2 });
+  const okRes = await api(`incidents/${pausedRvOnly.id}/approve`, 'POST', { decision: 'approve' });
+  assert.equal(okRes.status, 200);
+  assert.ok(k8sCalls.some((c) => c.startsWith('rollbackDeployment:prod/blue')));
 });
 
 test('cascading Ingress -> Service -> Workload outage opens ONE primary incident with correlatedEntityIds', async () => {
@@ -546,7 +564,7 @@ test('debounce ignores single-poll blip, opens on 2nd consecutive down, does NOT
   await platform.waitForMonitoringIdle();
   assert.equal(((await (await api('incidents')).json()) as Incident[]).length, 0);
 
-  // Real outage: poll 1 down (suppressed), poll 2 down (opens 1 incident!)
+  // Real outage: poll 1 down (suppressed), repeated cached scans (STILL suppressed!), poll 2 distinct sync down (opens 1 incident!)
   clockMs += 60_000;
   currentSnapshot = {
     entities: [{ id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } }],
@@ -556,20 +574,33 @@ test('debounce ignores single-poll blip, opens on 2nd consecutive down, does NOT
   await platform.waitForMonitoringIdle();
   assert.equal(((await (await api('incidents')).json()) as Incident[]).length, 0);
 
+  // Re-scanning the exact same cached snapshot must NOT advance debounce streak!
+  for (let i = 0; i < 3; i++) {
+    clockMs += 60_000;
+    const cachedScan = (await (await api('scan', 'POST')).json()) as ScanResponse;
+    assert.equal(cachedScan.incidentsOpened, 0, 'cached snapshot rescan must never advance debounce streak');
+  }
+
+  // Distinct 2nd connector sync advances streak to 2 -> opens 1 incident!
+  await new Promise((r) => setTimeout(r, 5));
   clockMs += 60_000;
+  store.recordSuccess(connectorId, currentSnapshot, []);
   const secondDown = (await (await api('scan', 'POST')).json()) as ScanResponse;
   assert.equal(secondDown.incidentsOpened, 1);
   await platform.waitForMonitoringIdle();
 
-  // Resolve manually while STILL down -> subsequent scans (even hours later!) must NOT open 96 duplicate incidents!
+  // Resolve manually while STILL down -> subsequent distinct syncs (even hours later!) must NOT open duplicate incidents!
   const firstId = secondDown.opened[0]!.id;
   await api(`incidents/${firstId}/resolve`, 'POST');
 
+  await new Promise((r) => setTimeout(r, 5));
   clockMs += 60 * 60_000; // 1 hour later, still continuously down
+  store.recordSuccess(connectorId, currentSnapshot, []);
   const stillDownScan = (await (await api('scan', 'POST')).json()) as ScanResponse;
   assert.equal(stillDownScan.incidentsOpened, 0, 'continuously down entity must not reopen incidents');
 
-  // Now entity recovers (up), then fails again within cooldown -> suppressed; after cooldown -> opens new incident!
+  // Now entity recovers (up), then fails again after cooldown -> opens 2nd incident, then auto-resolves on recovery!
+  await new Promise((r) => setTimeout(r, 5));
   clockMs += 60_000;
   currentSnapshot = {
     entities: [{ id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'up', attributes: { Type: 'Deployment' } }],
@@ -578,7 +609,8 @@ test('debounce ignores single-poll blip, opens on 2nd consecutive down, does NOT
   platform.receive(connectorId, currentSnapshot);
   await platform.waitForMonitoringIdle();
 
-  // Fail again (2 consecutive scans) after >15m cooldown -> opens 2nd incident, then auto-resolves on recovery!
+  // Fail again (2 distinct consecutive syncs) after >15m cooldown -> opens 2nd incident, then auto-resolves on recovery!
+  await new Promise((r) => setTimeout(r, 5));
   clockMs += 20 * 60_000;
   currentSnapshot = {
     entities: [{ id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } }],
@@ -586,11 +618,14 @@ test('debounce ignores single-poll blip, opens on 2nd consecutive down, does NOT
   };
   platform.receive(connectorId, currentSnapshot);
   await platform.waitForMonitoringIdle();
+  await new Promise((r) => setTimeout(r, 5));
   clockMs += 60_000;
+  store.recordSuccess(connectorId, currentSnapshot, []);
   const reopened = (await (await api('scan', 'POST')).json()) as ScanResponse;
   assert.equal(reopened.incidentsOpened, 1);
   await platform.waitForMonitoringIdle();
 
+  await new Promise((r) => setTimeout(r, 5));
   clockMs += 120_000;
   currentSnapshot = {
     entities: [{ id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'up', attributes: { Type: 'Deployment' } }],
@@ -647,9 +682,13 @@ test('concurrency race: manual resolve aborts active run and cannot be overwritt
   const delExecutedRes = await api(`incidents/${approved.id}`, 'DELETE');
   assert.equal(delExecutedRes.status, 409);
 
-  // Deleting a resolved incident with NO executed remediation (skipped) succeeds with 204
+  // Skipping on a still-down entity ends in active 'investigated' (cannot delete while active), then resolving allows deletion (204)
   const paused2 = (await (await api('troubleshoot', 'POST', { entityId })).json()) as Incident;
-  await api(`incidents/${paused2.id}/approve`, 'POST', { decision: 'skip' });
+  const skipped = (await (await api(`incidents/${paused2.id}/approve`, 'POST', { decision: 'skip' })).json()) as Incident;
+  assert.equal(skipped.status, 'investigated');
+  assert.equal(skipped.restored, false);
+  assert.equal((await api(`incidents/${paused2.id}`, 'DELETE')).status, 409);
+  await api(`incidents/${paused2.id}/resolve`, 'POST');
   assert.equal((await api(`incidents/${paused2.id}`, 'DELETE')).status, 204);
 });
 
@@ -967,6 +1006,12 @@ test('mass outage circuit breaker forces dry_run, collectPodLogs defaults off, a
     'mass outage circuit breaker must be audited',
   );
 
+  // Resolve the active dry-run 'investigated' incident on svc-a before testing a fresh no-RCA playbook run
+  for (const inc of scan.opened) {
+    assert.equal(store.getIncident(inc.id)!.status, 'investigated');
+    await platform.resolveIncident(inc.id);
+  }
+
   // Playbook omitting generate_rca must NOT attach RCA
   store.savePlaybook({
     id: 'pb-no-rca',
@@ -981,5 +1026,558 @@ test('mass outage circuit breaker forces dry_run, collectPodLogs defaults off, a
   });
   const entityA = platform.topology().entities.find((e) => e.name === 'svc-a')!;
   const noRcaInc = await platform.triggerTroubleshooting({ entityId: entityA.id, playbookId: 'pb-no-rca' });
+  assert.equal(noRcaInc.status, 'investigated');
   assert.equal(noRcaInc.rca, undefined);
+});
+
+test('P0-C: playbook disabled, switched to dry_run, deleted, or originating Service removed before approval returns 409 with zero PATCHes', async () => {
+  enableRemediation();
+  currentSnapshot = {
+    entities: [
+      { id: 'service:web', kind: 'service', name: 'web-svc', group: 'prod', status: 'down' },
+      { id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+    ],
+    links: [{ from: 'service:web', to: 'workload:api', relation: 'routes_to' }],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+  const apiEntity = platform.topology().entities.find((e) => e.name === 'api')!;
+
+  // Helper to create custom approval_required playbook
+  const makeCustomPb = (name: string) =>
+    platform.createPlaybook({
+      name,
+      description: 'Test',
+      instructions: '',
+      enabled: true,
+      mode: 'approval_required',
+      match: { connectorTypes: ['kubernetes'], entityKinds: ['workload', 'service'], triggerStatus: ['down'] },
+      steps: [
+        { id: 's1', action: 'k8s_inspect_workload', title: 'Inspect', continueOnError: true },
+        { id: 's2', action: 'k8s_rollback_deployment', title: 'Rollback', continueOnError: true },
+      ],
+    });
+
+  // 1. Playbook disabled before approval -> 409, zero PATCHes, incident failed!
+  const pb1 = makeCustomPb('PB Disable Test');
+  const inc1 = await platform.triggerTroubleshooting({ entityId: apiEntity.id, playbookId: pb1.id });
+  assert.equal(inc1.status, 'awaiting_approval');
+  platform.updatePlaybook(pb1.id, { ...pb1, enabled: false });
+  const res1 = await api(`incidents/${inc1.id}/approve`, 'POST', { decision: 'approve' });
+  assert.equal(res1.status, 409);
+  assert.equal(store.getIncident(inc1.id)!.status, 'failed');
+
+  // 2. Playbook changed to dry_run before approval -> 409, zero PATCHes, incident failed!
+  const pb2 = makeCustomPb('PB DryRun Test');
+  const inc2 = await platform.triggerTroubleshooting({ entityId: apiEntity.id, playbookId: pb2.id });
+  assert.equal(inc2.status, 'awaiting_approval');
+  platform.updatePlaybook(pb2.id, { ...pb2, mode: 'dry_run' });
+  const res2 = await api(`incidents/${inc2.id}/approve`, 'POST', { decision: 'approve' });
+  assert.equal(res2.status, 409);
+  assert.equal(store.getIncident(inc2.id)!.status, 'failed');
+
+  // 3. Playbook deleted before approval -> 409, zero PATCHes, incident failed!
+  const pb3 = makeCustomPb('PB Delete Test');
+  const inc3 = await platform.triggerTroubleshooting({ entityId: apiEntity.id, playbookId: pb3.id });
+  assert.equal(inc3.status, 'awaiting_approval');
+  platform.deletePlaybook(pb3.id);
+  const res3 = await api(`incidents/${inc3.id}/approve`, 'POST', { decision: 'approve' });
+  assert.equal(res3.status, 409);
+  assert.equal(store.getIncident(inc3.id)!.status, 'failed');
+
+  // 4. Originating Service entity removed from topology before approval -> 409, zero PATCHes, incident failed!
+  const pb4 = makeCustomPb('PB Routing Removed Test');
+  const svcEntity = platform.topology().entities.find((e) => e.name === 'web-svc')!;
+  const inc4 = await platform.triggerTroubleshooting({ entityId: svcEntity.id, playbookId: pb4.id });
+  assert.equal(inc4.status, 'awaiting_approval');
+  assert.equal(inc4.plannedRemediations[0]!.executionPlan!.sourceEntityId, svcEntity.id);
+
+  // Remove service:web from topology snapshot
+  currentSnapshot = {
+    entities: [{ id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } }],
+    links: [],
+  };
+  platform.receive(connectorId, currentSnapshot);
+  await platform.waitForMonitoringIdle();
+
+  const res4 = await api(`incidents/${inc4.id}/approve`, 'POST', { decision: 'approve' });
+  assert.equal(res4.status, 409);
+  assert.equal(store.getIncident(inc4.id)!.status, 'failed');
+  assert.ok(!k8sCalls.some((c) => c.startsWith('rollbackDeployment')), 'zero PATCHes across all 4 stale approval scenarios');
+});
+
+test('P0-E: two concurrent node cordons on 4-node cluster with 25% cap serialize via cluster lock so ONLY 1 succeeds', async () => {
+  enableRemediation({ maxCordonedNodePercent: 25, maxConcurrentRuns: 4 });
+  makeAutonomousPlaybooks();
+
+  currentSnapshot = {
+    entities: [
+      { id: 'cluster', kind: 'cluster', name: 'prod-k8s', status: 'up', attributes: { 'API server': 'https://k8s.prod:6443' } },
+      { id: 'node:worker-1', kind: 'server', name: 'worker-1', status: 'up' },
+      { id: 'node:worker-2', kind: 'server', name: 'worker-2', status: 'down' },
+      { id: 'node:worker-3', kind: 'server', name: 'worker-3', status: 'down' },
+      { id: 'node:worker-4', kind: 'server', name: 'worker-4', status: 'up' },
+    ],
+    links: [
+      { from: 'cluster', to: 'node:worker-1', relation: 'runs_on' },
+      { from: 'cluster', to: 'node:worker-2', relation: 'runs_on' },
+      { from: 'cluster', to: 'node:worker-3', relation: 'runs_on' },
+      { from: 'cluster', to: 'node:worker-4', relation: 'runs_on' },
+    ],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+
+  // Simulate async cordon check+write that would race if NOT serialized by cluster lock!
+  const cordonedNodes = new Set<string>();
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async inspectNode(nodeName) {
+      return {
+        name: nodeName,
+        clusterKey: 'api:https://k8s.prod:6443',
+        uid: `uid-${nodeName}`,
+        resourceVersion: '10',
+        ready: false,
+        unschedulable: cordonedNodes.has(nodeName),
+        isControlPlane: false,
+        cordonedByPlatformVisualizer: cordonedNodes.has(nodeName),
+        conditions: [{ type: 'Ready', status: 'False' }],
+        failingConditions: [{ type: 'Ready', status: 'False' }],
+        taints: [],
+        capacity: {},
+        allocatable: {},
+        pods: [],
+        summary: `Node ${nodeName}: NotReady`,
+      };
+    },
+    async cordonNode(nodeName, opts) {
+      const currentCount = cordonedNodes.size;
+      // Delay between read and write — without clusterLock, BOTH would see currentCount === 0 and both succeed!
+      await new Promise((r) => setTimeout(r, 30));
+      const projectedPercent = ((currentCount + 1) / 4) * 100;
+      if (projectedPercent > (opts.maxCordonedNodePercent ?? 25)) {
+        throw new Error(`Refusing to cordon ${nodeName}: exceeds maxCordonedNodePercent (${opts.maxCordonedNodePercent}%)`);
+      }
+      cordonedNodes.add(nodeName);
+      k8sCalls.push(`cordonNode:${nodeName}`);
+      return { nodeName, alreadyCordoned: false, summary: `Cordoned ${nodeName}` };
+    },
+  };
+
+  const w2 = platform.topology().entities.find((e) => e.name === 'worker-2')!;
+  const w3 = platform.topology().entities.find((e) => e.name === 'worker-3')!;
+
+  const [incA, incB] = await Promise.all([
+    platform.triggerTroubleshooting({ entityId: w2.id, mode: 'autonomous' }),
+    platform.triggerTroubleshooting({ entityId: w3.id, mode: 'autonomous' }),
+  ]);
+
+  assert.equal(cordonedNodes.size, 1, 'cluster lock must serialize concurrent node cordons so ONLY 1 succeeds');
+  const executedCount = [incA, incB].filter((i) => i.plannedRemediations[0]?.status === 'executed').length;
+  assert.equal(executedCount, 1);
+});
+
+test('P0-E: two connectors pointing to the SAME cluster + workload deduplicate to ONE incident and share ONE hourly budget', async () => {
+  enableRemediation({ consecutiveFailuresBeforeOpen: 1, maxAttemptsPerEntity: 1 });
+  makeAutonomousPlaybooks();
+
+  const sharedSnap: Snapshot = {
+    entities: [
+      { id: 'cluster', kind: 'cluster', name: 'prod-k8s', status: 'up', keys: ['k8s-cluster:cluster-uid-999'], attributes: { 'API server': 'https://k8s.shared:6443' } },
+      { id: 'workload:dep-1', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+    ],
+    links: [{ from: 'workload:dep-1', to: 'cluster', relation: 'part_of' }],
+  };
+  const secondConnectorId = store.create({
+    type: 'kubernetes',
+    name: 'Prod Cluster Duplicate',
+    enabled: true,
+    intervalMinutes: 15,
+    config: { path: '/tmp/fake-2', kubeconfig: '', context: '', exclude: '' },
+  });
+  store.recordSuccess(connectorId, sharedSnap, []);
+  store.recordSuccess(secondConnectorId, {
+    entities: [
+      { id: 'cluster', kind: 'cluster', name: 'prod-k8s-2', status: 'up', keys: ['k8s-cluster:cluster-uid-999'], attributes: { 'API server': 'https://k8s.shared:6443' } },
+      { id: 'workload:dep-1-dup', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+    ],
+    links: [{ from: 'workload:dep-1-dup', to: 'cluster', relation: 'part_of' }],
+  }, []);
+
+  const scan = (await (await api('scan', 'POST')).json()) as ScanResponse;
+  await platform.waitForMonitoringIdle();
+
+  assert.equal(scan.incidentsOpened, 1, 'two connectors pointing to the same cluster + workload must open ONLY 1 incident');
+  const opened = store.getIncident(scan.opened[0]!.id)!;
+  assert.equal(opened.correlatedEntityIds.length, 1);
+
+  // Hourly budget is 1 per canonical target -> trying to remediate via the 2nd entity hits the SAME budget!
+  const secondEntity = platform.topology().entities.find((e) => e.id === opened.correlatedEntityIds[0])!;
+  const inc2 = await platform.triggerTroubleshooting({ entityId: secondEntity.id, mode: 'autonomous' });
+  assert.equal(inc2.status, 'failed', `expected failed due to budget exceeded, got ${inc2.status} (${inc2.lastError}); opened=${opened.status} (${opened.lastError}) ledger=${JSON.stringify(store.listRemediationAttempts(opened.canonicalTargetKey!))}`);
+  assert.match(inc2.lastError ?? '', /budget exceeded/i);
+});
+
+test('P0-E & Fable P1: staggered mass outage counts ALL currently failing targets across scans', async () => {
+  enableRemediation({ consecutiveFailuresBeforeOpen: 1, massOutageThreshold: 3 });
+  makeAutonomousPlaybooks();
+
+  // Scan 1: 2 targets fail (< threshold 3) -> normal autonomous mode
+  currentSnapshot = {
+    entities: [
+      { id: 'workload:a', kind: 'workload', name: 'svc-a', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'workload:b', kind: 'workload', name: 'svc-b', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'workload:c', kind: 'workload', name: 'svc-c', group: 'prod', status: 'up', attributes: { Type: 'Deployment' } },
+    ],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+  const scan1 = (await (await api('scan', 'POST')).json()) as ScanResponse;
+  await platform.waitForMonitoringIdle();
+  assert.equal(scan1.incidentsOpened, 2);
+  assert.ok(scan1.opened.every((i) => i.mode === 'autonomous'));
+
+  // Scan 2: 3rd target fails while svc-a and svc-b are STILL down -> total failing = 3 >= threshold 3 -> forced dry_run!
+  await new Promise((r) => setTimeout(r, 5));
+  currentSnapshot = {
+    entities: [
+      { id: 'workload:a', kind: 'workload', name: 'svc-a', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'workload:b', kind: 'workload', name: 'svc-b', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'workload:c', kind: 'workload', name: 'svc-c', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+    ],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+  const scan2 = (await (await api('scan', 'POST')).json()) as ScanResponse;
+  await platform.waitForMonitoringIdle();
+  assert.equal(scan2.incidentsOpened, 1);
+  assert.equal(scan2.opened[0]!.entityName, 'svc-c');
+  assert.equal(scan2.opened[0]!.mode, 'dry_run', 'staggered 3rd failure must trip full-topology mass outage breaker');
+});
+
+test('P0-G: manual resolve while incident is queued behind maxConcurrentRuns=1 cancels BEFORE dispatch with zero PATCHes', async () => {
+  enableRemediation({ maxConcurrentRuns: 1 });
+  makeAutonomousPlaybooks();
+
+  currentSnapshot = {
+    entities: [
+      { id: 'workload:a', kind: 'workload', name: 'svc-a', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'workload:b', kind: 'workload', name: 'svc-b', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+    ],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+
+  let releaseFirst!: () => void;
+  let pausedFirst = false;
+  const firstStarted = new Promise<void>((resolve) => {
+    const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+    k8sOps = {
+      ...baseOps,
+      async inspectWorkload(ns, name, kind, signal) {
+        k8sCalls.push(`inspectWorkload:${ns}/${name}:${kind}`);
+        if (name === 'svc-a' && !pausedFirst) {
+          pausedFirst = true;
+          resolve();
+          await new Promise<void>((done) => {
+            releaseFirst = done;
+          });
+        }
+        return makeWorkloadInspection({ name });
+      },
+    };
+  });
+
+  const entA = platform.topology().entities.find((e) => e.name === 'svc-a')!;
+  const entB = platform.topology().entities.find((e) => e.name === 'svc-b')!;
+
+  // Start A (acquires the single concurrency slot)
+  const pA = platform.triggerTroubleshooting({ entityId: entA.id, mode: 'autonomous' });
+  await firstStarted;
+
+  // Queue B behind A (blocked on semaphore slot)
+  const pB = platform.triggerTroubleshooting({ entityId: entB.id, mode: 'autonomous' });
+  await new Promise((r) => setTimeout(r, 15));
+
+  const incB = store.listActiveIncidents().find((i) => i.entityName === 'svc-b')!;
+  assert.ok(incB);
+
+  // Resolve B while it is STILL queued -> must cancel immediately without waiting for A or dispatching!
+  const resolvedB = await platform.resolveIncident(incB.id);
+  assert.equal(resolvedB?.status, 'resolved');
+
+  releaseFirst();
+  await Promise.all([pA, pB]);
+  await platform.waitForMonitoringIdle();
+
+  assert.equal(store.getIncident(incB.id)!.status, 'resolved');
+  assert.ok(!k8sCalls.some((c) => c.includes('svc-b')), 'cancelled queued incident must NEVER inspect or patch svc-b');
+});
+
+test('P0-H: crash recovery preserves verifying+executed as remediated_unverified, preserves investigated, and stale snapshot does NOT auto-resolve remediated_unverified', async () => {
+  const makeInc = (id: string, status: Incident['status'], remStatus?: 'executed' | 'uncertain'): Incident => ({
+    id,
+    version: 1,
+    entityId: platform.topology().entities[0]!.id,
+    canonicalTargetKey: `k8s:conn:${connectorId}:prod:Deployment:api`,
+    correlatedEntityIds: [],
+    entityName: 'api',
+    entityKind: 'workload',
+    playbookId: BUILTIN_PLAYBOOKS[0]!.id,
+    playbookName: BUILTIN_PLAYBOOKS[0]!.name,
+    mode: 'approval_required',
+    status,
+    severity: 'high',
+    triggerReason: 'Outage',
+    attemptCount: remStatus ? 1 : 0,
+    openedAt: '2026-12-30T18:00:00Z',
+    updatedAt: '2026-12-30T23:59:59Z', // newer than cached connector lastSuccessAt
+    restored: false,
+    timeline: [],
+    plannedRemediations: remStatus
+      ? [
+          {
+            stepId: 'rollback-deployment',
+            action: 'k8s_rollback_deployment',
+            title: 'Rollback deployment',
+            target: 'prod/api',
+            rationale: 'Bad rollout',
+            status: remStatus,
+            executionPlan: {
+              operationId: `op-${id}`,
+              clusterName: 'Prod Cluster',
+              connectorId,
+              namespace: 'prod',
+              resourceKind: 'Deployment',
+              resourceName: 'api',
+              resourceUid: 'dep-uid-api',
+              expectedResourceVersion: '100',
+              restoredImages: ['api:v1'],
+              diffSummary: [],
+              capturedAt: '2026-12-30T18:00:00Z',
+              expiresAt: '2026-12-30T19:00:00Z',
+              playbookId: BUILTIN_PLAYBOOKS[0]!.id,
+            },
+          },
+        ]
+      : [],
+  });
+
+  store.saveIncident(makeInc('inc-verify-exec', 'verifying', 'executed'));
+  store.saveIncident(makeInc('inc-investigated', 'investigated'));
+  platform.start();
+
+  assert.equal(store.getIncident('inc-verify-exec')!.status, 'remediated_unverified');
+  assert.ok(store.getIncident('inc-verify-exec')!.timeline.some((t) => t.detail.includes('op-inc-verify-exec')));
+  assert.equal(store.getIncident('inc-investigated')!.status, 'investigated', 'investigated incidents must survive restart');
+
+  // Make incident updatedAt in the future relative to connector's lastSuccessAt (simulating stale cached snapshot showing 'up')
+  const unverified = store.getIncident('inc-verify-exec')!;
+  unverified.updatedAt = '2099-01-01T00:00:00Z';
+  store.saveIncident(unverified, unverified.version);
+  await platform.resolveIncident('inc-investigated');
+
+  // Cached snapshot says api is 'up', but lastSuccessAt < incident.updatedAt -> MUST NOT auto-resolve!
+  const staleScan = await platform.scanMonitoring();
+  assert.equal(staleScan.incidentsResolved, 0);
+  assert.equal(store.getIncident('inc-verify-exec')!.status, 'remediated_unverified');
+
+  // Now set incident updatedAt older than fresh connector sync -> fresh 'up' sync auto-resolves!
+  const unv2 = store.getIncident('inc-verify-exec')!;
+  unv2.updatedAt = '2020-01-01T00:00:00Z';
+  store.saveIncident(unv2, unv2.version);
+  store.recordSuccess(connectorId, currentSnapshot, []);
+  const freshScan = await platform.scanMonitoring();
+  assert.equal(freshScan.incidentsResolved, 1);
+  assert.equal(store.getIncident('inc-verify-exec')!.status, 'resolved');
+});
+
+test('Fable P0-1, P0-3 & Astra P0-I: RBAC perimeter covers connectors/advisor/resolve, proxy config guard, playbook scope enforcement, and operator autonomous cap', async () => {
+  process.env.AUTH_PROXY_ROLE_HEADER = 'x-role';
+  enableRemediation();
+  currentSnapshot = {
+    entities: [{ id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } }],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+  const entityId = platform.topology().entities[0]!.id;
+
+  app = createApp(platform, { auth: { mode: 'proxy', userHeader: 'x-user' } });
+  const req = (urlPath: string, method: string, body?: unknown, headers: Record<string, string> = {}) =>
+    app.request(`http://localhost${urlPath}`, {
+      method,
+      headers: { host: 'localhost', 'content-type': 'application/json', ...headers },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+
+  const viewer = { 'x-user': 'val', 'x-role': 'viewer' };
+  const operator = { 'x-user': 'omar', 'x-role': 'operator' };
+  const approver = { 'x-user': 'alice', 'x-role': 'approver' };
+  const admin = { 'x-user': 'root', 'x-role': 'admin' };
+
+  // Viewer gets 403 on ALL mutating connector, sync, and advisor routes!
+  assert.equal((await req('/api/connectors', 'POST', { type: 'kubernetes', name: 'evil', config: {} }, viewer)).status, 403);
+  assert.equal((await req(`/api/connectors/${connectorId}`, 'PATCH', { enabled: false }, viewer)).status, 403);
+  assert.equal((await req(`/api/connectors/${connectorId}`, 'DELETE', undefined, viewer)).status, 403);
+  assert.equal((await req('/api/advisor/config', 'PUT', { provider: 'openai', model: 'gpt-4.1', apiKey: 'k' }, viewer)).status, 403);
+  assert.equal((await req('/api/advisor/report', 'DELETE', undefined, viewer)).status, 403);
+  assert.equal((await req('/api/sync', 'POST', undefined, viewer)).status, 403);
+  assert.equal((await req(`/api/connectors/${connectorId}/sync`, 'POST', undefined, viewer)).status, 403);
+  assert.equal((await req('/api/advisor/analyze', 'POST', {}, viewer)).status, 403);
+
+  // Operator also cannot mutate connectors or advisor config (403)
+  assert.equal((await req('/api/connectors', 'POST', { type: 'kubernetes', name: 'op', config: {} }, operator)).status, 403);
+  assert.equal((await req('/api/advisor/config', 'PUT', { provider: 'openai', model: 'gpt-4.1', apiKey: 'k' }, operator)).status, 403);
+
+  // Admin can update advisor config and it is recorded in the audit log!
+  assert.equal((await req('/api/advisor/config', 'PUT', { provider: 'openai', model: 'gpt-4.1', apiKey: 'k' }, admin)).status, 200);
+  assert.ok(store.listAuditEvents(50).some((e) => e.actor === 'root' && e.action === 'advisor.config.update' && e.outcome === 'succeeded'));
+
+  // Operator running staging-* autonomous playbook against prod/api -> rejected with 400 (scope mismatch)!
+  const stagingPb = platform.createPlaybook({
+    name: 'Staging Auto-Rollback',
+    description: 'Staging only',
+    instructions: '',
+    enabled: true,
+    mode: 'autonomous',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['workload'], triggerStatus: ['down'], groupPattern: 'staging*' },
+    steps: [
+      { id: 's1', action: 'k8s_inspect_workload', title: 'Inspect', continueOnError: true },
+      { id: 's2', action: 'k8s_rollback_deployment', title: 'Rollback', continueOnError: true },
+    ],
+  });
+  const scopeDenied = await req('/api/monitoring/troubleshoot', 'POST', { entityId, playbookId: stagingPb.id }, operator);
+  assert.equal(scopeDenied.status, 400);
+
+  // Operator running matching autonomous mutating playbook: explicit mode='autonomous' -> 403; omitted mode -> capped to approval_required!
+  const prodAutoPb = platform.createPlaybook({
+    name: 'Prod Auto-Rollback',
+    description: 'Prod',
+    instructions: '',
+    enabled: true,
+    mode: 'autonomous',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['workload'], triggerStatus: ['down'], groupPattern: 'prod' },
+    steps: [
+      { id: 's1', action: 'k8s_inspect_workload', title: 'Inspect', continueOnError: true },
+      { id: 's2', action: 'k8s_rollback_deployment', title: 'Rollback', continueOnError: true },
+    ],
+  });
+  const opExplicitAuto = await req(
+    '/api/monitoring/troubleshoot',
+    'POST',
+    { entityId, playbookId: prodAutoPb.id, mode: 'autonomous' },
+    operator,
+  );
+  assert.equal(opExplicitAuto.status, 403);
+
+  const opCappedRes = await req(
+    '/api/monitoring/troubleshoot',
+    'POST',
+    { entityId, playbookId: prodAutoPb.id },
+    operator,
+  );
+  assert.equal(opCappedRes.status, 201);
+  const cappedInc = (await opCappedRes.json()) as Incident;
+  assert.equal(cappedInc.mode, 'approval_required', 'operator triggering autonomous mutating playbook must be capped to approval_required');
+  assert.equal(cappedInc.status, 'awaiting_approval');
+
+  // Operator gets 403 on resolve (requires approver), approver succeeds (200)!
+  assert.equal((await req(`/api/monitoring/incidents/${cappedInc.id}/resolve`, 'POST', undefined, operator)).status, 403);
+  assert.equal((await req(`/api/monitoring/incidents/${cappedInc.id}/resolve`, 'POST', undefined, approver)).status, 200);
+
+  // Proxy mode without explicit RBAC cannot enable remediationEnabled=true (403)!
+  delete process.env.AUTH_PROXY_ROLE_HEADER;
+  const unconfiguredRes = await req(
+    '/api/monitoring/config',
+    'PUT',
+    { enabled: true, remediationEnabled: true, cooldownMinutes: 15, autoResolveOnRecovery: true },
+    { 'x-user': 'alice' },
+  );
+  assert.equal(unconfiguredRes.status, 403);
+});
+
+test('Astra P0-J & P1: deleted no-RCA playbook never generates RCA on skip, explicit targetRevision is honored, and AI prompt only sends allowlisted telemetry', async () => {
+  enableRemediation({ sendTelemetryToAi: true, collectPodLogs: true });
+  currentSnapshot = {
+    entities: [{ id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } }],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+  const entityId = platform.topology().entities[0]!.id;
+
+  // 1. Deleted playbook that omitted generate_rca must NOT generate RCA when operator clicks skip!
+  const noRcaApprovalPb = platform.createPlaybook({
+    name: 'No RCA Approval',
+    description: 'No RCA step',
+    instructions: '',
+    enabled: true,
+    mode: 'approval_required',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['workload'], triggerStatus: ['down'] },
+    steps: [
+      { id: 's1', action: 'k8s_inspect_workload', title: 'Inspect', continueOnError: true },
+      { id: 's2', action: 'k8s_rollback_deployment', title: 'Rollback', continueOnError: true, params: { targetRevision: 1 } },
+    ],
+  });
+
+  // Inspection with revisions 3, 2, 1 so we also prove params.targetRevision=1 is honored over rev 2!
+  currentInspection = makeWorkloadInspection({
+    currentRevision: 3,
+    previousRevision: 2,
+    previousReplicaSetName: 'api-rs2',
+    previousReplicaSetUid: 'rs-2',
+    targetReplicaSetUid: 'rs-2',
+    previousTemplateHash: 'hash-rev-2',
+    replicaSets: [
+      { name: 'api-rs3', uid: 'rs-3', revision: 3, replicas: 2, readyReplicas: 0, images: ['api:v3'], templateHash: 'hash-rev-3' },
+      { name: 'api-rs2', uid: 'rs-2', revision: 2, replicas: 0, readyReplicas: 0, images: ['api:v2'], templateHash: 'hash-rev-2' },
+      { name: 'api-rs1', uid: 'rs-1', revision: 1, replicas: 0, readyReplicas: 0, images: ['api:v1'], templateHash: 'hash-rev-1' },
+    ],
+  });
+
+  const paused = await platform.triggerTroubleshooting({ entityId, playbookId: noRcaApprovalPb.id });
+  assert.equal(paused.status, 'awaiting_approval');
+  assert.equal(paused.includeRca, false);
+  assert.equal(paused.plannedRemediations[0]!.executionPlan!.targetRevision, 1, 'explicit params.targetRevision=1 must be honored');
+  assert.equal(paused.plannedRemediations[0]!.executionPlan!.targetReplicaSetUid, 'rs-1');
+
+  // Delete the playbook before skipping -> fallback playbook HAS generate_rca, but incident.includeRca === false MUST be honored!
+  platform.deletePlaybook(noRcaApprovalPb.id);
+  const skipped = await platform.approveRemediation(paused.id, { decision: 'skip' });
+  assert.equal(skipped.status, 'investigated');
+  assert.equal(skipped.rca, undefined, 'deleted no-RCA playbook must NOT unexpectedly generate RCA');
+  await platform.resolveIncident(skipped.id);
+
+  // 2. Verify AI prompt uses strict allowlist (never includes raw pod logs!) and omits transient_failure when rollout diff exists
+  let capturedPromptBody = '';
+  platform.saveAdvisorConfig({ provider: 'openai', model: 'gpt-4.1', apiKey: 'test-key' });
+  aiResponder = () =>
+    Response.json({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              summary: 'Summary',
+              rootCause: 'Root cause',
+              preventiveActions: ['Add CI check'],
+            }),
+          },
+        },
+      ],
+    });
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async collectPodLogs(ns, pod) {
+      return { podName: pod, previous: false, lines: 'RAW_POD_LOG_SECRET_MARKER_XYZ', truncated: false };
+    },
+  };
+  makeAutonomousPlaybooks();
+  const rcaInc = await platform.triggerTroubleshooting({ entityId, mode: 'autonomous' });
+  assert.equal(aiRequests.length, 1);
+  capturedPromptBody = await aiRequests[0]!.text();
+  assert.ok(!capturedPromptBody.includes('RAW_POD_LOG_SECRET_MARKER_XYZ'), 'AI prompt must NEVER send raw pod logs');
+  assert.ok(
+    !rcaInc.rca?.hypotheses?.some((h) => h.category === 'transient_failure'),
+    'transient_failure hypothesis must NOT appear when a recent rollout diff was detected',
+  );
 });

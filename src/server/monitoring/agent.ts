@@ -27,12 +27,15 @@ import {
 } from '../../shared/monitoring.ts';
 import { generateAiJson, prepareAiConfig, type AiPrompts } from '../ai.ts';
 import type { ActorContext } from '../auth.ts';
-import { messageOf, type Config } from '../connectors/contract.ts';
+import { messageOf, text, type Config } from '../connectors/contract.ts';
+import { HttpError } from '../io.ts';
 import type { Store, StoredConnector } from '../store.ts';
 import {
+  KubernetesClientError,
   KubernetesConflictError,
   connectionFromConnectorConfig,
   createKubernetesClient,
+  normalizeClusterServerUrl,
   parseWorkloadKind,
   type K8sEventSummary,
   type KubernetesOperations,
@@ -54,14 +57,16 @@ export type K8sClientFactory = (
   connector: StoredConnector,
   resolvedConfig: Config,
   signal?: AbortSignal,
+  mode?: 'read' | 'write',
 ) => Promise<KubernetesOperations>;
 
 export async function defaultK8sClientFactory(
   _connector: StoredConnector,
   resolvedConfig: Config,
   signal?: AbortSignal,
+  mode: 'read' | 'write' = 'read',
 ): Promise<KubernetesOperations> {
-  const connection = await connectionFromConnectorConfig(resolvedConfig, signal);
+  const connection = await connectionFromConnectorConfig(resolvedConfig, signal, mode);
   return createKubernetesClient(connection);
 }
 
@@ -73,6 +78,9 @@ export interface AgentDependencies {
   k8sClientFactory: K8sClientFactory;
   fetchImpl: typeof fetch;
   onPersist(incident: Incident): Incident;
+  getPlaybook?(id: string): Playbook | undefined;
+  isCancelled?(incidentId: string): boolean;
+  withClusterLock?<T>(clusterKey: string, fn: () => Promise<T>): Promise<T>;
   triggerSync?(connectorId: string): void;
   now(): Date;
   signal?: AbortSignal;
@@ -265,6 +273,70 @@ export function findEnabledKubernetesConnector(
   return connectors.find((c) => c.type === 'kubernetes' && c.enabled && sourceIds.has(c.id));
 }
 
+function extractServerUrlFromConfig(config: Config): string | undefined {
+  const inline = text(config, 'kubeconfig');
+  if (inline) {
+    const match = /^\s*server:\s*['"]?([^\s'"#]+)['"]?/m.exec(inline);
+    if (match?.[1]) return normalizeClusterServerUrl(match[1]);
+  }
+  return undefined;
+}
+
+export function computeClusterKey(
+  entity: Entity,
+  k8sTarget: K8sTarget | undefined,
+  topology: Topology,
+  connectors: StoredConnector[],
+): string {
+  const primary = k8sTarget?.entity ?? entity;
+  const entitiesById = new Map(topology.entities.map((e) => [e.id, e]));
+  const sourceIds = new Set<string>([...primary.sources, ...entity.sources]);
+
+  // 1. Prefer a cluster entity linked directly to this workload/node or reporting connector.
+  let clusterEntity: Entity | undefined;
+  for (const link of topology.links) {
+    if (link.from === primary.id && link.relation === 'part_of') {
+      const candidate = entitiesById.get(link.to);
+      if (candidate?.kind === 'cluster') {
+        clusterEntity = candidate;
+        break;
+      }
+    }
+    if (link.to === primary.id && link.relation === 'runs_on') {
+      const candidate = entitiesById.get(link.from);
+      if (candidate?.kind === 'cluster') {
+        clusterEntity = candidate;
+        break;
+      }
+    }
+  }
+  if (!clusterEntity) {
+    clusterEntity = topology.entities.find(
+      (e) => e.kind === 'cluster' && e.sources.some((s) => sourceIds.has(s)),
+    );
+  }
+
+  if (clusterEntity) {
+    const apiServer = clusterEntity.attributes['API server'];
+    if (typeof apiServer === 'string' && apiServer.trim().length > 0) {
+      return `api:${normalizeClusterServerUrl(apiServer)}`;
+    }
+    return `cluster:${clusterEntity.id}`;
+  }
+
+  // 2. Fallback to connector kubeconfig server URL if available.
+  const connector = connectors.find((c) => c.type === 'kubernetes' && sourceIds.has(c.id));
+  if (connector) {
+    const serverUrl = extractServerUrlFromConfig(connector.config);
+    if (serverUrl) {
+      return `api:${serverUrl}`;
+    }
+    return `conn:${connector.id}`;
+  }
+
+  return `entity:${primary.id}`;
+}
+
 export function computeCanonicalTargetKey(
   entity: Entity,
   topology: Topology,
@@ -275,10 +347,11 @@ export function computeCanonicalTargetKey(
     const sourceIds = new Set<string>([...k8sTarget.entity.sources, ...entity.sources]);
     const connector = connectors.find((c) => c.type === 'kubernetes' && sourceIds.has(c.id));
     if (connector) {
+      const clusterKey = computeClusterKey(entity, k8sTarget, topology, connectors);
       if (k8sTarget.targetKind === 'workload') {
-        return `k8s:${connector.id}:${k8sTarget.namespace}:${k8sTarget.workloadKind}:${k8sTarget.name}`;
+        return `k8s:${clusterKey}:${k8sTarget.namespace}:${k8sTarget.workloadKind}:${k8sTarget.name}`;
       }
-      return `k8s:${connector.id}:node:${k8sTarget.nodeName}`;
+      return `k8s:${clusterKey}:node:${k8sTarget.nodeName}`;
     }
   }
   return `entity:${entity.id}`;
@@ -309,6 +382,7 @@ function appendTimeline(
     data?: Record<string, unknown>;
   },
 ): void {
+  const sanitizedData = entry.data ? (redactRecord(entry.data) as Record<string, unknown>) : undefined;
   const record: TimelineEntry = {
     id: crypto.randomUUID(),
     timestamp: now,
@@ -318,7 +392,7 @@ function appendTimeline(
     status: entry.status,
     title: entry.title,
     detail: redactText(entry.detail),
-    ...(entry.data ? { data: entry.data } : {}),
+    ...(sanitizedData ? { data: sanitizedData } : {}),
   };
   incident.timeline.push(record);
   incident.updatedAt = now;
@@ -597,36 +671,53 @@ function buildExecutionPlan(
   playbook: Playbook,
   config: MonitoringConfig,
   nowDate: Date,
+  topology: Topology,
+  connectors: StoredConnector[],
   extras?: {
     targetRevision?: number;
     targetReplicaSet?: string;
+    targetReplicaSetUid?: string;
+    targetTemplateHash?: string;
     restoredImages?: string[];
     diffSummary?: string[];
   },
 ): ExecutionPlan | undefined {
   const capturedAt = nowDate.toISOString();
   const expiresAt = new Date(nowDate.getTime() + config.approvalTtlMinutes * 60_000).toISOString();
+  const fallbackClusterKey = computeClusterKey(
+    state.targetEntity ?? k8sTarget.entity,
+    k8sTarget,
+    topology,
+    connectors,
+  );
 
   if (k8sTarget.targetKind === 'workload') {
     const workload = state.workloadInspection;
     if (!workload?.uid || !workload.resourceVersion) {
       return undefined;
     }
+    const clusterKey = workload.clusterKey ?? fallbackClusterKey;
+    const targetRsUid = extras?.targetReplicaSetUid ?? workload.targetReplicaSetUid ?? workload.previousReplicaSetUid;
+    const targetHash = extras?.targetTemplateHash ?? workload.previousTemplateHash;
     return {
       operationId: crypto.randomUUID(),
       clusterName: connector.name,
+      clusterKey,
       connectorId: connector.id,
       namespace: k8sTarget.namespace,
       resourceKind: k8sTarget.workloadKind,
       resourceName: k8sTarget.name,
       resourceUid: workload.uid,
+      ...(k8sTarget.routedFrom ? { sourceEntityId: k8sTarget.routedFrom.id } : {}),
       ...(workload.generation !== undefined ? { expectedGeneration: workload.generation } : {}),
       expectedResourceVersion: workload.resourceVersion,
+      expectedReplicas: workload.desiredReplicas,
       ...(workload.currentRevision !== undefined ? { currentRevision: workload.currentRevision } : {}),
       ...(extras?.targetRevision !== undefined ? { targetRevision: extras.targetRevision } : {}),
       ...(extras?.targetReplicaSet ? { targetReplicaSet: extras.targetReplicaSet } : {}),
+      ...(targetRsUid ? { targetReplicaSetUid: targetRsUid } : {}),
       ...(workload.currentTemplateHash ? { currentTemplateHash: workload.currentTemplateHash } : {}),
-      ...(workload.previousTemplateHash ? { targetTemplateHash: workload.previousTemplateHash } : {}),
+      ...(targetHash ? { targetTemplateHash: targetHash } : {}),
       restoredImages: extras?.restoredImages ?? [],
       diffSummary: extras?.diffSummary ?? [],
       capturedAt,
@@ -640,9 +731,11 @@ function buildExecutionPlan(
   if (!node?.uid || !node.resourceVersion) {
     return undefined;
   }
+  const clusterKey = node.clusterKey ?? fallbackClusterKey;
   return {
     operationId: crypto.randomUUID(),
     clusterName: connector.name,
+    clusterKey,
     connectorId: connector.id,
     resourceKind: 'Node',
     resourceName: k8sTarget.nodeName,
@@ -663,6 +756,7 @@ function planRemediations(
   config: MonitoringConfig,
   incident: Incident,
   nowDate: Date,
+  topology: Topology,
   connectors: StoredConnector[],
 ): {
   planned: PlannedRemediation[];
@@ -738,12 +832,35 @@ function planRemediations(
       };
     }
 
+    const targetLabel = `${state.k8sTarget.namespace}/${state.k8sTarget.name}`;
+    const rollbackStep = findStep('k8s_rollback_deployment');
+    const scaleStep = findStep('k8s_scale_replicas');
+    const restartStep = findStep('k8s_restart_workload');
+
+    if (workload.progressingNormally) {
+      return {
+        planned: [],
+        decisionSummary: `Deployment ${targetLabel} is progressing normally (${workload.updatedReplicas}/${workload.desiredReplicas} updated, ${workload.availableReplicas}/${workload.desiredReplicas} available, no pod failure reasons); skipping rollback or restart.`,
+      };
+    }
+
+    if (workload.currentTemplateIsKnownBad) {
+      return {
+        planned: [],
+        decisionSummary: `Current template on ${targetLabel} matches a previously rolled-back broken revision (likely re-applied by GitOps or an external controller); refusing to thrash and escalating to operator.`,
+      };
+    }
+
+    if (workload.desiredReplicas === 0 && !scaleStep) {
+      return {
+        planned: [],
+        decisionSummary: `Workload ${targetLabel} is intentionally scaled to 0 desired replicas and playbook does not include k8s_scale_replicas; skipping mutation.`,
+      };
+    }
+
     const localFailureSignals = workload.failingReasons.filter((r) => LOCAL_WORKLOAD_FAILURE_REASONS.has(r));
     const hasRevisionDiff = Boolean(workload.revisionDiff && workload.revisionDiff.changes.length > 0);
     const recentRollout = isRolloutRecent(workload, incident, config, nowDate);
-    const hasSafePreviousRevision =
-      workload.previousRevision !== undefined &&
-      (!workload.previousTemplateHash || !workload.badTemplateHashes.includes(workload.previousTemplateHash));
 
     if (upstreamDown.length > 0 && !recentRollout && localFailureSignals.length === 0) {
       return {
@@ -752,51 +869,129 @@ function planRemediations(
       };
     }
 
-    const targetLabel = `${state.k8sTarget.namespace}/${state.k8sTarget.name}`;
-    const rollbackStep = findStep('k8s_rollback_deployment');
-    const scaleStep = findStep('k8s_scale_replicas');
-    const restartStep = findStep('k8s_restart_workload');
-
-    const rollbackIndicated =
-      rollbackStep !== undefined &&
-      state.k8sTarget.workloadKind === 'Deployment' &&
-      hasSafePreviousRevision &&
-      recentRollout &&
-      (hasRevisionDiff ||
-        workload.failingReasons.some((r) => IMAGE_PULL_REASONS.has(r) || CONFIG_ERROR_REASONS.has(r)) ||
-        workload.failingReasons.length > 0);
-
-    if (rollbackIndicated && rollbackStep && workload.previousRevision !== undefined) {
-      const executionPlan = buildExecutionPlan(connector, state.k8sTarget, state, playbook, config, nowDate, {
-        targetRevision: workload.previousRevision,
-        targetReplicaSet: workload.previousReplicaSetName ?? workload.revisionDiff?.fromReplicaSet,
-        restoredImages: workload.previousRestoredImages ?? [],
-        diffSummary: workload.revisionDiff?.changes ?? [],
-      });
-      if (!executionPlan) {
+    if (rollbackStep && state.k8sTarget.workloadKind === 'Deployment' && workload.desiredReplicas > 0) {
+      if (workload.rolledBackByPlatformVisualizer) {
         return {
           planned: [],
-          decisionSummary: `Skipped rollback of ${targetLabel} because live workload metadata lacked UID or resourceVersion preconditions.`,
+          decisionSummary: `Deployment ${targetLabel} is already running a revision rolled back by Platform Visualizer; refusing to walk back further to older revisions.`,
         };
       }
-      const diffDetail = workload.revisionDiff?.changes.slice(0, 2).join('; ');
-      return {
-        planned: [
+
+      const explicitTargetRev =
+        typeof rollbackStep.params?.targetRevision === 'number' ? rollbackStep.params.targetRevision : undefined;
+
+      let chosenTarget:
+        | {
+            revision: number;
+            replicaSetName?: string;
+            replicaSetUid?: string;
+            templateHash?: string;
+            restoredImages: string[];
+          }
+        | undefined;
+
+      if (explicitTargetRev !== undefined) {
+        const matchedRs = workload.replicaSets.find((rs) => rs.revision === explicitTargetRev);
+        if (!matchedRs) {
+          return {
+            planned: [],
+            decisionSummary: `Requested rollback target revision ${explicitTargetRev} does not exist among ReplicaSets owned by Deployment ${targetLabel}; refusing to substitute another revision.`,
+          };
+        }
+        if (matchedRs.revision === workload.currentRevision) {
+          return {
+            planned: [],
+            decisionSummary: `Requested rollback target revision ${explicitTargetRev} is already the current revision of Deployment ${targetLabel}; skipping rollback.`,
+          };
+        }
+        if (
+          matchedRs.templateHash &&
+          (matchedRs.templateHash === workload.currentTemplateHash ||
+            workload.badTemplateHashes.includes(matchedRs.templateHash))
+        ) {
+          return {
+            planned: [],
+            decisionSummary: `Requested rollback target revision ${explicitTargetRev} matches the current or previously rolled-back broken template on ${targetLabel}; skipping rollback.`,
+          };
+        }
+        chosenTarget = {
+          revision: matchedRs.revision,
+          replicaSetName: matchedRs.name,
+          ...(matchedRs.uid ? { replicaSetUid: matchedRs.uid } : {}),
+          ...(matchedRs.templateHash ? { templateHash: matchedRs.templateHash } : {}),
+          restoredImages: matchedRs.images,
+        };
+      } else {
+        const hasSafePreviousRevision =
+          workload.previousRevision !== undefined &&
+          (!workload.previousTemplateHash || !workload.badTemplateHashes.includes(workload.previousTemplateHash));
+        const rollbackIndicated =
+          hasSafePreviousRevision &&
+          recentRollout &&
+          (hasRevisionDiff ||
+            workload.failingReasons.some((r) => IMAGE_PULL_REASONS.has(r) || CONFIG_ERROR_REASONS.has(r)) ||
+            workload.failingReasons.length > 0);
+        if (rollbackIndicated && workload.previousRevision !== undefined) {
+          const matchedPrevRs = workload.replicaSets.find((rs) => rs.revision === workload.previousRevision);
+          chosenTarget = {
+            revision: workload.previousRevision,
+            replicaSetName:
+              workload.previousReplicaSetName ?? workload.revisionDiff?.fromReplicaSet ?? matchedPrevRs?.name,
+            replicaSetUid:
+              workload.targetReplicaSetUid ?? workload.previousReplicaSetUid ?? matchedPrevRs?.uid,
+            templateHash: workload.previousTemplateHash ?? matchedPrevRs?.templateHash,
+            restoredImages: workload.previousRestoredImages ?? matchedPrevRs?.images ?? [],
+          };
+        }
+      }
+
+      if (chosenTarget) {
+        const executionPlan = buildExecutionPlan(
+          connector,
+          state.k8sTarget,
+          state,
+          playbook,
+          config,
+          nowDate,
+          topology,
+          connectors,
           {
-            stepId: rollbackStep.id,
-            action: rollbackStep.action,
-            title: rollbackStep.title,
-            target: targetLabel,
-            rationale: diffDetail
-              ? `Recent revision ${workload.currentRevision} introduced regressions (${diffDetail}); rolling back to revision ${workload.previousRevision}.`
-              : `Failing Deployment pods (${workload.failingReasons.join(', ')}) correlate with recent revision ${workload.currentRevision}; rolling back to revision ${workload.previousRevision}.`,
-            params: { targetRevision: workload.previousRevision },
-            status: 'pending_approval',
-            executionPlan,
+            targetRevision: chosenTarget.revision,
+            ...(chosenTarget.replicaSetName ? { targetReplicaSet: chosenTarget.replicaSetName } : {}),
+            ...(chosenTarget.replicaSetUid ? { targetReplicaSetUid: chosenTarget.replicaSetUid } : {}),
+            ...(chosenTarget.templateHash ? { targetTemplateHash: chosenTarget.templateHash } : {}),
+            restoredImages: chosenTarget.restoredImages,
+            diffSummary: workload.revisionDiff?.changes ?? [],
           },
-        ],
-        decisionSummary: `Planned rollback of Deployment ${targetLabel} to revision ${workload.previousRevision} (skipping redundant rolling restart).`,
-      };
+        );
+        if (!executionPlan) {
+          return {
+            planned: [],
+            decisionSummary: `Skipped rollback of ${targetLabel} because live workload metadata lacked UID or resourceVersion preconditions.`,
+          };
+        }
+        const diffDetail = workload.revisionDiff?.changes.slice(0, 2).join('; ');
+        return {
+          planned: [
+            {
+              stepId: rollbackStep.id,
+              action: rollbackStep.action,
+              title: rollbackStep.title,
+              target: targetLabel,
+              rationale:
+                explicitTargetRev !== undefined
+                  ? `Playbook explicitly requested rolling back ${targetLabel} to revision ${chosenTarget.revision}.`
+                  : diffDetail
+                    ? `Recent revision ${workload.currentRevision} introduced regressions (${diffDetail}); rolling back to revision ${chosenTarget.revision}.`
+                    : `Failing Deployment pods (${workload.failingReasons.join(', ')}) correlate with recent revision ${workload.currentRevision}; rolling back to revision ${chosenTarget.revision}.`,
+              params: { targetRevision: chosenTarget.revision },
+              status: 'pending_approval',
+              executionPlan,
+            },
+          ],
+          decisionSummary: `Planned rollback of Deployment ${targetLabel} to revision ${chosenTarget.revision} (skipping redundant rolling restart).`,
+        };
+      }
     }
 
     const scaleRequested =
@@ -807,7 +1002,16 @@ function planRemediations(
 
     if (scaleRequested && scaleStep) {
       const desired = Math.max(workload.desiredReplicas + 1, Number(scaleStep.params?.replicas ?? 1));
-      const executionPlan = buildExecutionPlan(connector, state.k8sTarget, state, playbook, config, nowDate);
+      const executionPlan = buildExecutionPlan(
+        connector,
+        state.k8sTarget,
+        state,
+        playbook,
+        config,
+        nowDate,
+        topology,
+        connectors,
+      );
       if (!executionPlan) {
         return {
           planned: [],
@@ -834,7 +1038,7 @@ function planRemediations(
       };
     }
 
-    if (restartStep) {
+    if (restartStep && workload.desiredReplicas > 0) {
       if (
         (state.k8sTarget.workloadKind === 'StatefulSet' || state.k8sTarget.workloadKind === 'DaemonSet') &&
         workload.updateStrategyType === 'OnDelete'
@@ -844,7 +1048,16 @@ function planRemediations(
           decisionSummary: `Skipped rolling restart for ${state.k8sTarget.workloadKind} ${targetLabel} because updateStrategy.type is OnDelete.`,
         };
       }
-      const executionPlan = buildExecutionPlan(connector, state.k8sTarget, state, playbook, config, nowDate);
+      const executionPlan = buildExecutionPlan(
+        connector,
+        state.k8sTarget,
+        state,
+        playbook,
+        config,
+        nowDate,
+        topology,
+        connectors,
+      );
       if (!executionPlan) {
         return {
           planned: [],
@@ -890,7 +1103,16 @@ function planRemediations(
           decisionSummary: `Skipped cordoning control-plane node ${state.k8sTarget.nodeName}.`,
         };
       }
-      const executionPlan = buildExecutionPlan(connector, state.k8sTarget, state, playbook, config, nowDate);
+      const executionPlan = buildExecutionPlan(
+        connector,
+        state.k8sTarget,
+        state,
+        playbook,
+        config,
+        nowDate,
+        topology,
+        connectors,
+      );
       if (!executionPlan) {
         return {
           planned: [],
@@ -916,7 +1138,22 @@ function planRemediations(
 
     const uncordonStep = findStep('k8s_uncordon_node');
     if (uncordonStep && node.ready && node.unschedulable) {
-      const executionPlan = buildExecutionPlan(connector, state.k8sTarget, state, playbook, config, nowDate);
+      if (!node.cordonedByPlatformVisualizer) {
+        return {
+          planned: [],
+          decisionSummary: `Skipped uncordoning node ${state.k8sTarget.nodeName} because it was not cordoned by Platform Visualizer (preserving manual maintenance cordon).`,
+        };
+      }
+      const executionPlan = buildExecutionPlan(
+        connector,
+        state.k8sTarget,
+        state,
+        playbook,
+        config,
+        nowDate,
+        topology,
+        connectors,
+      );
       if (!executionPlan) {
         return {
           planned: [],
@@ -985,10 +1222,13 @@ function classifyRootCause(
     if (/Failed to pull image|manifest unknown|ImagePullBackOff/i.test(eventText)) {
       supporting.push('Kubernetes warning event reported image pull error');
     }
+    const hasImageChange = Boolean(hasDiff && diff!.changes.some((c) => /image changed/i.test(c)));
     const detail =
-      hasDiff && recentRollout
-        ? `Deployment revision ${diff!.toRevision} updated the container image (${diff!.changes[0]}), causing Kubernetes image pull failures.`
-        : `Kubernetes could not pull the container image for ${workload?.name ?? state.targetEntity?.name ?? 'the workload'}.`;
+      hasImageChange && recentRollout
+        ? `Deployment revision ${diff!.toRevision} updated the container image (${diff!.changes.find((c) => /image changed/i.test(c))}), causing Kubernetes image pull failures.`
+        : hasDiff && recentRollout
+          ? `Deployment revision ${diff!.toRevision} changed the pod template (${diff!.changes[0]}), coinciding with Kubernetes image pull failures.`
+          : `Kubernetes could not pull the container image for ${workload?.name ?? state.targetEntity?.name ?? 'the workload'}.`;
     scored.push({
       score: 95 + (hasDiff && recentRollout ? 5 : 0),
       hypothesis: {
@@ -1102,8 +1342,13 @@ function classifyRootCause(
     });
   }
 
-  // 8. Transient failure
-  if (workload && (workload.failingReasons.length > 0 || workload.readyReplicas < workload.desiredReplicas)) {
+  // 8. Transient failure (ONLY when no recent rollout diff AND no upstream dependency outage was detected)
+  if (
+    !(hasDiff && recentRollout) &&
+    upstreamDown.length === 0 &&
+    workload &&
+    (workload.failingReasons.length > 0 || workload.readyReplicas < workload.desiredReplicas)
+  ) {
     scored.push({
       score: 50,
       hypothesis: {
@@ -1357,30 +1602,50 @@ function buildAdvisoryRcaPrompts(
     '{"summary":"string (<=1000 chars)","rootCause":"string (<=1500 chars)","preventiveActions":["string (<=300 chars)"]}',
   ].join('\n');
 
+  const revisionDiff = state.workloadInspection?.revisionDiff
+    ? {
+        fromRevision: state.workloadInspection.revisionDiff.fromRevision,
+        toRevision: state.workloadInspection.revisionDiff.toRevision,
+        ...(state.workloadInspection.revisionDiff.changedAt
+          ? { changedAt: state.workloadInspection.revisionDiff.changedAt }
+          : {}),
+        ...(state.workloadInspection.revisionDiff.fieldManager
+          ? { fieldManager: state.workloadInspection.revisionDiff.fieldManager }
+          : {}),
+        changes: state.workloadInspection.revisionDiff.changes.slice(0, 10),
+      }
+    : undefined;
+
+  const redactedEvents = state.events.slice(0, 8).map((e) => ({
+    type: e.type,
+    reason: e.reason,
+    message: redactText(e.message),
+    count: e.count,
+    involvedKind: e.involvedKind,
+    involvedName: e.involvedName,
+    ...(e.timestamp ? { timestamp: e.timestamp } : {}),
+  }));
+
+  const upstreamDown = (state.dependencyCheck?.upstreamDown ?? []).map((u) => ({
+    name: u.name,
+    kind: u.kind,
+  }));
+
+  const executedActions = incident.plannedRemediations.map(
+    (r) => `[${r.status}] ${r.action} on ${r.target}${r.result ? `: ${redactText(r.result)}` : ''}`,
+  );
+
+  // Strict allowlist of safe fields — NEVER serialize raw un-allowlisted objects or raw pod logs into AI prompts.
   const sanitizedTelemetry = redactRecord({
-    incident: {
-      entityId: incident.entityId,
-      entityName: incident.entityName,
-      entityKind: incident.entityKind,
-      group: incident.group,
-      triggerReason: incident.triggerReason,
-      mode: incident.mode,
-      restored: incident.restored,
-    },
-    diagnostics: {
-      dependencyCheck: state.dependencyCheck,
-      workloadSummary: state.workloadInspection?.summary,
-      failingReasons: state.workloadInspection?.failingReasons,
-      nodeSummary: state.nodeInspection?.summary,
-      warningEvents: state.events.slice(0, 8),
-      logExcerpts: state.logs.map((l) => ({
-        podName: l.podName,
-        containerName: l.containerName,
-        previous: l.previous,
-        lines: l.lines.slice(-1200),
-      })),
-      verification: state.verification,
-    },
+    entityName: incident.entityName,
+    entityKind: incident.entityKind,
+    ...(incident.group ? { group: incident.group } : {}),
+    failingReasons: state.workloadInspection?.failingReasons ?? [],
+    ...(revisionDiff ? { revisionDiff } : {}),
+    redactedEvents,
+    upstreamDown,
+    downstreamCount: state.dependencyCheck?.downstreamDown.length ?? 0,
+    executedActions,
   });
 
   const payload = JSON.stringify({
@@ -1393,7 +1658,7 @@ function buildAdvisoryRcaPrompts(
       confidence: heuristic.confidence,
       rootCause: heuristic.rootCause,
       changeCorrelation: heuristic.changeCorrelation,
-      evidence: heuristic.evidence,
+      evidence: heuristic.evidence.filter((line) => !/^Pod .+ log excerpt:/i.test(line)),
       restorationActions: heuristic.restorationActions,
     },
     untrustedObservedTelemetry: sanitizedTelemetry,
@@ -1451,40 +1716,49 @@ async function generateRcaReport(
   }
 }
 
+interface K8sClientCache {
+  clients: Map<string, KubernetesOperations>;
+  connectors: Map<string, StoredConnector>;
+  error?: string;
+}
+
 async function getK8sClient(
   incident: Incident,
   state: DiagnosticState,
   deps: AgentDependencies,
-  cache: { client?: KubernetesOperations; connector?: StoredConnector; checked: boolean; error?: string },
+  cache: K8sClientCache,
   pinnedConnectorId?: string,
+  mode: 'read' | 'write' = 'read',
 ): Promise<KubernetesOperations | undefined> {
-  if (cache.checked && (!pinnedConnectorId || cache.connector?.id === pinnedConnectorId)) {
-    return cache.client;
-  }
   const connector = pinnedConnectorId
     ? deps.connectors().find((c) => c.id === pinnedConnectorId && c.type === 'kubernetes' && c.enabled)
     : findEnabledKubernetesConnector(deps.connectors(), incident, state.targetEntity, state.k8sTarget);
 
   if (!connector) {
-    cache.checked = true;
     cache.error = pinnedConnectorId
       ? `Kubernetes connector "${pinnedConnectorId}" is missing or disabled.`
       : 'No enabled Kubernetes connector is linked to this entity.';
     return undefined;
   }
+
+  const cacheKey = `${connector.id}:${mode}`;
+  const cached = cache.clients.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
   if (!incident.connectorId) {
     incident.connectorId = connector.id;
     incident.connectorType = connector.type;
   }
   try {
     const resolvedConfig = deps.resolveConnectorConfig(connector);
-    cache.client = await deps.k8sClientFactory(connector, resolvedConfig, deps.signal);
-    cache.connector = connector;
-    cache.checked = true;
+    const client = await deps.k8sClientFactory(connector, resolvedConfig, deps.signal, mode);
+    cache.clients.set(cacheKey, client);
+    cache.connectors.set(connector.id, connector);
     cache.error = undefined;
-    return cache.client;
+    return client;
   } catch (error) {
-    cache.checked = true;
     cache.error = redactText(messageOf(error));
     return undefined;
   }
@@ -1495,7 +1769,7 @@ async function runDiagnosticStep(
   incident: Incident,
   state: DiagnosticState,
   deps: AgentDependencies,
-  k8sCache: { client?: KubernetesOperations; connector?: StoredConnector; checked: boolean; error?: string },
+  k8sCache: K8sClientCache,
 ): Promise<void> {
   const now = deps.now().toISOString();
   const action = step.action;
@@ -1827,45 +2101,142 @@ async function runDiagnosticStep(
   }
 }
 
+function failStaleOrExpiredIncident(
+  incident: Incident,
+  remediation: PlannedRemediation,
+  status: 'stale' | 'expired',
+  title: string,
+  detail: string,
+  errorMessage: string,
+  deps: AgentDependencies,
+): never {
+  const now = deps.now().toISOString();
+  remediation.status = status;
+  remediation.result = detail;
+  incident.lastError = detail;
+  appendTimeline(incident, now, {
+    stepId: remediation.stepId,
+    action: remediation.action,
+    phase: 'approval',
+    status: 'warning',
+    title,
+    detail,
+  });
+  if (canTransitionIncident(incident.status, 'failed')) {
+    transitionIncident(incident, 'failed', now);
+  }
+  persistIncident(incident, deps);
+  throw new MonitoringConflictError(errorMessage);
+}
+
+function isDefinitiveClientFailure(error: unknown): boolean {
+  if (error instanceof KubernetesClientError) return true;
+  if (error instanceof HttpError) {
+    return error.status >= 400 && error.status < 500;
+  }
+  return false;
+}
+
 async function revalidateExecutionPlan(
   remediation: PlannedRemediation,
   incident: Incident,
   k8s: KubernetesOperations,
   config: MonitoringConfig,
   deps: AgentDependencies,
-): Promise<ExecutionPlan> {
+): Promise<{ plan: ExecutionPlan; liveResourceVersion: string }> {
   const plan = remediation.executionPlan;
   if (!plan) {
-    remediation.status = 'stale';
-    remediation.result = 'Execution plan missing required preconditions';
-    persistIncident(incident, deps);
-    throw new MonitoringConflictError(
+    failStaleOrExpiredIncident(
+      incident,
+      remediation,
+      'stale',
+      'Missing execution preconditions',
+      'Execution plan missing required preconditions',
       'Planned remediation is missing immutable execution preconditions; re-run troubleshooting.',
+      deps,
     );
+  }
+
+  // Re-check live playbook state (deleted, disabled, switched to dry_run, or edited after plan capture).
+  if (deps.getPlaybook) {
+    const livePlaybook = deps.getPlaybook(plan.playbookId);
+    if (!livePlaybook) {
+      failStaleOrExpiredIncident(
+        incident,
+        remediation,
+        'stale',
+        'Playbook deleted before dispatch',
+        `Playbook "${plan.playbookId}" was deleted after this plan was captured; aborting remediation.`,
+        `Playbook "${plan.playbookId}" no longer exists; aborting stale remediation.`,
+        deps,
+      );
+    }
+    if (!livePlaybook.enabled) {
+      failStaleOrExpiredIncident(
+        incident,
+        remediation,
+        'stale',
+        'Playbook disabled before dispatch',
+        `Playbook "${livePlaybook.name}" was disabled after this plan was captured; aborting remediation.`,
+        `Playbook "${livePlaybook.name}" is disabled; aborting stale remediation.`,
+        deps,
+      );
+    }
+    if (livePlaybook.mode === 'dry_run') {
+      failStaleOrExpiredIncident(
+        incident,
+        remediation,
+        'stale',
+        'Playbook switched to dry-run',
+        `Playbook "${livePlaybook.name}" was changed to dry_run mode after this plan was captured; aborting mutation.`,
+        `Playbook "${livePlaybook.name}" is now in dry_run mode; aborting stale remediation.`,
+        deps,
+      );
+    }
+    if (livePlaybook.updatedAt !== plan.playbookUpdatedAt) {
+      failStaleOrExpiredIncident(
+        incident,
+        remediation,
+        'stale',
+        'Playbook modified before dispatch',
+        `Playbook "${livePlaybook.name}" was modified after this plan was captured; re-run troubleshooting.`,
+        `Playbook "${livePlaybook.name}" changed since approval was requested; re-run troubleshooting.`,
+        deps,
+      );
+    }
   }
 
   const nowMs = deps.now().getTime();
   const expiresMs = Date.parse(plan.expiresAt);
   if (!Number.isFinite(expiresMs) || nowMs >= expiresMs) {
-    remediation.status = 'expired';
-    remediation.result = `Approval plan expired at ${plan.expiresAt}`;
-    appendTimeline(incident, deps.now().toISOString(), {
-      stepId: remediation.stepId,
-      action: remediation.action,
-      phase: 'approval',
-      status: 'warning',
-      title: 'Approval plan expired',
-      detail: `Execution plan ${plan.operationId} expired at ${plan.expiresAt}; re-run troubleshooting to capture fresh state.`,
-    });
-    persistIncident(incident, deps);
-    throw new MonitoringConflictError('Approval plan has expired; re-run troubleshooting to capture fresh cluster state.');
+    failStaleOrExpiredIncident(
+      incident,
+      remediation,
+      'expired',
+      'Approval plan expired',
+      `Execution plan ${plan.operationId} expired at ${plan.expiresAt}; re-run troubleshooting to capture fresh state.`,
+      'Approval plan has expired; re-run troubleshooting to capture fresh cluster state.',
+      deps,
+    );
   }
 
-  // Re-verify topology routing target did not drift (e.g. Service re-pointed from blue -> green).
+  // Re-verify topology routing target did not disappear or drift (e.g. Service deleted or re-pointed blue -> green).
   const topology = deps.topology();
-  const currentEntity = topology.entities.find((e) => e.id === incident.entityId);
-  if (currentEntity && (currentEntity.kind === 'service' || currentEntity.kind === 'ingress')) {
-    const resolvedNow = resolveK8sTarget(currentEntity, topology);
+  const sourceEntityId = plan.sourceEntityId;
+  if (sourceEntityId) {
+    const sourceEntity = topology.entities.find((e) => e.id === sourceEntityId);
+    if (!sourceEntity) {
+      failStaleOrExpiredIncident(
+        incident,
+        remediation,
+        'stale',
+        'Routing source entity removed',
+        `Originating routing entity ${sourceEntityId} no longer exists in topology; aborting stale remediation.`,
+        `Originating routing entity ${sourceEntityId} was removed since approval was requested; re-run troubleshooting.`,
+        deps,
+      );
+    }
+    const resolvedNow = resolveK8sTarget(sourceEntity, topology);
     if (
       !resolvedNow ||
       resolvedNow.targetKind !== 'workload' ||
@@ -1873,57 +2244,85 @@ async function revalidateExecutionPlan(
       resolvedNow.workloadKind !== plan.resourceKind ||
       resolvedNow.name !== plan.resourceName
     ) {
-      remediation.status = 'stale';
-      remediation.result = 'Backing routing target changed since approval was requested';
-      appendTimeline(incident, deps.now().toISOString(), {
-        stepId: remediation.stepId,
-        action: remediation.action,
-        phase: 'approval',
-        status: 'warning',
-        title: 'Routing target drifted',
-        detail: `${currentEntity.kind} ${currentEntity.name} no longer routes to ${plan.namespace}/${plan.resourceName}; aborting stale remediation.`,
-      });
-      persistIncident(incident, deps);
-      throw new MonitoringConflictError(
+      failStaleOrExpiredIncident(
+        incident,
+        remediation,
+        'stale',
+        'Routing target drifted',
+        `${sourceEntity.kind} ${sourceEntity.name} no longer routes to ${plan.namespace}/${plan.resourceName}; aborting stale remediation.`,
         `Routing target drifted since approval was requested (expected ${plan.namespace}/${plan.resourceName}); re-run troubleshooting.`,
+        deps,
       );
+    }
+  } else {
+    const currentEntity = topology.entities.find((e) => e.id === incident.entityId);
+    if (currentEntity && (currentEntity.kind === 'service' || currentEntity.kind === 'ingress')) {
+      const resolvedNow = resolveK8sTarget(currentEntity, topology);
+      if (
+        !resolvedNow ||
+        resolvedNow.targetKind !== 'workload' ||
+        resolvedNow.namespace !== plan.namespace ||
+        resolvedNow.workloadKind !== plan.resourceKind ||
+        resolvedNow.name !== plan.resourceName
+      ) {
+        failStaleOrExpiredIncident(
+          incident,
+          remediation,
+          'stale',
+          'Routing target drifted',
+          `${currentEntity.kind} ${currentEntity.name} no longer routes to ${plan.namespace}/${plan.resourceName}; aborting stale remediation.`,
+          `Routing target drifted since approval was requested (expected ${plan.namespace}/${plan.resourceName}); re-run troubleshooting.`,
+          deps,
+        );
+      }
     }
   }
 
-  // Re-inspect live Kubernetes object to verify UID, resourceVersion, generation, and revision.
+  // Re-inspect live Kubernetes object to verify UID, generation, revision, replicas, and rollback target RS hash.
   if (plan.resourceKind === 'Node') {
     const liveNode = await k8s.inspectNode(plan.resourceName, deps.signal);
-    if (
-      (liveNode.uid && liveNode.uid !== plan.resourceUid) ||
-      (liveNode.resourceVersion && liveNode.resourceVersion !== plan.expectedResourceVersion)
-    ) {
-      remediation.status = 'stale';
-      remediation.result = 'Node metadata changed since plan was captured';
-      appendTimeline(incident, deps.now().toISOString(), {
-        stepId: remediation.stepId,
-        action: remediation.action,
-        phase: 'approval',
-        status: 'warning',
-        title: 'Node target drifted',
-        detail: `Node ${plan.resourceName} changed (uid/resourceVersion mismatch); aborting stale remediation.`,
-      });
-      persistIncident(incident, deps);
-      throw new MonitoringConflictError(
+    if (liveNode.uid && liveNode.uid !== plan.resourceUid) {
+      failStaleOrExpiredIncident(
+        incident,
+        remediation,
+        'stale',
+        'Node target drifted',
+        `Node ${plan.resourceName} UID changed (expected ${plan.resourceUid}, found ${liveNode.uid}); aborting stale remediation.`,
         `Node ${plan.resourceName} changed since approval was requested; re-run troubleshooting.`,
+        deps,
       );
     }
-    return plan;
+    if (remediation.action === 'k8s_uncordon_node' && !liveNode.cordonedByPlatformVisualizer) {
+      failStaleOrExpiredIncident(
+        incident,
+        remediation,
+        'stale',
+        'Node cordon ownership missing',
+        `Node ${plan.resourceName} is not marked as cordoned by Platform Visualizer; refusing automatic uncordon.`,
+        `Node ${plan.resourceName} is missing Platform Visualizer cordon ownership; aborting uncordon.`,
+        deps,
+      );
+    }
+    return {
+      plan,
+      liveResourceVersion: liveNode.resourceVersion ?? plan.expectedResourceVersion,
+    };
   }
 
   if (!plan.namespace || !isNamespaceAllowed(plan.namespace, config)) {
-    throw new MonitoringConflictError(`Namespace "${plan.namespace ?? ''}" is blocked by monitoring namespace policy.`);
+    failStaleOrExpiredIncident(
+      incident,
+      remediation,
+      'stale',
+      'Namespace blocked by policy',
+      `Namespace "${plan.namespace ?? ''}" is blocked by monitoring namespace policy.`,
+      `Namespace "${plan.namespace ?? ''}" is blocked by monitoring namespace policy.`,
+      deps,
+    );
   }
 
   const liveWorkload = await k8s.inspectWorkload(plan.namespace, plan.resourceName, plan.resourceKind, deps.signal);
   const uidDrifted = Boolean(liveWorkload.uid && liveWorkload.uid !== plan.resourceUid);
-  const rvDrifted = Boolean(
-    liveWorkload.resourceVersion && liveWorkload.resourceVersion !== plan.expectedResourceVersion,
-  );
   const genDrifted =
     plan.expectedGeneration !== undefined &&
     liveWorkload.generation !== undefined &&
@@ -1933,30 +2332,53 @@ async function revalidateExecutionPlan(
     plan.currentRevision !== undefined &&
     liveWorkload.currentRevision !== undefined &&
     liveWorkload.currentRevision !== plan.currentRevision;
+  const replicasDrifted =
+    remediation.action === 'k8s_scale_replicas' &&
+    plan.expectedReplicas !== undefined &&
+    liveWorkload.desiredReplicas !== plan.expectedReplicas;
 
-  if (uidDrifted || rvDrifted || genDrifted || revDrifted) {
-    remediation.status = 'stale';
-    remediation.result = 'Workload changed since approval plan was captured';
-    appendTimeline(incident, deps.now().toISOString(), {
-      stepId: remediation.stepId,
-      action: remediation.action,
-      phase: 'approval',
-      status: 'warning',
-      title: 'Workload target drifted',
-      detail: `${plan.resourceKind} ${plan.namespace}/${plan.resourceName} changed in cluster (uid/resourceVersion/generation/revision mismatch); aborting stale remediation.`,
-    });
-    persistIncident(incident, deps);
-    throw new MonitoringConflictError(
-      `Kubernetes target ${plan.namespace}/${plan.resourceName} changed since approval was requested; fresh triage required.`,
+  let targetRsDrifted = false;
+  if (remediation.action === 'k8s_rollback_deployment' && plan.targetRevision !== undefined) {
+    const liveTargetRs = liveWorkload.replicaSets.find((rs) => rs.revision === plan.targetRevision);
+    if (!liveTargetRs) {
+      targetRsDrifted = true;
+    } else if (plan.targetReplicaSetUid && liveTargetRs.uid !== plan.targetReplicaSetUid) {
+      targetRsDrifted = true;
+    } else if (plan.targetTemplateHash && liveTargetRs.templateHash !== plan.targetTemplateHash) {
+      targetRsDrifted = true;
+    }
+  }
+
+  if (uidDrifted || genDrifted || revDrifted || replicasDrifted || targetRsDrifted) {
+    const reasons: string[] = [];
+    if (uidDrifted) reasons.push('UID mismatch');
+    if (genDrifted) reasons.push('generation mismatch');
+    if (revDrifted) reasons.push('currentRevision mismatch');
+    if (replicasDrifted) reasons.push('replica count mismatch');
+    if (targetRsDrifted) reasons.push('target ReplicaSet UID/templateHash mismatch');
+    failStaleOrExpiredIncident(
+      incident,
+      remediation,
+      'stale',
+      'Workload target drifted',
+      `${plan.resourceKind} ${plan.namespace}/${plan.resourceName} changed in cluster (${reasons.join(', ')}); aborting stale remediation.`,
+      `Kubernetes target ${plan.namespace}/${plan.resourceName} changed since approval was requested (${reasons.join(', ')}); fresh triage required.`,
+      deps,
     );
   }
 
-  return plan;
+  // Pass the FRESH live resourceVersion into the JSON Patch test op so benign controller status bumps
+  // between capture and approval do not falsely block execution while still guarding against concurrent writes.
+  return {
+    plan,
+    liveResourceVersion: liveWorkload.resourceVersion ?? plan.expectedResourceVersion,
+  };
 }
 
 async function executePlannedRemediation(
   remediation: PlannedRemediation,
   plan: ExecutionPlan,
+  liveResourceVersion: string,
   k8s: KubernetesOperations,
   incident: Incident,
   config: MonitoringConfig,
@@ -1966,7 +2388,7 @@ async function executePlannedRemediation(
   const action = remediation.action;
   const common = {
     expectedUid: plan.resourceUid,
-    expectedResourceVersion: plan.expectedResourceVersion,
+    expectedResourceVersion: liveResourceVersion,
     operationId: plan.operationId,
     incidentId: incident.id,
     actor: actorName,
@@ -1976,7 +2398,7 @@ async function executePlannedRemediation(
   switch (action) {
     case 'k8s_rollback_deployment': {
       if (plan.resourceKind !== 'Deployment' || !plan.namespace) {
-        throw new Error(`Cannot roll back non-Deployment target ${remediation.target}.`);
+        throw new KubernetesClientError(`Cannot roll back non-Deployment target ${remediation.target}.`);
       }
       const targetRev =
         plan.targetRevision ??
@@ -1984,13 +2406,15 @@ async function executePlannedRemediation(
       const res = await k8s.rollbackDeployment(plan.namespace, plan.resourceName, {
         ...common,
         ...(targetRev !== undefined ? { targetRevision: targetRev } : {}),
+        ...(plan.targetReplicaSetUid ? { expectedTargetReplicaSetUid: plan.targetReplicaSetUid } : {}),
+        ...(plan.targetTemplateHash ? { expectedTargetTemplateHash: plan.targetTemplateHash } : {}),
       });
       return { summary: res.summary, patchedGeneration: res.patchedGeneration };
     }
 
     case 'k8s_restart_workload': {
       if (plan.resourceKind === 'Node' || !plan.namespace) {
-        throw new Error(`Cannot restart non-workload target ${remediation.target}.`);
+        throw new KubernetesClientError(`Cannot restart non-workload target ${remediation.target}.`);
       }
       const res = await k8s.restartWorkload(plan.namespace, plan.resourceName, plan.resourceKind, common);
       return { summary: res.summary, patchedGeneration: res.patchedGeneration };
@@ -1998,16 +2422,19 @@ async function executePlannedRemediation(
 
     case 'k8s_scale_replicas': {
       if (plan.resourceKind === 'Node' || !plan.namespace) {
-        throw new Error(`Cannot scale non-workload target ${remediation.target}.`);
+        throw new KubernetesClientError(`Cannot scale non-workload target ${remediation.target}.`);
       }
       const replicas = Number(remediation.params?.replicas ?? 1);
-      const res = await k8s.scaleWorkload(plan.namespace, plan.resourceName, plan.resourceKind, replicas, common);
+      const res = await k8s.scaleWorkload(plan.namespace, plan.resourceName, plan.resourceKind, replicas, {
+        ...common,
+        ...(plan.expectedReplicas !== undefined ? { expectedReplicas: plan.expectedReplicas } : {}),
+      });
       return { summary: res.summary, patchedGeneration: res.patchedGeneration };
     }
 
     case 'k8s_cordon_node': {
       if (plan.resourceKind !== 'Node') {
-        throw new Error(`Cannot cordon non-node target ${remediation.target}.`);
+        throw new KubernetesClientError(`Cannot cordon non-node target ${remediation.target}.`);
       }
       const res = await k8s.cordonNode(plan.resourceName, {
         ...common,
@@ -2018,7 +2445,7 @@ async function executePlannedRemediation(
 
     case 'k8s_uncordon_node': {
       if (plan.resourceKind !== 'Node') {
-        throw new Error(`Cannot uncordon non-node target ${remediation.target}.`);
+        throw new KubernetesClientError(`Cannot uncordon non-node target ${remediation.target}.`);
       }
       const res = await k8s.uncordonNode(plan.resourceName, common);
       return { summary: res.summary, restoredImmediately: true };
@@ -2032,11 +2459,11 @@ async function executePlannedRemediation(
     case 'topology_check_dependencies':
     case 'correlate_changes':
     case 'generate_rca':
-      throw new Error(`Action "${action}" is not a remediation action.`);
+      throw new KubernetesClientError(`Action "${action}" is not a remediation action.`);
 
     default: {
       const _exhaustive: never = action;
-      throw new Error(`Unhandled remediation action: ${String(_exhaustive)}`);
+      throw new KubernetesClientError(`Unhandled remediation action: ${String(_exhaustive)}`);
     }
   }
 }
@@ -2047,17 +2474,17 @@ async function maybeAttachRca(
   state: DiagnosticState,
   deps: AgentDependencies,
 ): Promise<void> {
+  if (incident.includeRca === false) return;
   const rcaStep = playbook.steps.find((s) => s.action === 'generate_rca');
-  if (!rcaStep) return;
+  if (incident.includeRca !== true && !rcaStep) return;
 
   const rca = await generateRcaReport(incident, playbook, state, deps);
   incident.rca = rca;
   appendTimeline(incident, deps.now().toISOString(), {
-    stepId: rcaStep.id,
-    action: rcaStep.action,
+    ...(rcaStep ? { stepId: rcaStep.id, action: rcaStep.action } : { action: 'generate_rca' }),
     phase: 'rca',
     status: 'ok',
-    title: rcaStep.title,
+    title: rcaStep?.title ?? 'Generate root cause analysis',
     detail: rca.summary,
   });
 }
@@ -2067,13 +2494,14 @@ async function executeRemediationsAndConclude(
   playbook: Playbook,
   state: DiagnosticState,
   deps: AgentDependencies,
-  k8sCache: { client?: KubernetesOperations; connector?: StoredConnector; checked: boolean; error?: string },
+  k8sCache: K8sClientCache,
 ): Promise<Incident> {
   // Execute ONLY explicitly approved remediations (never pending_approval).
   const approvedRemediations = incident.plannedRemediations.filter((r) => r.status === 'approved');
 
   let anyExecuted = false;
   let anyFailed = false;
+  let anyUncertain = false;
   let executedWorkloadPlan: ExecutionPlan | undefined;
   let lastPatchedGeneration: number | undefined;
   let nodeRestoredImmediately = false;
@@ -2081,7 +2509,7 @@ async function executeRemediationsAndConclude(
 
   if (approvedRemediations.length > 0) {
     const config = deps.store.getMonitoringConfig();
-    if (deps.signal?.aborted) {
+    if (deps.isCancelled?.(incident.id) || deps.signal?.aborted) {
       throw new Error('Playbook run was cancelled');
     }
     if (config.emergencyStop) {
@@ -2095,42 +2523,85 @@ async function executeRemediationsAndConclude(
     const actorName = deps.actor?.actor ?? incident.approvedBy ?? 'autonomous-policy';
 
     // Revalidate ALL approved remediations BEFORE transitioning to remediating or mutating anything!
-    const validated: { remediation: PlannedRemediation; plan: ExecutionPlan; k8s: KubernetesOperations }[] = [];
+    const validated: {
+      remediation: PlannedRemediation;
+      plan: ExecutionPlan;
+      liveResourceVersion: string;
+      readK8s: KubernetesOperations;
+      writeK8s: KubernetesOperations;
+    }[] = [];
     for (const remediation of approvedRemediations) {
       const pinnedConnectorId = remediation.executionPlan?.connectorId;
-      const k8s = await getK8sClient(incident, state, deps, k8sCache, pinnedConnectorId);
-      if (!k8s) {
-        remediation.status = 'stale';
-        remediation.result = k8sCache.error ?? 'Kubernetes connector is unavailable or disabled.';
-        persistIncident(incident, deps);
-        throw new MonitoringConflictError(remediation.result);
+      const readK8s = await getK8sClient(incident, state, deps, k8sCache, pinnedConnectorId, 'read');
+      if (!readK8s) {
+        failStaleOrExpiredIncident(
+          incident,
+          remediation,
+          'stale',
+          'Kubernetes connector unavailable',
+          k8sCache.error ?? 'Kubernetes connector is unavailable or disabled.',
+          k8sCache.error ?? 'Kubernetes connector is unavailable or disabled.',
+          deps,
+        );
       }
-      const plan = await revalidateExecutionPlan(remediation, incident, k8s, config, deps);
+      const { plan, liveResourceVersion } = await revalidateExecutionPlan(remediation, incident, readK8s, config, deps);
+
+      // Re-read LIVE monitoring config right before write client initialization and budget check.
+      const liveConfig = deps.store.getMonitoringConfig();
+      if (liveConfig.emergencyStop) {
+        throw new MonitoringConflictError('Emergency stop is active; remediation execution is blocked.');
+      }
+      if (!liveConfig.remediationEnabled) {
+        throw new MonitoringConflictError('Remediation is disabled by monitoring policy (remediationEnabled=false).');
+      }
+
+      const writeK8s = await getK8sClient(incident, state, deps, k8sCache, pinnedConnectorId, 'write');
+      if (!writeK8s) {
+        failStaleOrExpiredIncident(
+          incident,
+          remediation,
+          'stale',
+          'Remediation kubeconfig unavailable',
+          k8sCache.error ?? 'Kubernetes write client is unavailable.',
+          k8sCache.error ?? 'Kubernetes write client is unavailable.',
+          deps,
+        );
+      }
 
       // Check mutation budgets (per-target and cluster-wide hourly limit)
       const oneHourAgo = new Date(deps.now().getTime() - 60 * 60_000).toISOString();
       const targetAttempts = deps.store.countRecentRemediations(oneHourAgo, canonicalTargetKey);
-      if (targetAttempts >= config.maxAttemptsPerEntity) {
+      if (targetAttempts >= liveConfig.maxAttemptsPerEntity) {
         throw new MonitoringConflictError(
-          `Per-entity remediation budget exceeded (${targetAttempts}/${config.maxAttemptsPerEntity} attempts in the last hour for ${canonicalTargetKey}).`,
+          `Per-entity remediation budget exceeded (${targetAttempts}/${liveConfig.maxAttemptsPerEntity} attempts in the last hour for ${canonicalTargetKey}).`,
         );
       }
       const globalAttempts = deps.store.countRecentRemediations(oneHourAgo);
-      if (globalAttempts >= config.maxMutationsPerHour) {
+      if (globalAttempts >= liveConfig.maxMutationsPerHour) {
         throw new MonitoringConflictError(
-          `Cluster-wide hourly remediation budget exceeded (${globalAttempts}/${config.maxMutationsPerHour} mutations in the last hour).`,
+          `Cluster-wide hourly remediation budget exceeded (${globalAttempts}/${liveConfig.maxMutationsPerHour} mutations in the last hour).`,
         );
       }
 
-      validated.push({ remediation, plan, k8s });
+      validated.push({ remediation, plan, liveResourceVersion, readK8s, writeK8s });
+    }
+
+    if (deps.isCancelled?.(incident.id) || deps.signal?.aborted) {
+      throw new Error('Playbook run was cancelled');
     }
 
     transitionIncident(incident, 'remediating', deps.now().toISOString());
     persistIncident(incident, deps);
 
-    for (const { remediation, plan, k8s } of validated) {
-      if (deps.signal?.aborted) {
+    for (const { remediation, plan, liveResourceVersion, readK8s, writeK8s } of validated) {
+      if (deps.isCancelled?.(incident.id) || deps.signal?.aborted) {
         throw new Error('Playbook run was cancelled');
+      }
+
+      // Re-check live emergencyStop immediately prior to dispatch.
+      const preDispatchConfig = deps.store.getMonitoringConfig();
+      if (preDispatchConfig.emergencyStop || !preDispatchConfig.remediationEnabled) {
+        throw new MonitoringConflictError('Remediation blocked by live monitoring configuration before dispatch.');
       }
 
       const stepNow = deps.now().toISOString();
@@ -2149,10 +2620,33 @@ async function executeRemediationsAndConclude(
         outcome: 'executing',
       });
 
+      const runDispatch = async () => {
+        if (deps.isCancelled?.(incident.id) || deps.signal?.aborted) {
+          throw new Error('Playbook run was cancelled');
+        }
+        return executePlannedRemediation(
+          remediation,
+          plan,
+          liveResourceVersion,
+          writeK8s,
+          incident,
+          preDispatchConfig,
+          actorName,
+          deps.signal,
+        );
+      };
+
       try {
-        const result = await executePlannedRemediation(remediation, plan, k8s, incident, config, actorName, deps.signal);
+        const isClusterNodeAction =
+          remediation.action === 'k8s_cordon_node' || remediation.action === 'k8s_uncordon_node';
+        const result =
+          isClusterNodeAction && deps.withClusterLock
+            ? await deps.withClusterLock(plan.clusterKey ?? plan.connectorId, runDispatch)
+            : await runDispatch();
+
         remediation.status = 'executed';
         remediation.result = result.summary;
+        deps.store.updateRemediationLedgerOutcome(plan.operationId, 'executed');
         anyExecuted = true;
         if (plan.resourceKind !== 'Node') {
           executedWorkloadPlan = plan;
@@ -2172,11 +2666,17 @@ async function executeRemediationsAndConclude(
           detail: result.summary,
         });
       } catch (error) {
+        if (deps.isCancelled?.(incident.id) || deps.signal?.aborted) {
+          throw error;
+        }
         const errMsg = redactText(messageOf(error));
         if (error instanceof KubernetesConflictError) {
+          const conflictNow = deps.now().toISOString();
           remediation.status = 'stale';
           remediation.result = errMsg;
-          appendTimeline(incident, deps.now().toISOString(), {
+          incident.lastError = errMsg;
+          deps.store.updateRemediationLedgerOutcome(plan.operationId, 'failed');
+          appendTimeline(incident, conflictNow, {
             stepId: remediation.stepId,
             action: remediation.action,
             phase: 'remediation',
@@ -2184,22 +2684,71 @@ async function executeRemediationsAndConclude(
             title: `${remediation.title} conflict`,
             detail: errMsg,
           });
+          if (canTransitionIncident(incident.status, 'failed')) {
+            transitionIncident(incident, 'failed', conflictNow);
+          }
           persistIncident(incident, deps);
           throw new MonitoringConflictError(errMsg);
         }
 
-        remediation.status = 'failed';
-        remediation.result = errMsg;
-        incident.lastError = errMsg;
-        anyFailed = true;
-        appendTimeline(incident, deps.now().toISOString(), {
-          stepId: remediation.stepId,
-          action: remediation.action,
-          phase: 'remediation',
-          status: 'error',
-          title: remediation.title,
-          detail: errMsg,
-        });
+        if (isDefinitiveClientFailure(error)) {
+          remediation.status = 'failed';
+          remediation.result = errMsg;
+          incident.lastError = errMsg;
+          deps.store.updateRemediationLedgerOutcome(plan.operationId, 'failed');
+          anyFailed = true;
+          appendTimeline(incident, deps.now().toISOString(), {
+            stepId: remediation.stepId,
+            action: remediation.action,
+            phase: 'remediation',
+            status: 'error',
+            title: remediation.title,
+            detail: errMsg,
+          });
+        } else {
+          // Ambiguous outcome (network drop, timeout, or HTTP 5xx): server MAY have applied the PATCH!
+          remediation.status = 'uncertain';
+          deps.store.updateRemediationLedgerOutcome(plan.operationId, 'uncertain');
+          anyUncertain = true;
+
+          let reconcileNote = 'Live reconciliation check could not confirm whether the cluster applied the patch.';
+          try {
+            if (plan.resourceKind === 'Node') {
+              const liveNode = await readK8s.inspectNode(plan.resourceName, deps.signal);
+              if (liveNode.lastOperationId === plan.operationId) {
+                reconcileNote = `Live reconciliation confirmed operation ${plan.operationId} IS present on Node ${plan.resourceName}.`;
+              } else {
+                reconcileNote = `Live reconciliation did not find operation ${plan.operationId} on Node ${plan.resourceName}; verify cluster state manually before retrying.`;
+              }
+            } else if (plan.namespace) {
+              const liveWl = await readK8s.inspectWorkload(
+                plan.namespace,
+                plan.resourceName,
+                plan.resourceKind,
+                deps.signal,
+              );
+              if (liveWl.lastOperationId === plan.operationId) {
+                reconcileNote = `Live reconciliation confirmed operation ${plan.operationId} IS present on ${plan.resourceKind} ${plan.namespace}/${plan.resourceName}.`;
+              } else {
+                reconcileNote = `Live reconciliation did not find operation ${plan.operationId} on ${plan.resourceKind} ${plan.namespace}/${plan.resourceName}; verify cluster state manually before retrying.`;
+              }
+            }
+          } catch {
+            // Reconciliation read failed as well; keep conservative note.
+          }
+
+          const uncertainDetail = `Ambiguous PATCH outcome (${errMsg}). ${reconcileNote}`;
+          remediation.result = uncertainDetail;
+          incident.lastError = uncertainDetail;
+          appendTimeline(incident, deps.now().toISOString(), {
+            stepId: remediation.stepId,
+            action: remediation.action,
+            phase: 'remediation',
+            status: 'warning',
+            title: `${remediation.title} outcome uncertain`,
+            detail: uncertainDetail,
+          });
+        }
       }
       persistIncident(incident, deps);
     }
@@ -2211,7 +2760,8 @@ async function executeRemediationsAndConclude(
     transitionIncident(incident, 'verifying', deps.now().toISOString());
     persistIncident(incident, deps);
 
-    const k8s = await getK8sClient(incident, state, deps, k8sCache, executedWorkloadPlan.connectorId);
+    const config = deps.store.getMonitoringConfig();
+    const k8s = await getK8sClient(incident, state, deps, k8sCache, executedWorkloadPlan.connectorId, 'read');
     if (k8s) {
       try {
         const expectedGeneration =
@@ -2224,7 +2774,9 @@ async function executeRemediationsAndConclude(
           executedWorkloadPlan.resourceName,
           executedWorkloadPlan.resourceKind,
           {
+            timeoutMs: config.verifyTimeoutSeconds * 1000,
             ...deps.verifyOptions,
+            expectedUid: executedWorkloadPlan.resourceUid,
             ...(expectedGeneration !== undefined ? { expectedGeneration } : {}),
             signal: deps.signal,
           },
@@ -2274,25 +2826,49 @@ async function executeRemediationsAndConclude(
   }
 
   const finalNow = deps.now().toISOString();
-  if (anyFailed) {
-    transitionIncident(incident, 'failed', finalNow);
-  } else if (verifiedUnhealthy) {
+  const liveEntity = deps.topology().entities.find((e) => e.id === incident.entityId);
+  const entityAlreadyUp = liveEntity?.status === 'up';
+  const workloadAlreadyHealthy = Boolean(
+    state.workloadInspection && isWorkloadCurrentlyHealthy(state.workloadInspection),
+  );
+
+  if (anyUncertain || verifiedUnhealthy) {
     transitionIncident(incident, 'remediated_unverified', finalNow);
     appendTimeline(incident, finalNow, {
       phase: 'resolution',
       status: 'warning',
-      title: 'Remediation executed but health unverified',
-      detail: `${incident.entityName} did not reach healthy rollout completion; operator verification required.`,
+      title: anyUncertain ? 'Remediation outcome uncertain' : 'Remediation executed but health unverified',
+      detail: anyUncertain
+        ? `Cluster mutation for ${incident.entityName} had an ambiguous network/server response; operator verification required before any retry.`
+        : `${incident.entityName} did not reach healthy rollout completion; operator verification required.`,
     });
-  } else {
+  } else if (anyFailed) {
+    transitionIncident(incident, 'failed', finalNow);
+  } else if (incident.restored || entityAlreadyUp || workloadAlreadyHealthy || (anyExecuted && executedNodeAction)) {
     transitionIncident(incident, 'resolved', finalNow);
     appendTimeline(incident, finalNow, {
       phase: 'resolution',
       status: incident.restored ? 'ok' : 'info',
-      title: incident.restored ? 'Incident resolved and service restored' : 'Investigation and RCA completed',
+      title: incident.restored
+        ? 'Incident resolved and service restored'
+        : anyExecuted && executedNodeAction
+          ? 'Node remediation completed'
+          : 'Entity healthy; investigation completed',
       detail: incident.restored
         ? `${incident.entityName} passed post-remediation health verification.`
         : `Completed playbook "${playbook.name}".`,
+    });
+  } else {
+    // Outage is STILL ongoing (diagnostic-only, dry-run, mass-outage-suppressed, or no safe remediation):
+    // mark as active 'investigated' (NEVER 'resolved'!).
+    incident.restored = false;
+    incident.resolvedAt = undefined;
+    transitionIncident(incident, 'investigated', finalNow);
+    appendTimeline(incident, finalNow, {
+      phase: 'resolution',
+      status: 'info',
+      title: 'Investigation completed (outage ongoing)',
+      detail: `Completed playbook "${playbook.name}" without restoring ${incident.entityName}; incident remains active until recovered or manually resolved.`,
     });
   }
 
@@ -2307,8 +2883,9 @@ export async function runPlaybookAgent(
   deps: AgentDependencies,
 ): Promise<Incident> {
   const state = hydrateDiagnosticState(incident, deps);
-  const k8sCache: { client?: KubernetesOperations; connector?: StoredConnector; checked: boolean; error?: string } = {
-    checked: false,
+  const k8sCache: K8sClientCache = {
+    clients: new Map(),
+    connectors: new Map(),
   };
 
   transitionIncident(incident, 'investigating', deps.now().toISOString());
@@ -2316,7 +2893,7 @@ export async function runPlaybookAgent(
 
   const diagnosticSteps = playbook.steps.filter((s) => STEP_ACTION_META[s.action].phase === 'diagnostic');
   for (const step of diagnosticSteps) {
-    if (deps.signal?.aborted) {
+    if (deps.isCancelled?.(incident.id) || deps.signal?.aborted) {
       throw new Error('Playbook run was cancelled');
     }
     try {
@@ -2349,6 +2926,7 @@ export async function runPlaybookAgent(
     config,
     incident,
     nowDate,
+    deps.topology(),
     deps.connectors(),
   );
   incident.plannedRemediations = planned;
@@ -2426,8 +3004,9 @@ export async function resumePlaybookAgent(
   }
 
   const state = hydrateDiagnosticState(incident, deps);
-  const k8sCache: { client?: KubernetesOperations; connector?: StoredConnector; checked: boolean; error?: string } = {
-    checked: false,
+  const k8sCache: K8sClientCache = {
+    clients: new Map(),
+    connectors: new Map(),
   };
   const now = deps.now().toISOString();
   const actorLabel = deps.actor?.actor ?? 'operator';
@@ -2476,13 +3055,26 @@ export async function resumePlaybookAgent(
       });
       await maybeAttachRca(incident, playbook, state, deps);
       const finalNow = deps.now().toISOString();
-      transitionIncident(incident, 'resolved', finalNow);
-      appendTimeline(incident, finalNow, {
-        phase: 'resolution',
-        status: 'info',
-        title: 'Resolved without remediation',
-        detail: 'Completed RCA after operator skipped planned remediation.',
-      });
+      const liveEntity = deps.topology().entities.find((e) => e.id === incident.entityId);
+      if (liveEntity?.status === 'up') {
+        transitionIncident(incident, 'resolved', finalNow);
+        appendTimeline(incident, finalNow, {
+          phase: 'resolution',
+          status: 'info',
+          title: 'Resolved without remediation',
+          detail: 'Entity is healthy and RCA completed after operator skipped planned remediation.',
+        });
+      } else {
+        incident.restored = false;
+        incident.resolvedAt = undefined;
+        transitionIncident(incident, 'investigated', finalNow);
+        appendTimeline(incident, finalNow, {
+          phase: 'resolution',
+          status: 'info',
+          title: 'Remediation skipped (outage ongoing)',
+          detail: `Completed RCA after operator skipped planned remediation; ${incident.entityName} remains unhealthy until recovered or resolved.`,
+        });
+      }
       persistIncident(incident, deps);
       return incident;
     }

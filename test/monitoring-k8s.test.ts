@@ -8,8 +8,11 @@ import { afterEach, beforeEach, test } from 'node:test';
 import { kubernetes } from '../src/server/connectors/kubernetes.ts';
 import type { ConnectorDefinition, Snapshot } from '../src/server/connectors/contract.ts';
 import {
+  KubernetesConflictError,
+  computeNormalizedTemplateHash,
   connectionFromConnectorConfig,
   createKubernetesClient,
+  diffPodTemplates,
   parseWorkloadKind,
 } from '../src/server/monitoring/kubernetes.ts';
 import { Platform } from '../src/server/platform.ts';
@@ -34,6 +37,9 @@ interface MockPatch {
 interface MockClusterState {
   authStatus?: 401 | 403;
   forbidPatches: boolean;
+  dropNextPatch?: boolean;
+  hpaStatus?: number;
+  kubeSystemUid?: string;
   deployment: Record<string, any>;
   statefulSets: Record<string, any>[];
   replicaSets: Record<string, any>[];
@@ -232,6 +238,20 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
           body,
         });
 
+        if (state.dropNextPatch) {
+          state.dropNextPatch = false;
+          // Apply the patch on the server side to simulate an ambiguous drop after server acceptance, then destroy socket!
+          const depBase = `/apis/apps/v1/namespaces/${state.deployment.metadata.namespace}/deployments/${state.deployment.metadata.name}`;
+          if (path === depBase && Array.isArray(body)) {
+            const applied = applyJsonPatch(state.deployment, body as JsonPatchOp[]);
+            if (applied.ok) {
+              state.deployment = applied.value;
+            }
+          }
+          res.destroy();
+          return;
+        }
+
         if (state.forbidPatches) {
           sendJson(403, { kind: 'Status', status: 'Failure', message: 'Forbidden by RBAC policy', code: 403 });
           return;
@@ -357,7 +377,19 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
         sendJson(200, { items: state.controllerRevisions });
         return;
       }
+      if (path === '/api/v1/namespaces/kube-system') {
+        if (state.kubeSystemUid) {
+          sendJson(200, { metadata: { name: 'kube-system', uid: state.kubeSystemUid } });
+        } else {
+          sendJson(404, { message: 'kube-system not mocked' });
+        }
+        return;
+      }
       if (path === `/apis/autoscaling/v2/namespaces/${state.deployment.metadata.namespace}/horizontalpodautoscalers`) {
+        if (state.hpaStatus && state.hpaStatus !== 200) {
+          sendJson(state.hpaStatus, { kind: 'Status', status: 'Failure', message: `HPA error ${state.hpaStatus}`, code: state.hpaStatus });
+          return;
+        }
         sendJson(200, { items: state.hpas });
         return;
       }
@@ -1436,5 +1468,496 @@ users:
     );
   } finally {
     delete process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG;
+  }
+});
+
+test('P0-A: tampered historical ReplicaSet template after approval plan capture returns 409 with zero PATCHes', async () => {
+  const state = createBadImageRolloutState();
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+
+  const snapshot: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-1',
+        kind: 'workload',
+        name: 'checkout',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+
+  const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot, { autonomousPlaybook: false });
+  const entityId = platform.topology().entities[0]!.id;
+
+  const paused = await platform.triggerTroubleshooting({ entityId });
+  assert.equal(paused.status, 'awaiting_approval');
+  const plan = paused.plannedRemediations[0]!.executionPlan!;
+  assert.equal(plan.targetReplicaSetUid, 'rs-1');
+  assert.ok(plan.targetTemplateHash);
+
+  // Tamper with historical rev 1 ReplicaSet template after plan was captured!
+  state.replicaSets[1]!.spec.template.spec.containers[0].image = 'evil.registry/backdoor:latest';
+
+  await assert.rejects(
+    () => platform.approveRemediation(paused.id, { decision: 'approve' }),
+    /changed since approval was requested|templateHash/i,
+  );
+  assert.equal(state.patches.length, 0, 'tampered RS template must send ZERO PATCH requests');
+  const failed = store.getIncident(paused.id)!;
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.plannedRemediations[0]!.status, 'stale');
+
+  // Direct client rollbackDeployment also refuses mismatched targetReplicaSetUid or targetTemplateHash with KubernetesConflictError
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+  await assert.rejects(
+    () =>
+      client.rollbackDeployment('prod', 'checkout', {
+        targetRevision: 1,
+        expectedTargetReplicaSetUid: 'rs-1',
+        expectedTargetTemplateHash: plan.targetTemplateHash,
+        operationId: 'op-tamper',
+        incidentId: 'inc-tamper',
+        actor: 'alice',
+      }),
+    (err) => err instanceof KubernetesConflictError,
+  );
+  assert.equal(state.patches.length, 0);
+});
+
+test('P0-B: scaleWorkload uses atomic JSON Patch preconditions, rejects drifted replicas/UID with 409, and fails closed on HPA HTTP 500', async () => {
+  const state = createBadImageRolloutState();
+  state.deployment.spec.replicas = 2;
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  // Drifted UID -> KubernetesConflictError, zero PATCHes
+  await assert.rejects(
+    () =>
+      client.scaleWorkload('prod', 'checkout', 'Deployment', 4, {
+        expectedUid: 'wrong-uid',
+        expectedReplicas: 2,
+        operationId: 'op-s1',
+        incidentId: 'inc-s1',
+        actor: 'alice',
+      }),
+    (err) => err instanceof KubernetesConflictError,
+  );
+  assert.equal(state.patches.length, 0);
+
+  // Drifted replica count -> KubernetesConflictError, zero PATCHes
+  await assert.rejects(
+    () =>
+      client.scaleWorkload('prod', 'checkout', 'Deployment', 4, {
+        expectedUid: 'dep-uid-1',
+        expectedReplicas: 1,
+        operationId: 'op-s2',
+        incidentId: 'inc-s2',
+        actor: 'alice',
+      }),
+    (err) => err instanceof KubernetesConflictError,
+  );
+  assert.equal(state.patches.length, 0);
+
+  // HPA 500 error -> FAILS CLOSED (refuses scaling), zero PATCHes!
+  state.hpaStatus = 500;
+  await assert.rejects(
+    () =>
+      client.scaleWorkload('prod', 'checkout', 'Deployment', 4, {
+        expectedUid: 'dep-uid-1',
+        expectedReplicas: 2,
+        operationId: 'op-s3',
+        incidentId: 'inc-s3',
+        actor: 'alice',
+      }),
+    /Cannot verify HPA ownership.*refusing to scale/i,
+  );
+  assert.equal(state.patches.length, 0);
+
+  // HPA 403 error -> ALSO FAILS CLOSED!
+  state.hpaStatus = 403;
+  await assert.rejects(
+    () =>
+      client.scaleWorkload('prod', 'checkout', 'Deployment', 4, {
+        expectedUid: 'dep-uid-1',
+        expectedReplicas: 2,
+        operationId: 'op-s4',
+        incidentId: 'inc-s4',
+        actor: 'alice',
+      }),
+    /Cannot verify HPA ownership.*refusing to scale/i,
+  );
+  assert.equal(state.patches.length, 0);
+
+  // HPA 404 (autoscaling/v2 not installed) -> allowed, sends atomic JSON Patch with test ops & audit annotations!
+  state.hpaStatus = 404;
+  const scaled = await client.scaleWorkload('prod', 'checkout', 'Deployment', 4, {
+    expectedUid: 'dep-uid-1',
+    expectedResourceVersion: '200',
+    expectedReplicas: 2,
+    operationId: 'op-s5',
+    incidentId: 'inc-s5',
+    actor: 'alice',
+  });
+  assert.equal(scaled.replicas, 4);
+  assert.equal(state.patches.length, 1);
+  assert.equal(state.patches[0]!.url, '/apis/apps/v1/namespaces/prod/deployments/checkout');
+  const ops = state.patches[0]!.body as JsonPatchOp[];
+  assert.ok(ops.some((o) => o.op === 'test' && o.path === '/metadata/uid' && o.value === 'dep-uid-1'));
+  assert.ok(ops.some((o) => o.op === 'test' && o.path === '/metadata/resourceVersion' && o.value === '200'));
+  assert.ok(ops.some((o) => o.op === 'test' && o.path === '/spec/replicas' && o.value === 2));
+  assert.ok(ops.some((o) => o.op === 'replace' && o.path === '/spec/replicas' && o.value === 4));
+  assert.equal(state.deployment.metadata.annotations['platform-visualizer/operation-id'], 'op-s5');
+});
+
+test('P0-D & Fable P0-4: normal progressing rollout, months-old RS with recent ProgressDeadlineExceeded, GitOps known-bad re-apply, and post-rollback walk-back are NEVER rolled back', async () => {
+  const runCase = async (name: string, state: MockClusterState, check: (inc: Awaited<ReturnType<Platform['triggerTroubleshooting']>>) => void) => {
+    const subDir = mkdtempSync(join(directory, `${name}-`));
+    const subStore = new Store(subDir);
+    const srv = await startMockK8sServer(state);
+    try {
+      const kube = join(subDir, 'kube.yaml');
+      writeFileSync(kube, makeKubeconfig(srv.url));
+      const snapshot: Snapshot = {
+        entities: [{ id: 'workload:dep-uid-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } }],
+        links: [],
+      };
+      const staticK8sConnector: ConnectorDefinition = { ...kubernetes, collect: async () => snapshot };
+      const platform = new Platform(subStore, new Map([['kubernetes', staticK8sConnector]]), {
+        monitoring: {
+          now: () => new Date('2026-12-30T19:00:00Z'),
+          verifyOptions: { timeoutMs: 200, pollIntervalMs: 10 },
+        },
+      });
+      const id = subStore.create({
+        type: 'kubernetes',
+        name: 'Test Cluster',
+        enabled: true,
+        intervalMinutes: 15,
+        config: { path: kube, kubeconfig: '', context: 'test-cluster', exclude: '' },
+      });
+      subStore.recordSuccess(id, snapshot, []);
+      subStore.saveMonitoringConfig({ ...DEFAULT_MONITORING_CONFIG, remediationEnabled: true, consecutiveFailuresBeforeOpen: 1 });
+      for (const bp of BUILTIN_PLAYBOOKS) subStore.savePlaybook({ ...bp, mode: 'autonomous' });
+      const inc = await platform.triggerTroubleshooting({ entityId: platform.topology().entities[0]!.id, mode: 'autonomous' });
+      check(inc);
+    } finally {
+      subStore.close();
+      await new Promise<void>((resolve) => srv.server.close(() => resolve()));
+    }
+  };
+
+  // Case 1: Normal progressing rollout (1/2 ready, no failure reasons) -> zero mutations!
+  const progState = createBadImageRolloutState();
+  progState.deployment.status = {
+    observedGeneration: 2,
+    replicas: 2,
+    updatedReplicas: 1,
+    readyReplicas: 1,
+    availableReplicas: 1,
+    unavailableReplicas: 1,
+    conditions: [{ type: 'Progressing', status: 'True', reason: 'ReplicaSetUpdated', lastUpdateTime: '2026-12-30T18:59:00Z' }],
+  };
+  progState.pods = [
+    {
+      metadata: {
+        name: 'checkout-def222-starting',
+        namespace: 'prod',
+        uid: 'pod-prog-1',
+        labels: { app: 'checkout' },
+        ownerReferences: [{ kind: 'ReplicaSet', name: 'checkout-def222', uid: 'rs-2', controller: true }],
+      },
+      spec: { nodeName: 'worker-1', containers: [{ name: 'app', image: 'registry.example/checkout:v1.5.0' }] },
+      status: {
+        phase: 'Running',
+        containerStatuses: [{ name: 'app', image: 'registry.example/checkout:v1.5.0', ready: true, restartCount: 0, state: { running: {} } }],
+      },
+    },
+  ];
+  await runCase('prog', progState, (inc) => {
+    assert.equal(progState.patches.length, 0, 'normal progressing rollout must not be mutated');
+    assert.equal(inc.status, 'investigated');
+    assert.ok(inc.timeline.some((t) => t.detail.includes('progressing normally')));
+  });
+
+  // Case 2: Months-old RS with recent ProgressDeadlineExceeded condition -> NOT rolled back!
+  const oldRsState = createBadImageRolloutState();
+  oldRsState.replicaSets[0]!.metadata.creationTimestamp = '2026-08-01T00:00:00Z';
+  oldRsState.deployment.status.conditions = [
+    { type: 'Progressing', status: 'False', reason: 'ProgressDeadlineExceeded', lastUpdateTime: '2026-12-30T18:59:00Z' },
+  ];
+  await runCase('oldrs', oldRsState, (inc) => {
+    assert.ok(!inc.plannedRemediations.some((r) => r.action === 'k8s_rollback_deployment'), 'months-old RS must not be rolled back due to recent ProgressDeadlineExceeded');
+  });
+
+  // Case 3: GitOps re-applied known-bad template -> currentTemplateIsKnownBad -> zero mutations & escalate!
+  const gitopsState = createBadImageRolloutState();
+  const badHash = computeNormalizedTemplateHash(gitopsState.deployment.spec.template);
+  gitopsState.deployment.metadata.annotations['platform-visualizer/rolled-back-bad-template-hash'] = badHash;
+  await runCase('gitops', gitopsState, (inc) => {
+    assert.equal(gitopsState.patches.length, 0, 'GitOps re-applied known-bad template must NOT thrash');
+    assert.equal(inc.status, 'investigated');
+    assert.ok(inc.timeline.some((t) => /known-bad|previously rolled-back broken revision/i.test(t.detail)));
+  });
+
+  // Case 4: Already rolled back by Platform Visualizer (with even older rev available) -> NO walk-back!
+  const walkbackState = createBadImageRolloutState();
+  const curHash = computeNormalizedTemplateHash(walkbackState.deployment.spec.template);
+  walkbackState.deployment.metadata.annotations['platform-visualizer/rolled-back-good-template-hash'] = curHash;
+  await runCase('walkback', walkbackState, (inc) => {
+    assert.equal(walkbackState.patches.length, 0, 'must not walk backwards after Platform Visualizer rollback');
+    assert.ok(inc.timeline.some((t) => /walk back/i.test(t.detail)));
+  });
+});
+
+test('P0-F: verifyWorkloadHealth requires explicit updatedReplicas, non-empty ready current-RS pods, fresh observedGeneration, and matching UID', async () => {
+  const state = createBadImageRolloutState();
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  // Ready pod on current RS
+  const readyPod = {
+    metadata: {
+      name: 'checkout-def222-ready',
+      namespace: 'prod',
+      uid: 'pod-ready-1',
+      labels: { app: 'checkout' },
+      ownerReferences: [{ kind: 'ReplicaSet', name: 'checkout-def222', uid: 'rs-2', controller: true }],
+    },
+    spec: { nodeName: 'worker-1', containers: [{ name: 'app', image: 'checkout:v1.5.0' }] },
+    status: {
+      phase: 'Running',
+      containerStatuses: [{ name: 'app', image: 'checkout:v1.5.0', ready: true, restartCount: 0, state: { running: {} } }],
+    },
+  };
+
+  // 1. Omitted updatedReplicas -> healthy: false!
+  state.deployment.spec.replicas = 1;
+  state.deployment.status = {
+    observedGeneration: 2,
+    replicas: 1,
+    readyReplicas: 1,
+    availableReplicas: 1,
+    unavailableReplicas: 0,
+  };
+  state.pods = [readyPod];
+  const omittedUpdated = await client.verifyWorkloadHealth('prod', 'checkout', 'Deployment', {
+    timeoutMs: 10,
+    pollIntervalMs: 5,
+    expectedGeneration: 2,
+    expectedUid: 'dep-uid-1',
+  });
+  assert.equal(omittedUpdated.healthy, false);
+  assert.equal(omittedUpdated.updatedReplicas, 0);
+
+  // 2. All counters 1/1, observedGeneration ok, BUT 0 returned pods -> healthy: false!
+  state.deployment.status = {
+    observedGeneration: 2,
+    replicas: 1,
+    updatedReplicas: 1,
+    readyReplicas: 1,
+    availableReplicas: 1,
+    unavailableReplicas: 0,
+  };
+  state.pods = [];
+  const zeroPods = await client.verifyWorkloadHealth('prod', 'checkout', 'Deployment', {
+    timeoutMs: 10,
+    pollIntervalMs: 5,
+    expectedGeneration: 2,
+    expectedUid: 'dep-uid-1',
+  });
+  assert.equal(zeroPods.healthy, false);
+  assert.ok(zeroPods.failingReasons.some((r) => r.includes('no ready current-revision pods')));
+
+  // 3. Stale observedGeneration (1 < generation 2) -> healthy: false!
+  state.pods = [readyPod];
+  state.deployment.status.observedGeneration = 1;
+  const staleGen = await client.verifyWorkloadHealth('prod', 'checkout', 'Deployment', {
+    timeoutMs: 10,
+    pollIntervalMs: 5,
+    expectedGeneration: 2,
+    expectedUid: 'dep-uid-1',
+  });
+  assert.equal(staleGen.healthy, false);
+  assert.ok(staleGen.failingReasons.some((r) => r.includes('observedGeneration')));
+
+  // 4. UID mismatch -> healthy: false!
+  state.deployment.status.observedGeneration = 2;
+  const wrongUid = await client.verifyWorkloadHealth('prod', 'checkout', 'Deployment', {
+    timeoutMs: 10,
+    pollIntervalMs: 5,
+    expectedGeneration: 2,
+    expectedUid: 'different-uid',
+  });
+  assert.equal(wrongUid.healthy, false);
+  assert.ok(wrongUid.failingReasons.some((r) => r.includes('UID changed')));
+
+  // 5. All affirmative conditions met -> healthy: true!
+  const ok = await client.verifyWorkloadHealth('prod', 'checkout', 'Deployment', {
+    timeoutMs: 10,
+    pollIntervalMs: 5,
+    expectedGeneration: 2,
+    expectedUid: 'dep-uid-1',
+  });
+  assert.equal(ok.healthy, true);
+});
+
+test('P0-H: network-dropped PATCH marks remediation & ledger uncertain, attempts live reconciliation, ends remediated_unverified, and refuses deletion (409)', async () => {
+  const state = createBadImageRolloutState();
+  state.dropNextPatch = true;
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+
+  const snapshot: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-1',
+        kind: 'workload',
+        name: 'checkout',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+
+  const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot);
+  const entityId = platform.topology().entities[0]!.id;
+
+  const incident = await platform.triggerTroubleshooting({ entityId, mode: 'autonomous' });
+  assert.equal(incident.status, 'remediated_unverified', 'ambiguous network-dropped PATCH must NEVER be marked failed');
+  assert.equal(incident.plannedRemediations[0]!.status, 'uncertain');
+  assert.ok(incident.timeline.some((t) => /Live reconciliation confirmed operation .* IS present/.test(t.detail)));
+
+  const ledger = store.listRemediationAttempts(incident.canonicalTargetKey!, 10);
+  assert.equal(ledger.length, 1);
+  assert.equal(ledger[0]!.outcome, 'uncertain');
+
+  // Even if manually resolved later, incident with uncertain remediation MUST NOT be deletable (409)!
+  await platform.resolveIncident(incident.id);
+  await assert.rejects(() => platform.deleteIncident(incident.id), /executed or uncertain remediation/);
+});
+
+test('Astra P1: restart-only revision with empty annotations produces identical hash & zero diff, uncordon preserves manual cordon, strict pod/event attribution, complete template diff, and separate remediationKubeconfig', async () => {
+  // 1. Restart-only revision normalizing empty annotations
+  const baseTpl = {
+    metadata: { labels: { app: 'web' } },
+    spec: {
+      serviceAccountName: 'web-sa',
+      restartPolicy: 'Always',
+      containers: [{ name: 'web', image: 'web:v1', ports: [{ containerPort: 8080, protocol: 'TCP' }] }],
+    },
+  };
+  const restartedTpl = {
+    metadata: {
+      labels: { app: 'web', 'pod-template-hash': 'xyz' },
+      annotations: {
+        'kubectl.kubernetes.io/restartedAt': '2026-12-30T18:00:00Z',
+        'platform-visualizer/restartedAt': '2026-12-30T18:00:00Z',
+      },
+    },
+    spec: structuredClone(baseTpl.spec),
+  };
+  assert.equal(computeNormalizedTemplateHash(baseTpl), computeNormalizedTemplateHash(restartedTpl));
+  assert.deepEqual(diffPodTemplates(baseTpl, restartedTpl), []);
+
+  // 2. Complete sanitized template diff (serviceAccountName, restartPolicy, ports)
+  const changedTpl = {
+    metadata: { labels: { app: 'web' } },
+    spec: {
+      serviceAccountName: 'admin-sa',
+      restartPolicy: 'OnFailure',
+      containers: [{ name: 'web', image: 'web:v1', ports: [{ containerPort: 9090, protocol: 'TCP' }] }],
+    },
+  };
+  const diffs = diffPodTemplates(baseTpl, changedTpl);
+  assert.ok(diffs.some((d) => d.includes('serviceAccountName')));
+  assert.ok(diffs.some((d) => d.includes('restartPolicy')));
+  assert.ok(diffs.some((d) => d.includes('ports changed')));
+
+  // 3. Uncordon refuses manual maintenance cordon without platform-visualizer annotations
+  const state = createBadImageRolloutState();
+  state.nodes[0]!.spec.unschedulable = true;
+  state.nodes[0]!.metadata.annotations = { 'maintenance/owner': 'sre-human' };
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  await assert.rejects(
+    () =>
+      client.uncordonNode('worker-1', {
+        operationId: 'op-u-manual',
+        incidentId: 'inc-u-manual',
+        actor: 'alice',
+      }),
+    /not cordoned by Platform Visualizer/i,
+  );
+  assert.equal(state.patches.length, 0);
+
+  // 4. Strict event attribution rejects matching name with conflicting UID
+  state.events = [
+    {
+      metadata: { name: 'ev-spoof' },
+      type: 'Warning',
+      reason: 'Fake',
+      message: 'Conflicting UID event',
+      involvedObject: { kind: 'Pod', name: 'checkout', uid: 'wrong-uid-999', namespace: 'prod' },
+    },
+  ];
+  const filteredEvents = await client.collectEvents('prod', {
+    exactNames: ['checkout'],
+    involvedUids: ['dep-uid-1'],
+  });
+  assert.equal(filteredEvents.length, 0);
+
+  // 5. Deployment with 0 owned ReplicaSets returns 0 pods (never matches arbitrary namespace pods)
+  state.replicaSets = [];
+  const noRsInspected = await client.inspectWorkload('prod', 'checkout', 'Deployment');
+  assert.equal(noRsInspected.pods.length, 0);
+
+  // 6. Separate remediationKubeconfig & MONITORING_REQUIRE_SEPARATE_KUBECONFIG=true
+  const readKube = makeKubeconfig('http://127.0.0.1:16443');
+  const writeKube = makeKubeconfig('http://127.0.0.1:26443');
+  const readConn = await connectionFromConnectorConfig(
+    { kubeconfig: readKube, remediationKubeconfig: writeKube, path: '', context: '' },
+    undefined,
+    'read',
+  );
+  const writeConn = await connectionFromConnectorConfig(
+    { kubeconfig: readKube, remediationKubeconfig: writeKube, path: '', context: '' },
+    undefined,
+    'write',
+  );
+  assert.equal(readConn.server, 'http://127.0.0.1:16443');
+  assert.equal(writeConn.server, 'http://127.0.0.1:26443');
+
+  process.env.MONITORING_REQUIRE_SEPARATE_KUBECONFIG = 'true';
+  try {
+    await assert.rejects(
+      () => connectionFromConnectorConfig({ kubeconfig: readKube, path: '', context: '' }, undefined, 'write'),
+      /MONITORING_REQUIRE_SEPARATE_KUBECONFIG=true/,
+    );
+  } finally {
+    delete process.env.MONITORING_REQUIRE_SEPARATE_KUBECONFIG;
   }
 });

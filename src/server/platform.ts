@@ -5,6 +5,7 @@ import type { ConnectorInfo, ConnectorSuggestion, ConnectorTypeInfo, Topology } 
 import type {
   ApproveRemediationInput,
   AuditEvent,
+  AuditOutcome,
   MonitoringConfigInput,
   NormalizedPlaybookInput,
   TriggerTroubleshootingInput,
@@ -144,7 +145,11 @@ export class Platform {
   }
 
   saveMonitoringConfig(input: MonitoringConfigInput, actor?: ActorContext) {
-    return this.monitor.saveConfig(input, actor);
+    try {
+      return this.monitor.saveConfig(input, actor);
+    } catch (error) {
+      this.rethrowMonitoringError(error);
+    }
   }
 
   playbooks() {
@@ -207,6 +212,18 @@ export class Platform {
     detail: string,
   ): void {
     this.monitor.recordAudit(actor, action, targetType, targetId, 'denied', detail);
+  }
+
+  auditExternalAction(
+    actor: ActorContext,
+    action: string,
+    targetType: string,
+    targetId: string,
+    outcome: AuditOutcome,
+    detail: string,
+    metadata?: Record<string, unknown>,
+  ): void {
+    this.monitor.recordAudit(actor, action, targetType, targetId, outcome, detail, metadata);
   }
 
   async scanMonitoring(actor?: ActorContext) {

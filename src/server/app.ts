@@ -154,11 +154,44 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
   app.get('/api/topology', (c) => c.json(platform.topology()));
   app.get('/api/access', (c) => c.json(platform.access()));
   app.get('/api/advisor/config', (c) => c.json(platform.advisorConfig()));
-  app.put('/api/advisor/config', async (c) => c.json(platform.saveAdvisorConfig(await readBody(c, advisorConfigInputSchema))));
+  app.put('/api/advisor/config', async (c) => {
+    const actor = requireRole(c, 'admin', 'advisor.config.update', 'advisor_config', 'default');
+    const saved = platform.saveAdvisorConfig(await readBody(c, advisorConfigInputSchema));
+    platform.auditExternalAction(
+      actor,
+      'advisor.config.update',
+      'advisor_config',
+      'default',
+      'succeeded',
+      `Updated AI advisor config (provider=${saved.provider}, model=${saved.model})`,
+    );
+    return c.json(saved);
+  });
   app.get('/api/advisor/report', (c) => c.json(platform.advisorReport()));
-  app.post('/api/advisor/analyze', async (c) => c.json(await platform.analyzeWithAdvisor(await readBody(c, analyzeRequestSchema))));
+  app.post('/api/advisor/analyze', async (c) => {
+    const actor = requireRole(c, 'operator', 'advisor.analyze', 'advisor_report', 'new');
+    const report = await platform.analyzeWithAdvisor(await readBody(c, analyzeRequestSchema));
+    platform.auditExternalAction(
+      actor,
+      'advisor.analyze',
+      'advisor_report',
+      report.id,
+      'succeeded',
+      `Generated AI advisor report ${report.id}`,
+    );
+    return c.json(report);
+  });
   app.delete('/api/advisor/report', (c) => {
+    const actor = requireRole(c, 'admin', 'advisor.report.clear', 'advisor_report', 'latest');
     platform.clearAdvisorReport();
+    platform.auditExternalAction(
+      actor,
+      'advisor.report.clear',
+      'advisor_report',
+      'latest',
+      'succeeded',
+      'Cleared stored AI advisor reports',
+    );
     return c.body(null, 204);
   });
   app.get('/api/monitoring/actor', (c) => c.json(c.get('actor')));
@@ -212,7 +245,7 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
   });
   app.post('/api/monitoring/incidents/:id/resolve', async (c) => {
     const id = c.req.param('id');
-    const actor = requireRole(c, 'operator', 'monitoring.incident.resolve', 'incident', id);
+    const actor = requireRole(c, 'approver', 'monitoring.incident.resolve', 'incident', id);
     const resolved = await platform.resolveIncident(id, actor);
     return resolved ? c.json(resolved) : c.json({ error: 'That incident does not exist' }, 404);
   });
@@ -257,20 +290,75 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
   app.get('/api/connector-types', (c) => c.json(platform.connectorTypes()));
   app.get('/api/suggestions', async (c) => c.json(await platform.suggestions()));
   app.get('/api/connectors', (c) => c.json(platform.connectors()));
-  app.post('/api/connectors', async (c) => c.json(platform.create(await readBody(c, createBody)), 201));
-  app.patch('/api/connectors/:id', async (c) => {
-    const updated = platform.update(c.req.param('id'), await readBody(c, updateBody));
-    return updated ? c.json(updated) : c.json({ error: 'That connector no longer exists' }, 404);
+  app.post('/api/connectors', async (c) => {
+    const actor = requireRole(c, 'admin', 'connector.create', 'connector', 'new');
+    const created = platform.create(await readBody(c, createBody));
+    platform.auditExternalAction(
+      actor,
+      'connector.create',
+      'connector',
+      created.id,
+      'succeeded',
+      `Created ${created.type} connector "${created.name}" (${created.id})`,
+    );
+    return c.json(created, 201);
   });
-  app.delete('/api/connectors/:id', (c) =>
-    platform.delete(c.req.param('id')) ? c.body(null, 204) : c.json({ error: 'That connector no longer exists' }, 404),
-  );
+  app.patch('/api/connectors/:id', async (c) => {
+    const id = c.req.param('id');
+    const actor = requireRole(c, 'admin', 'connector.update', 'connector', id);
+    const updated = platform.update(id, await readBody(c, updateBody));
+    if (!updated) return c.json({ error: 'That connector no longer exists' }, 404);
+    platform.auditExternalAction(
+      actor,
+      'connector.update',
+      'connector',
+      id,
+      'succeeded',
+      `Updated ${updated.type} connector "${updated.name}" (enabled=${updated.enabled})`,
+    );
+    return c.json(updated);
+  });
+  app.delete('/api/connectors/:id', (c) => {
+    const id = c.req.param('id');
+    const actor = requireRole(c, 'admin', 'connector.delete', 'connector', id);
+    const deleted = platform.delete(id);
+    if (!deleted) return c.json({ error: 'That connector no longer exists' }, 404);
+    platform.auditExternalAction(
+      actor,
+      'connector.delete',
+      'connector',
+      id,
+      'succeeded',
+      `Deleted connector ${id}`,
+    );
+    return c.body(null, 204);
+  });
   app.post('/api/sync', (c) => {
-    for (const { id } of platform.connectors()) void platform.sync(id);
+    const actor = requireRole(c, 'operator', 'connector.sync.all', 'connector', '*');
+    const connectors = platform.connectors();
+    for (const { id } of connectors) void platform.sync(id);
+    platform.auditExternalAction(
+      actor,
+      'connector.sync.all',
+      'connector',
+      '*',
+      'succeeded',
+      `Triggered sync for ${connectors.length} connector(s)`,
+    );
     return c.body(null, 202);
   });
   app.post('/api/connectors/:id/sync', (c) => {
-    void platform.sync(c.req.param('id'));
+    const id = c.req.param('id');
+    const actor = requireRole(c, 'operator', 'connector.sync', 'connector', id);
+    void platform.sync(id);
+    platform.auditExternalAction(
+      actor,
+      'connector.sync',
+      'connector',
+      id,
+      'succeeded',
+      `Triggered sync for connector ${id}`,
+    );
     return c.body(null, 202);
   });
 

@@ -10,6 +10,9 @@ import { redactText, sha256Hex } from './redact.ts';
 const DEFAULT_KUBECONFIG = join(homedir(), '.kube', 'config');
 const MAX_EVENTS = 20;
 const MAX_LOG_BYTES = 4096;
+const MONITORING_MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
+const MAX_LIST_PAGES = 5;
+const LIST_PAGE_LIMIT = 500;
 const FIELD_MANAGER = 'platform-visualizer';
 const USER_AGENT = 'platform-visualizer/monitoring';
 
@@ -23,11 +26,21 @@ export class KubernetesConflictError extends Error {
   }
 }
 
+export class KubernetesClientError extends Error {
+  readonly status?: number;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = 'KubernetesClientError';
+    this.status = status;
+  }
+}
+
 export interface KubernetesConnection {
   server: string;
   tls: RequestOptions['tls'];
   headers: Record<string, string>;
   name: string;
+  clusterUid?: string;
 }
 
 export interface MutationOptions {
@@ -42,11 +55,14 @@ export interface MutationOptions {
 
 export interface RollbackOptions extends MutationOptions {
   targetRevision?: number;
+  expectedTargetReplicaSetUid?: string;
+  expectedTargetTemplateHash?: string;
 }
 
 export interface RestartOptions extends MutationOptions {}
 
 export interface ScaleOptions extends Partial<MutationOptions> {
+  expectedReplicas?: number;
   signal?: AbortSignal;
 }
 
@@ -62,6 +78,7 @@ export interface VerifyHealthOptions {
   pollIntervalMs?: number;
   signal?: AbortSignal;
   expectedGeneration?: number;
+  expectedUid?: string;
 }
 
 export interface EventFilter {
@@ -125,6 +142,7 @@ export interface RevisionDiff {
   toRevision: number;
   fromReplicaSet: string;
   toReplicaSet: string;
+  targetReplicaSetUid?: string;
   changedAt?: string;
   fieldManager?: string;
   actor?: string;
@@ -136,6 +154,8 @@ export interface WorkloadInspection {
   namespace: string;
   name: string;
   workloadKind: WorkloadKind;
+  clusterUid?: string;
+  clusterKey?: string;
   uid?: string;
   resourceVersion?: string;
   generation?: number;
@@ -146,6 +166,10 @@ export interface WorkloadInspection {
   currentTemplateHash?: string;
   previousTemplateHash?: string;
   badTemplateHashes: string[];
+  currentTemplateIsKnownBad?: boolean;
+  rolledBackByPlatformVisualizer?: boolean;
+  progressingNormally?: boolean;
+  lastOperationId?: string;
   desiredReplicas: number;
   updatedReplicas: number;
   readyReplicas: number;
@@ -154,6 +178,8 @@ export interface WorkloadInspection {
   currentRevision?: number;
   previousRevision?: number;
   previousReplicaSetName?: string;
+  previousReplicaSetUid?: string;
+  targetReplicaSetUid?: string;
   previousRestoredImages?: string[];
   currentRevisionName?: string;
   updateRevisionName?: string;
@@ -200,11 +226,15 @@ export interface NodeConditionSummary {
 
 export interface NodeInspection {
   name: string;
+  clusterUid?: string;
+  clusterKey?: string;
   uid?: string;
   resourceVersion?: string;
   ready: boolean;
   unschedulable: boolean;
   isControlPlane: boolean;
+  cordonedByPlatformVisualizer?: boolean;
+  lastOperationId?: string;
   conditions: NodeConditionSummary[];
   failingConditions: NodeConditionSummary[];
   taints: string[];
@@ -269,6 +299,7 @@ export interface VerifyHealthResult {
 }
 
 export interface KubernetesOperations {
+  getClusterKey?(signal?: AbortSignal): Promise<string>;
   inspectWorkload(namespace: string, name: string, workloadKind: WorkloadKind, signal?: AbortSignal): Promise<WorkloadInspection>;
   collectEvents(namespace: string | undefined, filter?: string | EventFilter, signal?: AbortSignal): Promise<K8sEventSummary[]>;
   collectPodLogs(
@@ -365,6 +396,7 @@ interface K8sContainerSpec {
   image?: string;
   command?: string[];
   args?: string[];
+  ports?: { name?: string; containerPort?: number; hostPort?: number; protocol?: string }[];
   env?: K8sEnvVar[];
   envFrom?: { configMapRef?: { name?: string }; secretRef?: { name?: string } }[];
   resources?: {
@@ -389,6 +421,9 @@ interface K8sPodTemplateSpec {
     initContainers?: K8sContainerSpec[];
     ephemeralContainers?: K8sContainerSpec[];
     volumes?: { name?: string; [key: string]: unknown }[];
+    serviceAccountName?: string;
+    serviceAccount?: string;
+    restartPolicy?: string;
     securityContext?: Record<string, unknown>;
     [key: string]: unknown;
   };
@@ -529,12 +564,38 @@ interface K8sNode {
 
 interface K8sList<T> {
   items: T[];
+  metadata?: {
+    continue?: string;
+    resourceVersion?: string;
+  };
+}
+
+interface K8sNamespace {
+  metadata: K8sMeta;
 }
 
 interface JsonPatchOp {
   op: 'test' | 'add' | 'replace' | 'remove';
   path: string;
   value?: unknown;
+}
+
+export function normalizeClusterServerUrl(server: string): string {
+  const trimmed = server.trim().replace(/\/+$/, '');
+  try {
+    const parsed = new URL(trimmed);
+    const protocol = parsed.protocol.toLowerCase();
+    const host = parsed.hostname.toLowerCase();
+    const port =
+      parsed.port &&
+      !((protocol === 'https:' && parsed.port === '443') || (protocol === 'http:' && parsed.port === '80'))
+        ? `:${parsed.port}`
+        : '';
+    const pathname = parsed.pathname.replace(/\/+$/, '');
+    return `${protocol}//${host}${port}${pathname}`;
+  } catch {
+    return trimmed.toLowerCase();
+  }
 }
 
 function assertExecAllowed(source: string, contextName: string): void {
@@ -556,16 +617,51 @@ function assertExecAllowed(source: string, contextName: string): void {
 export async function connectionFromConnectorConfig(
   config: Config,
   signal?: AbortSignal,
+  mode: 'read' | 'write' = 'read',
 ): Promise<KubernetesConnection> {
+  if (mode === 'write') {
+    const remediationKubeconfig = text(config, 'remediationKubeconfig');
+    const remediationContext = text(config, 'remediationContext');
+    if (remediationKubeconfig) {
+      assertExecAllowed(remediationKubeconfig, remediationContext);
+      try {
+        return await readKubeconfig(
+          remediationKubeconfig,
+          remediationContext,
+          dirname(DEFAULT_KUBECONFIG),
+          signal,
+          { inlineSource: true },
+        );
+      } catch (error) {
+        throw new Error(redactText(messageOf(error)));
+      }
+    }
+    if (process.env.MONITORING_REQUIRE_SEPARATE_KUBECONFIG === 'true') {
+      throw new KubernetesClientError(
+        'MONITORING_REQUIRE_SEPARATE_KUBECONFIG=true requires a dedicated remediationKubeconfig on the Kubernetes connector before executing cluster mutations.',
+      );
+    }
+  }
+
+  const inlineKubeconfig = text(config, 'kubeconfig');
   const path = (text(config, 'path') || DEFAULT_KUBECONFIG).replace(/^~(?=\/)/, homedir());
-  const source = text(config, 'kubeconfig') || (await readFile(path, 'utf8'));
+  const source = inlineKubeconfig || (await readFile(path, 'utf8'));
   const contextName = text(config, 'context');
   assertExecAllowed(source, contextName);
   try {
-    return await readKubeconfig(source, contextName, dirname(path), signal);
+    return await readKubeconfig(source, contextName, dirname(path), signal, {
+      inlineSource: Boolean(inlineKubeconfig),
+    });
   } catch (error) {
     throw new Error(redactText(messageOf(error)));
   }
+}
+
+export async function remediationConnectionFromConnectorConfig(
+  config: Config,
+  signal?: AbortSignal,
+): Promise<KubernetesConnection> {
+  return connectionFromConnectorConfig(config, signal, 'write');
 }
 
 export function parseWorkloadKind(raw: unknown): WorkloadKind | undefined {
@@ -612,15 +708,32 @@ function buildAnnotationOps(
   return ops;
 }
 
+function isOperationalAnnotation(key: string): boolean {
+  return key.startsWith('platform-visualizer/') || key === 'kubectl.kubernetes.io/restartedAt';
+}
+
+function hasPlatformVisualizerCordonAnnotation(annotations: Record<string, string> | undefined): boolean {
+  if (!annotations) return false;
+  return Boolean(
+    annotations['platform-visualizer/cordoned-at'] ||
+      annotations['platform-visualizer/incident-id'] ||
+      annotations['platform-visualizer/operation-id'],
+  );
+}
+
 function wrapK8sError(error: unknown, verb: string, resource: string, apiGroup?: string): never {
   if (error instanceof HttpError) {
     if (error.status === 401) {
-      throw new Error('Kubernetes authentication failed (HTTP 401). Check expired token or client certificate.');
+      throw new KubernetesClientError(
+        'Kubernetes authentication failed (HTTP 401). Check expired token or client certificate.',
+        401,
+      );
     }
     if (error.status === 403) {
       const groupText = apiGroup ? ` in API group "${apiGroup}"` : '';
-      throw new Error(
+      throw new KubernetesClientError(
         `Kubernetes RBAC denied "${verb}" on "${resource}"${groupText} (HTTP 403). Grant the connector ServiceAccount or user "${verb}" permission on "${resource}"${groupText}.`,
+        403,
       );
     }
     if (error.status === 409 || error.status === 422) {
@@ -628,9 +741,15 @@ function wrapK8sError(error: unknown, verb: string, resource: string, apiGroup?:
         `Kubernetes precondition or version conflict on ${resource} (HTTP ${error.status}): ${redactText(error.message)}`,
       );
     }
+    if (error.status >= 400 && error.status < 500) {
+      throw new KubernetesClientError(redactText(error.message), error.status);
+    }
     throw new HttpError(error.status, redactText(error.message));
   }
   if (error instanceof Error) {
+    if (error instanceof KubernetesConflictError || error instanceof KubernetesClientError) {
+      throw error;
+    }
     throw new Error(redactText(error.message));
   }
   throw error;
@@ -696,13 +815,22 @@ function normalizeTemplateForHash(template: K8sPodTemplateSpec | undefined): unk
   const cloned = structuredClone(template);
   if (cloned.metadata?.labels && 'pod-template-hash' in cloned.metadata.labels) {
     delete cloned.metadata.labels['pod-template-hash'];
+    if (Object.keys(cloned.metadata.labels).length === 0) {
+      delete cloned.metadata.labels;
+    }
   }
   if (cloned.metadata?.annotations) {
     for (const key of Object.keys(cloned.metadata.annotations)) {
-      if (key.startsWith('platform-visualizer/')) {
+      if (isOperationalAnnotation(key)) {
         delete cloned.metadata.annotations[key];
       }
     }
+    if (Object.keys(cloned.metadata.annotations).length === 0) {
+      delete cloned.metadata.annotations;
+    }
+  }
+  if (cloned.metadata && Object.keys(cloned.metadata).length === 0) {
+    delete cloned.metadata;
   }
   if (cloned.spec) {
     if (Array.isArray(cloned.spec.containers)) {
@@ -848,6 +976,9 @@ function diffContainerList(
     if (JSON.stringify(prev.args ?? []) !== JSON.stringify(curr.args ?? [])) {
       diffs.push(`${label} "${name}" args changed`);
     }
+    if (JSON.stringify(canonicalValue(prev.ports ?? [])) !== JSON.stringify(canonicalValue(curr.ports ?? []))) {
+      diffs.push(`${label} "${name}" ports changed`);
+    }
     if (
       JSON.stringify(canonicalValue(prev.securityContext ?? {})) !==
       JSON.stringify(canonicalValue(curr.securityContext ?? {}))
@@ -865,11 +996,23 @@ export function diffPodTemplates(
   diffContainerList('Container', previous?.spec?.containers, current?.spec?.containers, diffs);
   diffContainerList('Init container', previous?.spec?.initContainers, current?.spec?.initContainers, diffs);
 
+  const prevSa = previous?.spec?.serviceAccountName ?? previous?.spec?.serviceAccount ?? '';
+  const currSa = current?.spec?.serviceAccountName ?? current?.spec?.serviceAccount ?? '';
+  if (prevSa !== currSa) {
+    diffs.push(`Pod serviceAccountName changed: ${prevSa || 'default'} -> ${currSa || 'default'}`);
+  }
+
+  const prevRestart = previous?.spec?.restartPolicy ?? '';
+  const currRestart = current?.spec?.restartPolicy ?? '';
+  if (prevRestart !== currRestart) {
+    diffs.push(`Pod restartPolicy changed: ${prevRestart || 'Always'} -> ${currRestart || 'Always'}`);
+  }
+
   const prevAnnotations = Object.fromEntries(
-    Object.entries(previous?.metadata?.annotations ?? {}).filter(([k]) => !k.startsWith('platform-visualizer/')),
+    Object.entries(previous?.metadata?.annotations ?? {}).filter(([k]) => !isOperationalAnnotation(k)),
   );
   const currAnnotations = Object.fromEntries(
-    Object.entries(current?.metadata?.annotations ?? {}).filter(([k]) => !k.startsWith('platform-visualizer/')),
+    Object.entries(current?.metadata?.annotations ?? {}).filter(([k]) => !isOperationalAnnotation(k)),
   );
   for (const key of [...new Set([...Object.keys(prevAnnotations), ...Object.keys(currAnnotations)])].sort()) {
     if (prevAnnotations[key] !== currAnnotations[key]) {
@@ -1134,22 +1277,62 @@ function appendPatchQuery(path: string, dryRun?: boolean): string {
 
 export function createKubernetesClient(connection: KubernetesConnection): KubernetesOperations {
   const baseHeaders = { ...connection.headers, 'user-agent': USER_AGENT };
+  let cachedClusterIdentity: { clusterUid?: string; clusterKey: string } | undefined = connection.clusterUid
+    ? { clusterUid: connection.clusterUid, clusterKey: `k8s-cluster:${connection.clusterUid}` }
+    : undefined;
 
   const getJson = <T>(path: string, signal?: AbortSignal) =>
     requestJson<T>(`${connection.server}${path}`, {
       headers: baseHeaders,
       tls: connection.tls,
+      maxBytes: MONITORING_MAX_RESPONSE_BYTES,
       signal,
     });
+
+  const getList = async <T>(path: string, signal?: AbortSignal): Promise<T[]> => {
+    const items: T[] = [];
+    let continueToken: string | undefined;
+    for (let page = 0; page < MAX_LIST_PAGES; page++) {
+      const sep = path.includes('?') ? '&' : '?';
+      const query = new URLSearchParams({ limit: String(LIST_PAGE_LIMIT) });
+      if (continueToken) query.set('continue', continueToken);
+      const response = await getJson<K8sList<T>>(`${path}${sep}${query.toString()}`, signal);
+      if (Array.isArray(response.items)) {
+        items.push(...response.items);
+      }
+      continueToken = response.metadata?.continue;
+      if (!continueToken) break;
+    }
+    return items;
+  };
 
   const patchJson = <T>(path: string, body: unknown, contentType: string, signal?: AbortSignal) =>
     requestJson<T>(`${connection.server}${path}`, {
       method: 'PATCH',
       headers: { ...baseHeaders, 'content-type': contentType },
       tls: connection.tls,
+      maxBytes: MONITORING_MAX_RESPONSE_BYTES,
       body,
       signal,
     });
+
+  const resolveClusterIdentity = async (
+    signal?: AbortSignal,
+  ): Promise<{ clusterUid?: string; clusterKey: string }> => {
+    if (cachedClusterIdentity) return cachedClusterIdentity;
+    try {
+      const kubeSystem = await getJson<K8sNamespace>('/api/v1/namespaces/kube-system', signal);
+      const uid = kubeSystem.metadata?.uid;
+      if (uid) {
+        cachedClusterIdentity = { clusterUid: uid, clusterKey: `k8s-cluster:${uid}` };
+        return cachedClusterIdentity;
+      }
+    } catch {
+      // Cluster identity lookup is best-effort; fall back to normalized API server URL.
+    }
+    cachedClusterIdentity = { clusterKey: `k8s-server:${normalizeClusterServerUrl(connection.server)}` };
+    return cachedClusterIdentity;
+  };
 
   const fetchWorkloadAndHistory = async (
     namespace: string,
@@ -1174,11 +1357,11 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
 
     if (workloadKind === 'Deployment') {
       try {
-        const rsList = await getJson<K8sList<K8sReplicaSet>>(
+        const rsItems = await getList<K8sReplicaSet>(
           `/apis/apps/v1/namespaces/${encodeURIComponent(namespace)}/replicasets`,
           signal,
         );
-        ownedReplicaSets = rsList.items
+        ownedReplicaSets = rsItems
           .filter((rs) => matchesOwnedReplicaSet(rs, workload))
           .sort((a, b) => extractRevision(b.metadata) - extractRevision(a.metadata));
       } catch (error) {
@@ -1186,11 +1369,11 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
       }
     } else {
       try {
-        const crList = await getJson<K8sList<K8sControllerRevision>>(
+        const crItems = await getList<K8sControllerRevision>(
           `/apis/apps/v1/namespaces/${encodeURIComponent(namespace)}/controllerrevisions`,
           signal,
         );
-        ownedControllerRevisions = crList.items
+        ownedControllerRevisions = crItems
           .filter((cr) => matchesOwnedControllerRevision(cr, workload))
           .sort((a, b) => b.revision - a.revision);
       } catch (error) {
@@ -1206,13 +1389,16 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
   };
 
   const client: KubernetesOperations = {
+    async getClusterKey(signal) {
+      const identity = await resolveClusterIdentity(signal);
+      return identity.clusterKey;
+    },
+
     async inspectWorkload(namespace, name, workloadKind, signal) {
-      const { workload, ownedReplicaSets, ownedControllerRevisions } = await fetchWorkloadAndHistory(
-        namespace,
-        name,
-        workloadKind,
-        signal,
-      );
+      const [{ workload, ownedReplicaSets, ownedControllerRevisions }, clusterIdentity] = await Promise.all([
+        fetchWorkloadAndHistory(namespace, name, workloadKind, signal),
+        resolveClusterIdentity(signal),
+      ]);
 
       const matchLabels = workload.spec?.selector?.matchLabels;
       const selectorQuery =
@@ -1224,9 +1410,9 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
             )}`
           : '';
 
-      let podList: K8sList<K8sPod>;
+      let podItems: K8sPod[];
       try {
-        podList = await getJson<K8sList<K8sPod>>(
+        podItems = await getList<K8sPod>(
           `/api/v1/namespaces/${encodeURIComponent(namespace)}/pods${selectorQuery}`,
           signal,
         );
@@ -1237,21 +1423,17 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
       const ownedRsUids = new Set(ownedReplicaSets.map((rs) => rs.metadata.uid).filter((u): u is string => Boolean(u)));
       const currentRs = ownedReplicaSets[0];
 
-      const matchingPods = podList.items.filter((pod) => {
+      const matchingPods = podItems.filter((pod) => {
         if (!matchesLabelSelector(pod.metadata.labels, workload.spec?.selector)) {
           return false;
         }
         const owners = pod.metadata.ownerReferences ?? [];
         if (workloadKind === 'Deployment') {
-          if (ownedRsUids.size > 0) {
-            return owners.some((o) => o.controller === true && o.uid !== undefined && ownedRsUids.has(o.uid));
-          }
-          return true;
+          if (ownedRsUids.size === 0) return false;
+          return owners.some((o) => o.controller === true && o.uid !== undefined && ownedRsUids.has(o.uid));
         }
-        if (workload.metadata.uid) {
-          return owners.some((o) => o.controller === true && o.uid === workload.metadata.uid);
-        }
-        return true;
+        if (!workload.metadata.uid) return false;
+        return owners.some((o) => o.controller === true && o.uid === workload.metadata.uid);
       });
 
       const currentPodOwnerUid = workloadKind === 'Deployment' ? currentRs?.metadata.uid : workload.metadata.uid;
@@ -1262,29 +1444,39 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
 
       const isDaemonSet = workloadKind === 'DaemonSet';
       const desiredReplicas = isDaemonSet
-        ? (workload.status?.desiredNumberScheduled ?? activePods.length)
+        ? (workload.status?.desiredNumberScheduled ?? 0)
         : (workload.spec?.replicas ?? workload.status?.replicas ?? 0);
       const updatedReplicas = isDaemonSet
-        ? (workload.status?.updatedNumberScheduled ?? activePods.length)
-        : (workload.status?.updatedReplicas ?? workload.status?.replicas ?? activePods.length);
+        ? (workload.status?.updatedNumberScheduled ?? 0)
+        : (workload.status?.updatedReplicas ?? 0);
       const readyReplicas = isDaemonSet
-        ? (workload.status?.numberReady ?? activePods.filter((p) => p.ready).length)
-        : (workload.status?.readyReplicas ?? activePods.filter((p) => p.ready).length);
+        ? (workload.status?.numberReady ?? 0)
+        : (workload.status?.readyReplicas ?? 0);
       const availableReplicas = isDaemonSet
-        ? (workload.status?.numberAvailable ?? readyReplicas)
-        : (workload.status?.availableReplicas ?? readyReplicas);
+        ? (workload.status?.numberAvailable ?? 0)
+        : (workload.status?.availableReplicas ?? 0);
       const unavailableReplicas = isDaemonSet
-        ? (workload.status?.numberUnavailable ?? Math.max(0, desiredReplicas - readyReplicas))
-        : (workload.status?.unavailableReplicas ?? Math.max(0, desiredReplicas - readyReplicas));
+        ? (workload.status?.numberUnavailable ?? Math.max(0, desiredReplicas - availableReplicas))
+        : (workload.status?.unavailableReplicas ?? Math.max(0, desiredReplicas - availableReplicas));
 
+      const progressingCond = workload.status?.conditions?.find((c) => c.type === 'Progressing');
       const progressDeadlineExceeded =
         workload.status?.conditions?.some(
           (c) => c.type === 'Progressing' && c.status === 'False' && c.reason === 'ProgressDeadlineExceeded',
         ) === true;
 
+      const progressingNormally =
+        workloadKind === 'Deployment' &&
+        desiredReplicas > 0 &&
+        progressingCond?.status === 'True' &&
+        progressingCond.reason !== 'ProgressDeadlineExceeded' &&
+        (updatedReplicas < desiredReplicas || availableReplicas < desiredReplicas) &&
+        failingReasons.length === 0;
+
       const badTemplateHashes = extractBadTemplateHashes(workload.metadata);
       const badHashSet = new Set(badTemplateHashes);
       const currentTemplateHash = computeNormalizedTemplateHash(workload.spec?.template ?? currentRs?.spec?.template);
+      const currentTemplateIsKnownBad = badHashSet.has(currentTemplateHash);
 
       const replicaSets: ReplicaSetSummary[] = ownedReplicaSets.map((rs) => {
         const mgr = extractFieldManager(rs.metadata);
@@ -1319,16 +1511,16 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
       let currentRevision: number | undefined;
       let previousRevision: number | undefined;
       let previousReplicaSetName: string | undefined;
+      let previousReplicaSetUid: string | undefined;
       let previousTemplateHash: string | undefined;
       let previousRestoredImages: string[] | undefined;
       let revisionDiff: RevisionDiff | undefined;
 
-      const progressingCond = workload.status?.conditions?.find((c) => c.type === 'Progressing');
-      let rolloutAt: string | undefined =
-        progressingCond?.lastUpdateTime ??
-        progressingCond?.lastTransitionTime ??
-        currentRs?.metadata.creationTimestamp ??
-        ownedControllerRevisions[0]?.metadata.creationTimestamp;
+      // Derive rolloutAt STRICTLY from active ReplicaSet / ControllerRevision creationTimestamp (never Progressing condition updates).
+      const rolloutAt: string | undefined =
+        workloadKind === 'Deployment'
+          ? currentRs?.metadata.creationTimestamp
+          : ownedControllerRevisions[0]?.metadata.creationTimestamp;
 
       if (workloadKind === 'Deployment') {
         currentRevision =
@@ -1348,6 +1540,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         if (previousRs) {
           previousRevision = extractRevision(previousRs.metadata);
           previousReplicaSetName = previousRs.metadata.name;
+          previousReplicaSetUid = previousRs.metadata.uid;
           previousTemplateHash = computeNormalizedTemplateHash(previousRs.spec?.template);
           previousRestoredImages = (previousRs.spec?.template?.spec?.containers ?? [])
             .map((c) => c.image)
@@ -1358,7 +1551,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
           const changes = diffPodTemplates(previousRs.spec?.template, currentTemplate);
           const currentRsMgr = extractFieldManager(currentRs.metadata);
           const fieldManager = deploymentMgr.fieldManager ?? currentRsMgr.fieldManager;
-          const changedAt = rolloutAt ?? currentRs.metadata.creationTimestamp ?? deploymentMgr.managedAt ?? currentRsMgr.managedAt;
+          const changedAt = rolloutAt ?? deploymentMgr.managedAt ?? currentRsMgr.managedAt;
           const rawCause =
             workload.metadata.annotations?.['kubernetes.io/change-cause'] ??
             currentRs.metadata.annotations?.['kubernetes.io/change-cause'];
@@ -1368,6 +1561,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
             toRevision: currentRevision,
             fromReplicaSet: previousRs.metadata.name,
             toReplicaSet: currentRs.metadata.name,
+            ...(previousRs.metadata.uid ? { targetReplicaSetUid: previousRs.metadata.uid } : {}),
             ...(changedAt ? { changedAt } : {}),
             ...(fieldManager ? { fieldManager, actor: fieldManager } : {}),
             ...(changeCause ? { changeCause } : {}),
@@ -1383,6 +1577,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         if (prevCr) {
           previousRevision = prevCr.revision;
           previousReplicaSetName = prevCr.metadata.name;
+          previousReplicaSetUid = prevCr.metadata.uid;
           previousTemplateHash = computeNormalizedTemplateHash(prevCr.data?.spec?.template);
           const changes = diffPodTemplates(prevCr.data?.spec?.template, currCr.data?.spec?.template ?? workload.spec?.template);
           revisionDiff = {
@@ -1390,12 +1585,21 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
             toRevision: currCr.revision,
             fromReplicaSet: prevCr.metadata.name,
             toReplicaSet: currCr.metadata.name,
+            ...(prevCr.metadata.uid ? { targetReplicaSetUid: prevCr.metadata.uid } : {}),
             ...(rolloutAt ? { changedAt: rolloutAt } : {}),
             ...(deploymentMgr.fieldManager ? { fieldManager: deploymentMgr.fieldManager, actor: deploymentMgr.fieldManager } : {}),
             changes,
           };
         }
       }
+
+      const rolledBackGoodHash = workload.metadata.annotations?.['platform-visualizer/rolled-back-good-template-hash'];
+      const rolledBackToRev = workload.metadata.annotations?.['platform-visualizer/rolled-back-to-revision'];
+      const rolledBackByPlatformVisualizer =
+        (Boolean(rolledBackGoodHash) && rolledBackGoodHash === currentTemplateHash) ||
+        (Boolean(rolledBackToRev) && currentRevision !== undefined && rolledBackToRev === String(currentRevision));
+
+      const lastOperationId = workload.metadata.annotations?.['platform-visualizer/operation-id'];
 
       const images = [
         ...new Set(
@@ -1415,6 +1619,8 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         namespace,
         name,
         workloadKind,
+        ...(clusterIdentity.clusterUid ? { clusterUid: clusterIdentity.clusterUid } : {}),
+        clusterKey: clusterIdentity.clusterKey,
         ...(workload.metadata.uid ? { uid: workload.metadata.uid } : {}),
         ...(workload.metadata.resourceVersion ? { resourceVersion: workload.metadata.resourceVersion } : {}),
         ...(workload.metadata.generation !== undefined ? { generation: workload.metadata.generation } : {}),
@@ -1427,6 +1633,10 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         currentTemplateHash,
         ...(previousTemplateHash ? { previousTemplateHash } : {}),
         badTemplateHashes,
+        currentTemplateIsKnownBad,
+        rolledBackByPlatformVisualizer,
+        progressingNormally,
+        ...(lastOperationId ? { lastOperationId } : {}),
         desiredReplicas,
         updatedReplicas,
         readyReplicas,
@@ -1435,6 +1645,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         ...(currentRevision !== undefined ? { currentRevision } : {}),
         ...(previousRevision !== undefined ? { previousRevision } : {}),
         ...(previousReplicaSetName ? { previousReplicaSetName } : {}),
+        ...(previousReplicaSetUid ? { previousReplicaSetUid, targetReplicaSetUid: previousReplicaSetUid } : {}),
         ...(previousRestoredImages ? { previousRestoredImages } : {}),
         ...(workload.status?.currentRevision ? { currentRevisionName: workload.status.currentRevision } : {}),
         ...(workload.status?.updateRevision ? { updateRevisionName: workload.status.updateRevision } : {}),
@@ -1471,23 +1682,25 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         ? `${basePath}?fieldSelector=${encodeURIComponent(`involvedObject.name=${singleName}`)}`
         : basePath;
 
-      let list: K8sList<K8sEvent>;
+      let items: K8sEvent[];
       try {
-        list = await getJson<K8sList<K8sEvent>>(path, signal);
+        items = await getList<K8sEvent>(path, signal);
       } catch (error) {
         wrapK8sError(error, 'list', 'events');
       }
 
       const hasFilter = exactNames.size > 0 || involvedUids.size > 0;
       const filtered = hasFilter
-        ? list.items.filter((event) => {
+        ? items.filter((event) => {
             const targetUid = event.involvedObject?.uid;
             const targetName = event.involvedObject?.name ?? '';
-            if (targetUid && involvedUids.has(targetUid)) return true;
+            if (targetUid && involvedUids.size > 0) {
+              return involvedUids.has(targetUid);
+            }
             if (exactNames.has(targetName)) return true;
             return false;
           })
-        : list.items;
+        : items;
 
       const withTimestamp: K8sEventSummary[] = filtered.map((event) => ({
         type: event.type ?? 'Normal',
@@ -1516,6 +1729,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
             {
               headers: { ...baseHeaders, accept: 'text/plain' },
               tls: connection.tls,
+              maxBytes: MONITORING_MAX_RESPONSE_BYTES,
               signal,
             },
           );
@@ -1556,6 +1770,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
     },
 
     async inspectNode(nodeName, signal) {
+      const clusterIdentity = await resolveClusterIdentity(signal);
       let node: K8sNode;
       try {
         node = await getJson<K8sNode>(`/api/v1/nodes/${encodeURIComponent(nodeName)}`, signal);
@@ -1563,9 +1778,9 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         wrapK8sError(error, 'get', 'nodes');
       }
 
-      let podList: K8sList<K8sPod>;
+      let podItems: K8sPod[];
       try {
-        podList = await getJson<K8sList<K8sPod>>(
+        podItems = await getList<K8sPod>(
           `/api/v1/pods?fieldSelector=${encodeURIComponent(`spec.nodeName=${nodeName}`)}`,
           signal,
         );
@@ -1586,8 +1801,10 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
       const failingConditions = conditions.filter((c) => (c.type === 'Ready' ? c.status !== 'True' : c.status === 'True'));
       const unschedulable = node.spec?.unschedulable === true;
       const isControlPlane = isControlPlaneNode(node);
+      const cordonedByPlatformVisualizer = hasPlatformVisualizerCordonAnnotation(node.metadata.annotations);
+      const lastOperationId = node.metadata.annotations?.['platform-visualizer/operation-id'];
       const taints = (node.spec?.taints ?? []).map((t) => `${t.key}${t.value ? `=${t.value}` : ''}:${t.effect}`);
-      const pods = podList.items.map((p) => {
+      const pods = podItems.map((p) => {
         const inspected = inspectPod(p);
         return {
           name: inspected.name,
@@ -1605,11 +1822,15 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
 
       return {
         name: nodeName,
+        ...(clusterIdentity.clusterUid ? { clusterUid: clusterIdentity.clusterUid } : {}),
+        clusterKey: clusterIdentity.clusterKey,
         ...(node.metadata.uid ? { uid: node.metadata.uid } : {}),
         ...(node.metadata.resourceVersion ? { resourceVersion: node.metadata.resourceVersion } : {}),
         ready,
         unschedulable,
         isControlPlane,
+        cordonedByPlatformVisualizer,
+        ...(lastOperationId ? { lastOperationId } : {}),
         conditions,
         failingConditions,
         taints,
@@ -1654,13 +1875,15 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
       let targetRs: K8sReplicaSet | undefined;
       if (options.targetRevision !== undefined) {
         targetRs = ownedReplicaSets.find((rs) => extractRevision(rs.metadata) === options.targetRevision);
-        if (targetRs?.spec?.template) {
-          const targetHash = computeNormalizedTemplateHash(targetRs.spec.template);
-          if (targetHash === currentTemplateHash || existingBadHashes.has(targetHash)) {
-            throw new Error(
-              `Refusing to roll back Deployment ${namespace}/${name} to revision ${options.targetRevision}: target template matches the current or previously rolled-back broken revision (anti-oscillation protection).`,
+        if (!targetRs?.spec?.template) {
+          if (options.expectedTargetReplicaSetUid || options.expectedTargetTemplateHash) {
+            throw new KubernetesConflictError(
+              `Target ReplicaSet for revision ${options.targetRevision} on Deployment ${namespace}/${name} is no longer available.`,
             );
           }
+          throw new KubernetesClientError(
+            `No owned ReplicaSet revision ${options.targetRevision} is available to roll back Deployment ${namespace}/${name}.`,
+          );
         }
       } else {
         targetRs = ownedReplicaSets.find((rs) => {
@@ -1672,13 +1895,37 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
       }
 
       if (!targetRs?.spec?.template) {
-        throw new Error(
+        throw new KubernetesClientError(
           `No safe previous ReplicaSet revision is available to roll back Deployment ${namespace}/${name}.`,
         );
       }
 
       const targetRev = extractRevision(targetRs.metadata);
       const targetTemplateHash = computeNormalizedTemplateHash(targetRs.spec.template);
+
+      // Verify immutable target ReplicaSet identity & template hash BEFORE building JSON Patch!
+      if (options.expectedTargetReplicaSetUid && targetRs.metadata.uid !== options.expectedTargetReplicaSetUid) {
+        throw new KubernetesConflictError(
+          `Target ReplicaSet UID drifted for Deployment ${namespace}/${name} (expected ${options.expectedTargetReplicaSetUid}, found ${targetRs.metadata.uid ?? 'none'}).`,
+        );
+      }
+      if (options.targetRevision !== undefined && targetRev !== options.targetRevision) {
+        throw new KubernetesConflictError(
+          `Target ReplicaSet revision drifted for Deployment ${namespace}/${name} (expected ${options.targetRevision}, found ${targetRev}).`,
+        );
+      }
+      if (options.expectedTargetTemplateHash && targetTemplateHash !== options.expectedTargetTemplateHash) {
+        throw new KubernetesConflictError(
+          `Target ReplicaSet "${targetRs.metadata.name}" template hash drifted on Deployment ${namespace}/${name} (expected ${options.expectedTargetTemplateHash}, found ${targetTemplateHash}); refusing to apply tampered template.`,
+        );
+      }
+
+      if (targetRev === currentRevision || targetTemplateHash === currentTemplateHash || existingBadHashes.has(targetTemplateHash)) {
+        throw new KubernetesClientError(
+          `Refusing to roll back Deployment ${namespace}/${name} to revision ${targetRev}: target template matches the current or previously rolled-back broken revision (anti-oscillation protection).`,
+        );
+      }
+
       const restoredTemplate = stripPodTemplateHash(targetRs.spec.template);
       const combinedBadHashes = [...new Set([...existingBadHashes, currentTemplateHash])].join(',');
 
@@ -1695,6 +1942,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
           'platform-visualizer/rolled-back-from-revision': String(currentRevision),
           'platform-visualizer/rolled-back-to-revision': String(targetRev),
           'platform-visualizer/rolled-back-bad-template-hash': combinedBadHashes,
+          'platform-visualizer/rolled-back-good-template-hash': targetTemplateHash,
           'platform-visualizer/operation-id': options.operationId,
           'platform-visualizer/incident-id': options.incidentId,
           'platform-visualizer/approved-by': options.actor,
@@ -1742,7 +1990,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         (workloadKind === 'StatefulSet' || workloadKind === 'DaemonSet') &&
         workload.spec?.updateStrategy?.type === 'OnDelete'
       ) {
-        throw new Error(
+        throw new KubernetesClientError(
           `Cannot trigger rolling restart on ${workloadKind} ${namespace}/${name}: updateStrategy.type is OnDelete, so patching the pod template annotation will not restart existing pods.`,
         );
       }
@@ -1819,10 +2067,10 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
 
     async scaleWorkload(namespace, name, workloadKind, replicas, options) {
       if (workloadKind === 'DaemonSet') {
-        throw new Error(`DaemonSet ${namespace}/${name} cannot be scaled by replica count.`);
+        throw new KubernetesClientError(`DaemonSet ${namespace}/${name} cannot be scaled by replica count.`);
       }
       if (!Number.isInteger(replicas) || replicas < 1 || replicas > 1000) {
-        throw new Error(`Invalid replica count ${String(replicas)}: must be an integer between 1 and 1000.`);
+        throw new KubernetesClientError(`Invalid replica count ${String(replicas)}: must be an integer between 1 and 1000.`);
       }
 
       const plural = workloadResourcePlural(workloadKind);
@@ -1849,47 +2097,80 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
       }
 
       const currentReplicas = current.spec?.replicas ?? 0;
+      if (options?.expectedReplicas !== undefined && options.expectedReplicas !== currentReplicas) {
+        throw new KubernetesConflictError(
+          `${workloadKind} ${namespace}/${name} replica count drifted (expected ${options.expectedReplicas}, found ${currentReplicas}).`,
+        );
+      }
       if (replicas <= currentReplicas) {
-        throw new Error(
+        throw new KubernetesClientError(
           `Refusing to scale ${workloadKind} ${namespace}/${name} from ${currentReplicas} to ${replicas}: scaling down is not allowed by automated remediation.`,
         );
       }
 
-      // Best-effort HPA check to avoid fighting an active HorizontalPodAutoscaler.
+      // Fail-closed HPA check: only HTTP 404 (API not installed) is treated as no HPA.
       try {
-        const hpaList = await getJson<K8sList<K8sHorizontalPodAutoscaler>>(
+        const hpaItems = await getList<K8sHorizontalPodAutoscaler>(
           `/apis/autoscaling/v2/namespaces/${encodeURIComponent(namespace)}/horizontalpodautoscalers`,
           options?.signal,
         );
-        const matchingHpa = hpaList.items.find(
+        const matchingHpa = hpaItems.find(
           (hpa) => hpa.spec?.scaleTargetRef?.kind === workloadKind && hpa.spec?.scaleTargetRef?.name === name,
         );
         if (matchingHpa) {
-          throw new Error(
+          throw new KubernetesClientError(
             `Refusing to scale ${workloadKind} ${namespace}/${name}: workload is managed by HorizontalPodAutoscaler "${matchingHpa.metadata.name}".`,
           );
         }
       } catch (error) {
-        if (error instanceof HttpError && (error.status === 403 || error.status === 404)) {
-          // Best-effort: continue if HPA read permission or autoscaling/v2 API is unavailable.
-        } else if (error instanceof HttpError && error.status === 401) {
-          wrapK8sError(error, 'list', 'horizontalpodautoscalers', 'autoscaling');
-        } else if (error instanceof Error && error.message.includes('HorizontalPodAutoscaler')) {
+        if (error instanceof HttpError && error.status === 404) {
+          // autoscaling/v2 API is not installed on this cluster -> treat as no HPA.
+        } else if (error instanceof KubernetesClientError) {
           throw error;
+        } else {
+          throw new KubernetesClientError(
+            `Cannot verify HPA ownership for ${workloadKind} ${namespace}/${name}; refusing to scale (${redactText(messageOf(error))}).`,
+            error instanceof HttpError ? error.status : undefined,
+          );
         }
       }
 
-      const patchOps: JsonPatchOp[] = [{ op: 'replace', path: '/spec/replicas', value: replicas }];
+      const expectedUid = options?.expectedUid ?? current.metadata.uid;
+      const expectedRv = options?.expectedResourceVersion ?? current.metadata.resourceVersion;
+      const patchOps: JsonPatchOp[] = [];
+      if (expectedUid) {
+        patchOps.push({ op: 'test', path: '/metadata/uid', value: expectedUid });
+      }
+      if (expectedRv) {
+        patchOps.push({ op: 'test', path: '/metadata/resourceVersion', value: expectedRv });
+      }
+      if (current.spec?.replicas !== undefined) {
+        patchOps.push({ op: 'test', path: '/spec/replicas', value: currentReplicas });
+        patchOps.push({ op: 'replace', path: '/spec/replicas', value: replicas });
+      } else {
+        if (!current.spec) {
+          patchOps.push({ op: 'add', path: '/spec', value: {} });
+        }
+        patchOps.push({ op: 'add', path: '/spec/replicas', value: replicas });
+      }
+      const auditAnnotations: Record<string, string> = {};
+      if (options?.operationId) auditAnnotations['platform-visualizer/operation-id'] = options.operationId;
+      if (options?.incidentId) auditAnnotations['platform-visualizer/incident-id'] = options.incidentId;
+      if (options?.actor) auditAnnotations['platform-visualizer/approved-by'] = options.actor;
+      if (Object.keys(auditAnnotations).length > 0) {
+        patchOps.push(...buildAnnotationOps(current.metadata.annotations, auditAnnotations));
+      }
+
       let patched: K8sWorkloadResource;
       try {
         patched = await patchJson<K8sWorkloadResource>(
-          appendPatchQuery(`${workloadPath(namespace, name, workloadKind)}/scale`, options?.dryRun),
+          appendPatchQuery(workloadPath(namespace, name, workloadKind), options?.dryRun),
           patchOps,
           'application/json-patch+json',
           options?.signal,
         );
       } catch (error) {
-        wrapK8sError(error, 'patch', `${plural}/scale`, 'apps');
+        wrapK8sError(error, 'patch', plural, 'apps');
       }
 
       return {
@@ -1912,7 +2193,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
       }
 
       if (isControlPlaneNode(node) && !options.allowControlPlane) {
-        throw new Error(
+        throw new KubernetesClientError(
           `Refusing to cordon control-plane node "${nodeName}": cordoning control-plane nodes is disabled by default.`,
         );
       }
@@ -1927,8 +2208,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
 
       let allNodes: K8sNode[];
       try {
-        const nodeList = await getJson<K8sList<K8sNode>>('/api/v1/nodes', options.signal);
-        allNodes = nodeList.items;
+        allNodes = await getList<K8sNode>('/api/v1/nodes', options.signal);
       } catch (error) {
         wrapK8sError(error, 'list', 'nodes');
       }
@@ -1937,7 +2217,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         (n) => n.metadata.name !== nodeName && isNodeReady(n) && n.spec?.unschedulable !== true,
       );
       if (otherReadySchedulable.length < 1) {
-        throw new Error(
+        throw new KubernetesClientError(
           `Refusing to cordon node "${nodeName}": at least one other Ready, schedulable node must remain in the cluster.`,
         );
       }
@@ -1947,7 +2227,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
       const projectedPercent = ((alreadyCordonedCount + 1) / totalNodes) * 100;
       const maxPercent = options.maxCordonedNodePercent ?? 25;
       if (projectedPercent > maxPercent) {
-        throw new Error(
+        throw new KubernetesClientError(
           `Refusing to cordon node "${nodeName}": cordoning would make ${alreadyCordonedCount + 1}/${totalNodes} (${Math.round(projectedPercent)}%) nodes unschedulable, exceeding maxCordonedNodePercent (${maxPercent}%).`,
         );
       }
@@ -1967,6 +2247,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
       patchOps.push({ op: 'add', path: '/spec/unschedulable', value: true });
       patchOps.push(
         ...buildAnnotationOps(node.metadata.annotations, {
+          'platform-visualizer/cordoned-at': new Date().toISOString(),
           'platform-visualizer/operation-id': options.operationId,
           'platform-visualizer/incident-id': options.incidentId,
           'platform-visualizer/approved-by': options.actor,
@@ -2005,6 +2286,12 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
           alreadySchedulable: true,
           summary: `Node ${nodeName} is already schedulable`,
         };
+      }
+
+      if (!hasPlatformVisualizerCordonAnnotation(node.metadata.annotations)) {
+        throw new KubernetesClientError(
+          `Refusing to uncordon node "${nodeName}": node was not cordoned by Platform Visualizer (missing platform-visualizer ownership annotation; preserving manual maintenance cordon).`,
+        );
       }
 
       const expectedUid = options.expectedUid ?? node.metadata.uid;
@@ -2049,6 +2336,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
       const deadline = Date.now() + Math.max(0, timeoutMs);
 
       let lastInspected: WorkloadInspection | undefined;
+      let uidMismatchReason: string | undefined;
       while (true) {
         if (options.signal?.aborted) {
           throw new Error('Health verification cancelled');
@@ -2056,16 +2344,29 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         const inspected = await client.inspectWorkload(namespace, name, workloadKind, options.signal);
         lastInspected = inspected;
 
-        const targetGen = options.expectedGeneration ?? inspected.generation;
+        if (options.expectedUid && inspected.uid && inspected.uid !== options.expectedUid) {
+          uidMismatchReason = `workload UID changed (expected ${options.expectedUid}, found ${inspected.uid})`;
+          break;
+        }
+
+        const requiredGeneration = Math.max(options.expectedGeneration ?? 0, inspected.generation ?? 0);
         const generationOk =
-          targetGen === undefined ||
-          (inspected.observedGeneration !== undefined && inspected.observedGeneration >= targetGen);
+          typeof inspected.observedGeneration === 'number' &&
+          inspected.observedGeneration >= requiredGeneration;
+
+        const currentRevisionPods = inspected.pods.filter(
+          (p) => p.isCurrentRevision === true && !p.terminating,
+        );
+        const hasReadyCurrentPod =
+          inspected.desiredReplicas === 0 ||
+          currentRevisionPods.some((p) => p.ready && p.phase === 'Running');
 
         let healthy = false;
         switch (workloadKind) {
           case 'Deployment':
             healthy =
               generationOk &&
+              hasReadyCurrentPod &&
               inspected.desiredReplicas > 0 &&
               inspected.updatedReplicas === inspected.desiredReplicas &&
               inspected.availableReplicas === inspected.desiredReplicas &&
@@ -2077,6 +2378,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
           case 'StatefulSet':
             healthy =
               generationOk &&
+              hasReadyCurrentPod &&
               inspected.desiredReplicas > 0 &&
               inspected.updatedReplicas === inspected.desiredReplicas &&
               inspected.readyReplicas === inspected.desiredReplicas &&
@@ -2088,6 +2390,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
           case 'DaemonSet':
             healthy =
               generationOk &&
+              hasReadyCurrentPod &&
               inspected.desiredReplicas > 0 &&
               inspected.updatedReplicas === inspected.desiredReplicas &&
               inspected.availableReplicas === inspected.desiredReplicas &&
@@ -2121,20 +2424,29 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
 
       const inspected = lastInspected!;
       const reasons = [...inspected.failingReasons];
+      if (uidMismatchReason) {
+        reasons.push(uidMismatchReason);
+      }
       if (inspected.progressDeadlineExceeded && !reasons.includes('ProgressDeadlineExceeded')) {
         reasons.push('ProgressDeadlineExceeded');
       }
-      const targetGen = options.expectedGeneration ?? inspected.generation;
+      const requiredGeneration = Math.max(options.expectedGeneration ?? 0, inspected.generation ?? 0);
       if (
-        targetGen !== undefined &&
-        (inspected.observedGeneration === undefined || inspected.observedGeneration < targetGen)
+        typeof inspected.observedGeneration !== 'number' ||
+        inspected.observedGeneration < requiredGeneration
       ) {
-        reasons.push(`observedGeneration ${inspected.observedGeneration ?? 0} < ${targetGen}`);
+        reasons.push(`observedGeneration ${inspected.observedGeneration ?? 0} < ${requiredGeneration}`);
+      }
+      const currentRevisionPods = inspected.pods.filter(
+        (p) => p.isCurrentRevision === true && !p.terminating,
+      );
+      if (inspected.desiredReplicas > 0 && !currentRevisionPods.some((p) => p.ready && p.phase === 'Running')) {
+        reasons.push('no ready current-revision pods observed');
       }
       const reasonSuffix = reasons.length > 0 ? `: ${reasons.join(', ')}` : '';
       return {
         healthy: false,
-        timedOut: true,
+        timedOut: !uidMismatchReason,
         ...(inspected.observedGeneration !== undefined ? { observedGeneration: inspected.observedGeneration } : {}),
         ...(inspected.generation !== undefined ? { generation: inspected.generation } : {}),
         readyReplicas: inspected.readyReplicas,
