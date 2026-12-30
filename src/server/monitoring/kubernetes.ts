@@ -59,6 +59,7 @@ export interface MutationOptions {
   actor: string;
   dryRun?: boolean;
   signal?: AbortSignal;
+  beforeDispatch?: () => void;
 }
 
 export interface RollbackOptions extends MutationOptions {
@@ -312,6 +313,7 @@ export interface VerifyHealthResult {
 }
 
 export interface KubernetesOperations {
+  readonly supportsBeforeDispatchHook?: boolean;
   getClusterKey?(signal?: AbortSignal): Promise<string>;
   getClusterIdentity?(
     signal?: AbortSignal,
@@ -1487,6 +1489,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
   };
 
   const client: KubernetesOperations = {
+    supportsBeforeDispatchHook: true,
     async getClusterKey(signal) {
       const identity = await resolveClusterIdentity(signal);
       return identity.clusterKey;
@@ -2086,6 +2089,8 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         }),
       );
 
+      options.beforeDispatch?.();
+
       let patched: K8sWorkloadResource;
       try {
         patched = await patchJson<K8sWorkloadResource>(
@@ -2187,6 +2192,8 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
           'platform-visualizer/approved-by': options.actor,
         }),
       );
+
+      options.beforeDispatch?.();
 
       let patched: K8sWorkloadResource;
       try {
@@ -2318,6 +2325,8 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         patchOps.push(...buildAnnotationOps(current.metadata.annotations, auditAnnotations));
       }
 
+      options?.beforeDispatch?.();
+
       let patched: K8sWorkloadResource;
       try {
         patched = await patchJson<K8sWorkloadResource>(
@@ -2430,6 +2439,8 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
           }),
         );
 
+        options.beforeDispatch?.();
+
         try {
           await patchJson(
             appendPatchQuery(`/api/v1/nodes/${encodeURIComponent(nodeName)}`, options.dryRun),
@@ -2526,6 +2537,8 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
             'platform-visualizer/approved-by': options.actor,
           }),
         );
+
+        options.beforeDispatch?.();
 
         try {
           await patchJson(

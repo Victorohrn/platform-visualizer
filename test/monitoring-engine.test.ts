@@ -2154,3 +2154,321 @@ test('K8s event secrets are redacted before SQLite persistence and event free-te
   assert.equal(sentEvent.count, 7);
   assert.equal('message' in sentEvent, false, 'redactedEvents must omit message field completely');
 });
+
+test('Unit 5 / Fable P0-1: k8s_cordon_node on NotReady node ends remediated_unverified (restored=false), cordon on node becoming Ready resolves, and k8s_uncordon_node resolves immediately', async () => {
+  enableRemediation({ maxCordonedNodePercent: 50 });
+  makeAutonomousPlaybooks();
+
+  // 1. Cordon a NotReady node that stays NotReady after cordon -> MUST be remediated_unverified (NOT resolved!)
+  currentSnapshot = {
+    entities: [
+      { id: 'cluster', kind: 'cluster', name: 'prod-k8s', status: 'up', attributes: { 'API server': 'https://k8s.prod:6443' } },
+      { id: 'node:worker-notready', kind: 'server', name: 'worker-notready', status: 'down' },
+    ],
+    links: [{ from: 'cluster', to: 'node:worker-notready', relation: 'runs_on' }],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+
+  let nodeReady = false;
+  let nodeUnschedulable = false;
+  let nodePvCordoned = false;
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async inspectNode(nodeName) {
+      k8sCalls.push(`inspectNode:${nodeName}`);
+      return {
+        name: nodeName,
+        clusterKey: 'api:https://k8s.prod:6443',
+        uid: `uid-${nodeName}`,
+        resourceVersion: '10',
+        ready: nodeReady,
+        unschedulable: nodeUnschedulable,
+        isControlPlane: false,
+        cordonedByPlatformVisualizer: nodePvCordoned,
+        conditions: [{ type: 'Ready', status: nodeReady ? 'True' : 'False' }],
+        failingConditions: nodeReady ? [] : [{ type: 'Ready', status: 'False' }],
+        taints: [],
+        capacity: {},
+        allocatable: {},
+        pods: [],
+        summary: `Node ${nodeName}: ${nodeReady ? 'Ready' : 'NotReady'}`,
+      };
+    },
+    async cordonNode(nodeName, opts) {
+      opts.beforeDispatch?.();
+      nodeUnschedulable = true;
+      nodePvCordoned = true;
+      k8sCalls.push(`cordonNode:${nodeName}`);
+      return { nodeName, alreadyCordoned: false, summary: `Cordoned ${nodeName}` };
+    },
+    async uncordonNode(nodeName, opts) {
+      opts.beforeDispatch?.();
+      nodeUnschedulable = false;
+      nodePvCordoned = false;
+      k8sCalls.push(`uncordonNode:${nodeName}`);
+      return { nodeName, alreadySchedulable: false, summary: `Uncordoned ${nodeName}` };
+    },
+  };
+
+  const nodeEntity = platform.topology().entities.find((e) => e.name === 'worker-notready')!;
+  const cordonStillDown = await platform.triggerTroubleshooting({ entityId: nodeEntity.id, mode: 'autonomous' });
+  assert.equal(cordonStillDown.status, 'remediated_unverified', 'cordoning a NotReady node must NOT mark incident resolved');
+  assert.equal(cordonStillDown.restored, false);
+  assert.equal(cordonStillDown.plannedRemediations[0]!.status, 'executed');
+  await platform.resolveIncident(cordonStillDown.id);
+
+  // 2. Cordon a NotReady node that becomes Ready before post-cordon re-inspection -> resolves (restored=true)
+  nodeReady = false;
+  nodeUnschedulable = false;
+  nodePvCordoned = false;
+  k8sOps = {
+    ...k8sOps,
+    async cordonNode(nodeName, opts) {
+      opts.beforeDispatch?.();
+      nodeUnschedulable = true;
+      nodePvCordoned = true;
+      nodeReady = true; // node becomes Ready by the time post-cordon re-inspection runs
+      k8sCalls.push(`cordonNode:${nodeName}`);
+      return { nodeName, alreadyCordoned: false, summary: `Cordoned ${nodeName}` };
+    },
+  };
+  const cordonThenReady = await platform.triggerTroubleshooting({ entityId: nodeEntity.id, mode: 'autonomous' });
+  assert.equal(cordonThenReady.status, 'resolved');
+  assert.equal(cordonThenReady.restored, true);
+  assert.ok(cordonThenReady.recoveredAt);
+
+  // 3. Uncordon a Ready, PV-cordoned node -> resolves immediately (restored=true)
+  nodeReady = true;
+  nodeUnschedulable = true;
+  nodePvCordoned = true;
+  const uncordonPb = platform.createPlaybook({
+    name: 'Uncordon Node',
+    description: 'Uncordon recovered node',
+    instructions: '',
+    enabled: true,
+    mode: 'autonomous',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['server'], triggerStatus: ['down'] },
+    steps: [
+      { id: 's1', action: 'k8s_inspect_node', title: 'Inspect node', continueOnError: true },
+      { id: 's2', action: 'k8s_uncordon_node', title: 'Uncordon node', continueOnError: true },
+    ],
+  });
+  const uncordonedInc = await platform.triggerTroubleshooting({
+    entityId: nodeEntity.id,
+    playbookId: uncordonPb.id,
+    mode: 'autonomous',
+  });
+  assert.equal(uncordonedInc.status, 'resolved');
+  assert.equal(uncordonedInc.restored, true);
+  assert.equal(uncordonedInc.plannedRemediations[0]!.status, 'executed');
+});
+
+test('Unit 5 / Fable P0-2 & Astra P0-D: revalidateExecutionPlan rejects recovered/progressing/paused/known-bad/already-ready-or-cordoned approvals with 409 stale, and explicit targetRevision computes selected-revision diffSummary & correlation rationale', async () => {
+  enableRemediation();
+
+  currentSnapshot = {
+    entities: [
+      { id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'node:worker-1', kind: 'server', name: 'worker-1', status: 'down' },
+    ],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+  const wlEntityId = platform.topology().entities.find((e) => e.name === 'api')!.id;
+  const nodeEntityId = platform.topology().entities.find((e) => e.name === 'worker-1')!.id;
+
+  // Astra P0-D (1): Default rollback rationale uses correlation wording (never "introduced regressions")
+  currentInspection = makeWorkloadInspection();
+  const defaultApproval = await platform.triggerTroubleshooting({ entityId: wlEntityId, mode: 'approval_required' });
+  assert.equal(defaultApproval.status, 'awaiting_approval');
+  const defaultRationale = defaultApproval.plannedRemediations[0]!.rationale;
+  assert.match(defaultRationale, /Outage correlates with recent revision 2 changes/i);
+  assert.ok(!/introduced regressions/i.test(defaultRationale), 'rationale must not overclaim causality');
+  await platform.resolveIncident(defaultApproval.id);
+
+  // Astra P0-D (2): Explicit params.targetRevision=1 computes diffSummary for rev 3 -> rev 1 (not previousRevision 2 -> 3)
+  const explicitRevPb = platform.createPlaybook({
+    name: 'Explicit Rev 1 Rollback',
+    description: 'Explicit rollback to rev 1',
+    instructions: '',
+    enabled: true,
+    mode: 'approval_required',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['workload'], triggerStatus: ['down'] },
+    steps: [
+      { id: 's1', action: 'k8s_inspect_workload', title: 'Inspect', continueOnError: true },
+      { id: 's2', action: 'k8s_rollback_deployment', title: 'Rollback', continueOnError: true, params: { targetRevision: 1 } },
+    ],
+  });
+  currentInspection = makeWorkloadInspection({
+    currentRevision: 3,
+    previousRevision: 2,
+    previousReplicaSetName: 'api-rs2',
+    previousReplicaSetUid: 'rs-2',
+    targetReplicaSetUid: 'rs-2',
+    previousTemplateHash: 'hash-rev-2',
+    images: ['api:v3'],
+    revisionDiff: {
+      fromRevision: 2,
+      toRevision: 3,
+      fromReplicaSet: 'api-rs2',
+      toReplicaSet: 'api-rs3',
+      changes: ['Container "api" image changed: api:v2 -> api:v3'],
+    },
+    replicaSets: [
+      { name: 'api-rs3', uid: 'rs-3', revision: 3, replicas: 2, readyReplicas: 0, images: ['api:v3'], templateHash: 'hash-rev-3' },
+      { name: 'api-rs2', uid: 'rs-2', revision: 2, replicas: 0, readyReplicas: 0, images: ['api:v2'], templateHash: 'hash-rev-2' },
+      { name: 'api-rs1', uid: 'rs-1', revision: 1, replicas: 0, readyReplicas: 0, images: ['api:v1'], templateHash: 'hash-rev-1' },
+    ],
+  });
+  const explicitInc = await platform.triggerTroubleshooting({ entityId: wlEntityId, playbookId: explicitRevPb.id });
+  assert.equal(explicitInc.status, 'awaiting_approval');
+  const explicitDiffSummary = explicitInc.plannedRemediations[0]!.executionPlan!.diffSummary;
+  assert.ok(
+    explicitDiffSummary.some((line) => line.includes('api:v3') && line.includes('api:v1')),
+    `diffSummary must compare rev 3 against selected rev 1, got: ${JSON.stringify(explicitDiffSummary)}`,
+  );
+  assert.ok(
+    !explicitDiffSummary.some((line) => line.includes('api:v2')),
+    'diffSummary must NOT mistakenly show previousRevision rev 2 diff when explicit targetRevision=1 is selected',
+  );
+  await platform.resolveIncident(explicitInc.id);
+
+  // Fable P0-2: Workload revalidation rejects recovered, progressingNormally, paused, and currentTemplateIsKnownBad with 409 stale
+  const workloadStaleScenarios: { label: string; mutate: () => WorkloadInspection }[] = [
+    {
+      label: 'already recovered',
+      mutate: () =>
+        makeWorkloadInspection({
+          readyReplicas: 2,
+          availableReplicas: 2,
+          unavailableReplicas: 0,
+          failingReasons: [],
+        }),
+    },
+    {
+      label: 'progressingNormally',
+      mutate: () => makeWorkloadInspection({ progressingNormally: true }),
+    },
+    {
+      label: 'paused',
+      mutate: () => makeWorkloadInspection({ paused: true }),
+    },
+    {
+      label: 'currentTemplateIsKnownBad',
+      mutate: () => makeWorkloadInspection({ currentTemplateIsKnownBad: true }),
+    },
+  ];
+
+  for (const scenario of workloadStaleScenarios) {
+    k8sCalls.length = 0;
+    currentInspection = makeWorkloadInspection();
+    const pending = await platform.triggerTroubleshooting({ entityId: wlEntityId, mode: 'approval_required' });
+    assert.equal(pending.status, 'awaiting_approval', `setup failed for ${scenario.label}`);
+
+    currentInspection = scenario.mutate();
+    const res = await api(`incidents/${pending.id}/approve`, 'POST', { decision: 'approve' });
+    assert.equal(res.status, 409, `${scenario.label} must reject approval with 409`);
+    const after = store.getIncident(pending.id)!;
+    assert.equal(after.status, 'failed', `${scenario.label} must fail stale incident`);
+    assert.equal(after.plannedRemediations[0]!.status, 'stale', `${scenario.label} must mark remediation stale`);
+    assert.ok(!k8sCalls.some((c) => c.startsWith('rollbackDeployment')), `${scenario.label} must send zero PATCHes`);
+  }
+
+  // Fable P0-2: Node cordon revalidation rejects when Node is now Ready or already unschedulable
+  const nodeStaleScenarios: { label: string; ready: boolean; unschedulable: boolean }[] = [
+    { label: 'node already Ready', ready: true, unschedulable: false },
+    { label: 'node already unschedulable', ready: false, unschedulable: true },
+  ];
+
+  for (const scenario of nodeStaleScenarios) {
+    k8sCalls.length = 0;
+    let liveReady = false;
+    let liveUnschedulable = false;
+    const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+    k8sOps = {
+      ...baseOps,
+      async inspectNode(nodeName) {
+        k8sCalls.push(`inspectNode:${nodeName}`);
+        return {
+          name: nodeName,
+          uid: `uid-${nodeName}`,
+          resourceVersion: '10',
+          ready: liveReady,
+          unschedulable: liveUnschedulable,
+          isControlPlane: false,
+          conditions: [{ type: 'Ready', status: liveReady ? 'True' : 'False' }],
+          failingConditions: liveReady ? [] : [{ type: 'Ready', status: 'False' }],
+          taints: [],
+          capacity: {},
+          allocatable: {},
+          pods: [],
+          summary: `Node ${nodeName}`,
+        };
+      },
+    };
+    const pendingNode = await platform.triggerTroubleshooting({ entityId: nodeEntityId, mode: 'approval_required' });
+    assert.equal(pendingNode.status, 'awaiting_approval', `setup failed for ${scenario.label}`);
+
+    liveReady = scenario.ready;
+    liveUnschedulable = scenario.unschedulable;
+    const res = await api(`incidents/${pendingNode.id}/approve`, 'POST', { decision: 'approve' });
+    assert.equal(res.status, 409, `${scenario.label} must reject approval with 409`);
+    const afterNode = store.getIncident(pendingNode.id)!;
+    assert.equal(afterNode.status, 'failed');
+    assert.equal(afterNode.plannedRemediations[0]!.status, 'stale');
+    assert.ok(!k8sCalls.some((c) => c.startsWith('cordonNode')), `${scenario.label} must send zero PATCHes`);
+  }
+});
+
+test('Unit 5 / Astra P0-C: emergencyStop toggled during approve revalidation reverts approved remediations back to pending_approval and clears approvedBy', async () => {
+  enableRemediation();
+
+  currentSnapshot = {
+    entities: [{ id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } }],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+  const wlEntityId = platform.topology().entities[0]!.id;
+
+  let flipEmergencyStopOnNextInspect = false;
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async inspectWorkload(ns, name, kind, signal) {
+      if (flipEmergencyStopOnNextInspect) {
+        flipEmergencyStopOnNextInspect = false;
+        platform.saveMonitoringConfig({ ...platform.monitoringConfig(), emergencyStop: true });
+      }
+      return baseOps.inspectWorkload(ns, name, kind, signal);
+    },
+  };
+
+  currentInspection = makeWorkloadInspection();
+  const pending = await platform.triggerTroubleshooting({ entityId: wlEntityId, mode: 'approval_required' });
+  assert.equal(pending.status, 'awaiting_approval');
+  assert.equal(pending.plannedRemediations[0]!.status, 'pending_approval');
+
+  // Emergency stop flips during revalidateExecutionPlan's inspectWorkload GET (while incident.status is still awaiting_approval)
+  flipEmergencyStopOnNextInspect = true;
+  const blockedRes = await api(`incidents/${pending.id}/approve`, 'POST', { decision: 'approve' });
+  assert.equal(blockedRes.status, 409);
+  assert.ok(!k8sCalls.some((c) => c.startsWith('rollbackDeployment')), 'zero PATCHes when emergencyStop flips during revalidation');
+
+  const afterBlocked = store.getIncident(pending.id)!;
+  assert.equal(afterBlocked.status, 'awaiting_approval', 'incident must remain awaiting_approval');
+  assert.equal(
+    afterBlocked.plannedRemediations[0]!.status,
+    'pending_approval',
+    'remediation must revert from approved back to pending_approval (never stuck approved)',
+  );
+  assert.equal(afterBlocked.approvedBy, undefined, 'approvedBy must be cleared on rolled-back approval');
+
+  // Once emergencyStop is cleared, the operator can re-approve cleanly and remediation executes!
+  platform.saveMonitoringConfig({ ...platform.monitoringConfig(), emergencyStop: false });
+  const okRes = await api(`incidents/${pending.id}/approve`, 'POST', { decision: 'approve' });
+  assert.equal(okRes.status, 200);
+  const resolved = store.getIncident(pending.id)!;
+  assert.equal(resolved.status, 'resolved');
+  assert.equal(resolved.plannedRemediations[0]!.status, 'executed');
+});

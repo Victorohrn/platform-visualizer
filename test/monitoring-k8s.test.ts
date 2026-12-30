@@ -47,6 +47,8 @@ interface MockClusterState {
   hpasV1?: Record<string, any>[];
   alwaysContinuePaths?: Set<string>;
   delayMsByPath?: Record<string, number>;
+  onGet?: (path: string) => void | Promise<void>;
+  onPatch?: (path: string) => void | Promise<void>;
   nodePatchConflictCount?: number;
   kubeSystemUid?: string;
   deployment: Record<string, any>;
@@ -214,7 +216,7 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
-    req.on('end', () => {
+    req.on('end', async () => {
       const rawBody = Buffer.concat(chunks).toString('utf8');
       const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
       const path = parsedUrl.pathname;
@@ -258,6 +260,11 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
           userAgent: req.headers['user-agent'],
           body,
         });
+
+        if (state.onPatch) {
+          await state.onPatch(path);
+          if (res.destroyed || res.writableEnded) return;
+        }
 
         if (state.dropNextPatch) {
           state.dropNextPatch = false;
@@ -374,6 +381,10 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
       }
 
       // GET handlers
+      if (state.onGet) {
+        await state.onGet(path);
+        if (res.destroyed || res.writableEnded) return;
+      }
       if (
         path ===
         `/apis/apps/v1/namespaces/${state.deployment.metadata.namespace}/deployments/${state.deployment.metadata.name}`
@@ -2564,4 +2575,127 @@ test('Unit 4 / Astra P1 & Fable P1: uncordonNode removes PV cordon ownership ann
     (err) => err instanceof KubernetesConflictError,
   );
   assert.equal(state.patches.length, 3, 'bounded retry must stop after 1 initial + 2 retries');
+});
+
+test('Unit 5 / Astra P0-C: beforeDispatch synchronously blocks HTTP PATCH if emergencyStop flips after preparatory GETs', async () => {
+  const state = createBadImageRolloutState();
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig-p0c.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+
+  const snapshot: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-1',
+        kind: 'workload',
+        name: 'checkout',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+
+  const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot);
+  const entityId = platform.topology().entities[0]!.id;
+
+  const paused = await platform.triggerTroubleshooting({ entityId, mode: 'approval_required' });
+  assert.equal(paused.status, 'awaiting_approval');
+  assert.equal(state.patches.length, 0);
+
+  // Count replicasets GETs during approve:
+  //   1st GET = revalidateExecutionPlan -> inspectWorkload
+  //   2nd GET = rollbackDeployment -> fetchWorkloadAndHistory (immediately before beforeDispatch & patchJson!)
+  let rsGetCount = 0;
+  state.onGet = (path) => {
+    if (path.endsWith('/replicasets')) {
+      rsGetCount += 1;
+      if (rsGetCount === 2) {
+        platform.saveMonitoringConfig({ ...platform.monitoringConfig(), emergencyStop: true });
+      }
+    }
+  };
+
+  await assert.rejects(
+    () => platform.approveRemediation(paused.id, { decision: 'approve' }),
+    /Emergency stop is active/i,
+  );
+  assert.equal(rsGetCount, 2, 'emergencyStop flipped during rollbackDeployment preparatory GET');
+  assert.equal(state.patches.length, 0, 'beforeDispatch must synchronously block HTTP PATCH with zero PATCHes sent');
+
+  const afterBlock = store.getIncident(paused.id)!;
+  assert.equal(afterBlock.status, 'failed');
+  assert.equal(afterBlock.plannedRemediations[0]!.status, 'skipped');
+  const ledger = store.listRemediationAttempts(afterBlock.canonicalTargetKey!, 10);
+  assert.equal(ledger.length, 1);
+  assert.equal(ledger[0]!.outcome, 'failed', 'ledger must record failed when blocked before PATCH');
+  await platform.stop();
+});
+
+test('Unit 5 / Astra P0-H & Fable P1: mid-PATCH cancellation marks remediation & ledger uncertain and incident remediated_unverified', async () => {
+  const state = createBadImageRolloutState();
+  let patchArrivedResolve!: () => void;
+  const patchArrived = new Promise<void>((resolve) => {
+    patchArrivedResolve = resolve;
+  });
+  let releasePatch!: () => void;
+  const patchGate = new Promise<void>((resolve) => {
+    releasePatch = resolve;
+  });
+
+  state.onPatch = async (path) => {
+    if (path.endsWith('/deployments/checkout')) {
+      patchArrivedResolve();
+      await patchGate;
+    }
+  };
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig-p0h.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+
+  const snapshot: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-1',
+        kind: 'workload',
+        name: 'checkout',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+
+  const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot);
+  const entityId = platform.topology().entities[0]!.id;
+
+  const runPromise = platform.triggerTroubleshooting({ entityId, mode: 'autonomous' });
+  await patchArrived;
+
+  // Abort mid-PATCH via platform.stop() while the PATCH request is in flight on the server!
+  const stopPromise = platform.stop();
+  await new Promise((r) => setTimeout(r, 30));
+  releasePatch();
+  await stopPromise;
+  await runPromise;
+
+  assert.equal(state.patches.length, 1, 'PATCH was dispatched before cancellation');
+  const inc = store.listIncidents(10).find((i) => i.entityId === entityId)!;
+  assert.equal(
+    inc.status,
+    'remediated_unverified',
+    'mid-PATCH cancellation must persist remediated_unverified (never executing or resolved)',
+  );
+  assert.equal(inc.restored, false);
+  assert.equal(inc.plannedRemediations[0]!.status, 'uncertain');
+  assert.match(inc.plannedRemediations[0]!.result ?? '', /in flight|uncertain/i);
+
+  const ledger = store.listRemediationAttempts(inc.canonicalTargetKey!, 10);
+  assert.equal(ledger.length, 1);
+  assert.equal(ledger[0]!.outcome, 'uncertain', 'ledger outcome must be uncertain on mid-PATCH cancellation');
 });

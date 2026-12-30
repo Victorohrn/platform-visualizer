@@ -1182,6 +1182,36 @@ export class MonitorEngine {
     };
   }
 
+  private isMassOutageActive(_clusterKey?: string): boolean {
+    const config = this.store.getMonitoringConfig();
+    const topology = this.host.topology();
+    const connectors = this.host.connectors();
+    const connectorTypeById = new Map(connectors.map((c) => [c.id, c.type]));
+    const playbooks = this.listPlaybooks();
+    const activeTargetKeys = new Set(
+      this.store
+        .listActiveIncidents()
+        .map((incident) => incident.canonicalTargetKey ?? `entity:${incident.entityId}`),
+    );
+
+    const allFailingTargets = new Set<string>();
+    for (const entity of topology.entities) {
+      if (entity.status !== 'down' && entity.status !== 'unknown') continue;
+      const connectorTypes = [
+        ...new Set(
+          entity.sources
+            .map((sourceId) => connectorTypeById.get(sourceId))
+            .filter((type): type is string => Boolean(type)),
+        ),
+      ];
+      const targetKey = computeCanonicalTargetKey(entity, topology, connectors);
+      if (matchPlaybook(playbooks, entity, connectorTypes) || activeTargetKeys.has(targetKey)) {
+        allFailingTargets.add(targetKey);
+      }
+    }
+    return allFailingTargets.size >= config.massOutageThreshold;
+  }
+
   private agentDeps(signal: AbortSignal, actor: ActorContext): AgentDependencies {
     return {
       store: this.store,
@@ -1197,6 +1227,7 @@ export class MonitorEngine {
       },
       getPlaybook: (id) => this.getPlaybook(id),
       isCancelled: (id) => this.cancelledIncidents.has(id),
+      isMassOutageActive: (clusterKey) => this.isMassOutageActive(clusterKey),
       withClusterLock: (clusterKey, fn) => this.withClusterLock(clusterKey, fn),
       triggerSync: this.host.triggerSync,
       now: this.nowFn,
