@@ -8,8 +8,12 @@ import { afterEach, beforeEach, test } from 'node:test';
 import { kubernetes } from '../src/server/connectors/kubernetes.ts';
 import type { ConnectorDefinition, Snapshot } from '../src/server/connectors/contract.ts';
 import {
+  KubernetesClientError,
   KubernetesConflictError,
+  KubernetesTruncationError,
+  buildRestoredPodTemplate,
   computeNormalizedTemplateHash,
+  computeSubmittedPayloadHash,
   connectionFromConnectorConfig,
   createKubernetesClient,
   diffPodTemplates,
@@ -39,6 +43,11 @@ interface MockClusterState {
   forbidPatches: boolean;
   dropNextPatch?: boolean;
   hpaStatus?: number;
+  hpaV1Status?: number;
+  hpasV1?: Record<string, any>[];
+  alwaysContinuePaths?: Set<string>;
+  delayMsByPath?: Record<string, number>;
+  nodePatchConflictCount?: number;
   kubeSystemUid?: string;
   deployment: Record<string, any>;
   statefulSets: Record<string, any>[];
@@ -217,6 +226,18 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
         res.end(JSON.stringify(payload));
       };
 
+      const delayMs = state.delayMsByPath?.[path];
+      if (delayMs && delayMs > 0) {
+        const timer = setTimeout(() => {
+          if (!res.destroyed && !res.writableEnded) {
+            sendJson(200, state.deployment);
+          }
+        }, delayMs);
+        timer.unref();
+        res.on('close', () => clearTimeout(timer));
+        return;
+      }
+
       if (state.authStatus) {
         sendJson(state.authStatus, {
           kind: 'Status',
@@ -324,6 +345,19 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
             sendJson(404, { message: 'Node not found' });
             return;
           }
+          if (state.nodePatchConflictCount && state.nodePatchConflictCount > 0) {
+            state.nodePatchConflictCount -= 1;
+            state.nodes[idx]!.metadata.resourceVersion = String(
+              Number(state.nodes[idx]!.metadata.resourceVersion ?? '10') + 1,
+            );
+            sendJson(409, {
+              kind: 'Status',
+              status: 'Failure',
+              message: 'Operation cannot be fulfilled on nodes: the object has been modified',
+              code: 409,
+            });
+            return;
+          }
           const applied = applyJsonPatch(state.nodes[idx]!, body as JsonPatchOp[]);
           if (!applied.ok) {
             sendJson(422, { message: applied.message });
@@ -369,12 +403,20 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
         return;
       }
 
+      const sendList = (items: unknown[]) => {
+        if (state.alwaysContinuePaths?.has(path)) {
+          sendJson(200, { items, metadata: { continue: 'more-pages-token' } });
+        } else {
+          sendJson(200, { items });
+        }
+      };
+
       if (path === `/apis/apps/v1/namespaces/${state.deployment.metadata.namespace}/replicasets`) {
-        sendJson(200, { items: state.replicaSets });
+        sendList(state.replicaSets);
         return;
       }
       if (path === `/apis/apps/v1/namespaces/${state.deployment.metadata.namespace}/controllerrevisions`) {
-        sendJson(200, { items: state.controllerRevisions });
+        sendList(state.controllerRevisions);
         return;
       }
       if (path === '/api/v1/namespaces/kube-system') {
@@ -390,11 +432,23 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
           sendJson(state.hpaStatus, { kind: 'Status', status: 'Failure', message: `HPA error ${state.hpaStatus}`, code: state.hpaStatus });
           return;
         }
-        sendJson(200, { items: state.hpas });
+        sendList(state.hpas);
+        return;
+      }
+      if (path === `/apis/autoscaling/v1/namespaces/${state.deployment.metadata.namespace}/horizontalpodautoscalers`) {
+        if (state.hpaV1Status && state.hpaV1Status !== 200) {
+          sendJson(state.hpaV1Status, { kind: 'Status', status: 'Failure', message: `HPA v1 error ${state.hpaV1Status}`, code: state.hpaV1Status });
+          return;
+        }
+        if (state.hpasV1 !== undefined) {
+          sendList(state.hpasV1);
+        } else {
+          sendJson(404, { kind: 'Status', status: 'Failure', message: 'autoscaling/v1 not mocked', code: 404 });
+        }
         return;
       }
       if (path === `/api/v1/namespaces/${state.deployment.metadata.namespace}/pods`) {
-        sendJson(200, { items: state.pods });
+        sendList(state.pods);
         return;
       }
       if (path === `/api/v1/namespaces/${state.deployment.metadata.namespace}/events` || path === '/api/v1/events') {
@@ -403,7 +457,7 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
         const items = nameFilter
           ? state.events.filter((e) => e.involvedObject?.name === nameFilter)
           : state.events;
-        sendJson(200, { items });
+        sendList(items);
         return;
       }
       const logMatch = /^\/api\/v1\/namespaces\/[^/]+\/pods\/([^/]+)\/log$/.exec(path);
@@ -425,7 +479,7 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
         return;
       }
       if (path === '/api/v1/nodes') {
-        sendJson(200, { items: state.nodes });
+        sendList(state.nodes);
         return;
       }
       const nodeGet = /^\/api\/v1\/nodes\/([^/]+)$/.exec(path);
@@ -1960,4 +2014,554 @@ test('Astra P1: restart-only revision with empty annotations produces identical 
   } finally {
     delete process.env.MONITORING_REQUIRE_SEPARATE_KUBECONFIG;
   }
+});
+
+test('Unit 4 / Astra P0-A: historical RS operational annotation tampering is rejected with 409 via submittedPayloadHash, and restored template strips operational annotations', async () => {
+  const state = createBadImageRolloutState();
+  // Seed rev1 historical RS with operational annotations alongside a normal config annotation
+  state.replicaSets[1]!.spec.template.metadata.annotations = {
+    'checksum/config': 'sha-v1',
+    'platform-visualizer/restartedAt': '2026-12-29T10:05:00Z',
+    'kubectl.kubernetes.io/restartedAt': '2026-12-29T10:04:00Z',
+  };
+
+  // Unit check: buildRestoredPodTemplate strips pod-template-hash and operational annotations
+  const restoredPreview = buildRestoredPodTemplate(state.replicaSets[1]!.spec.template);
+  assert.equal('pod-template-hash' in (restoredPreview.metadata?.labels ?? {}), false);
+  assert.equal('platform-visualizer/restartedAt' in (restoredPreview.metadata?.annotations ?? {}), false);
+  assert.equal('kubectl.kubernetes.io/restartedAt' in (restoredPreview.metadata?.annotations ?? {}), false);
+  assert.equal(restoredPreview.metadata?.annotations?.['checksum/config'], 'sha-v1');
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+
+  const snapshot: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-1',
+        kind: 'workload',
+        name: 'checkout',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+
+  const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot, { autonomousPlaybook: false });
+  const entityId = platform.topology().entities[0]!.id;
+
+  const paused = await platform.triggerTroubleshooting({ entityId });
+  assert.equal(paused.status, 'awaiting_approval');
+  const plan = paused.plannedRemediations[0]!.executionPlan!;
+  assert.ok(plan.targetTemplateHash);
+  assert.ok(plan.targetSubmittedPayloadHash);
+
+  const originalNormalizedHash = computeNormalizedTemplateHash(state.replicaSets[1]!.spec.template);
+  const originalSubmittedHash = computeSubmittedPayloadHash(state.replicaSets[1]!.spec.template);
+  assert.equal(plan.targetSubmittedPayloadHash, originalSubmittedHash);
+
+  // Tamper ONLY with a platform-visualizer/* annotation on historical rev 1 RS!
+  state.replicaSets[1]!.spec.template.metadata.annotations['platform-visualizer/tampered'] = 'injected';
+  assert.equal(
+    computeNormalizedTemplateHash(state.replicaSets[1]!.spec.template),
+    originalNormalizedHash,
+    'normalized templateHash intentionally ignores operational annotations',
+  );
+  assert.notEqual(
+    computeSubmittedPayloadHash(state.replicaSets[1]!.spec.template),
+    originalSubmittedHash,
+    'submittedPayloadHash MUST change when operational annotations on historical RS are tampered',
+  );
+
+  // End-to-end approval rejects with 409/conflict and ZERO PATCHes
+  await assert.rejects(
+    () => platform.approveRemediation(paused.id, { decision: 'approve' }),
+    /submittedPayloadHash|changed since approval was requested/i,
+  );
+  assert.equal(state.patches.length, 0);
+
+  // Direct client rollbackDeployment also rejects with KubernetesConflictError (409)
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+  await assert.rejects(
+    () =>
+      client.rollbackDeployment('prod', 'checkout', {
+        targetRevision: 1,
+        expectedTargetReplicaSetUid: 'rs-1',
+        expectedTargetTemplateHash: originalNormalizedHash,
+        expectedTargetSubmittedPayloadHash: originalSubmittedHash,
+        operationId: 'op-tamper-ann',
+        incidentId: 'inc-tamper-ann',
+        actor: 'alice',
+      }),
+    (err) => err instanceof KubernetesConflictError,
+  );
+  assert.equal(state.patches.length, 0);
+
+  // Untampered rollback succeeds and strips operational annotations from submitted /spec/template
+  delete state.replicaSets[1]!.spec.template.metadata.annotations['platform-visualizer/tampered'];
+  await client.rollbackDeployment('prod', 'checkout', {
+    targetRevision: 1,
+    expectedTargetReplicaSetUid: 'rs-1',
+    expectedTargetTemplateHash: originalNormalizedHash,
+    expectedTargetSubmittedPayloadHash: originalSubmittedHash,
+    operationId: 'op-clean-rb',
+    incidentId: 'inc-clean-rb',
+    actor: 'alice',
+  });
+  assert.equal(state.patches.length, 1);
+  const appliedAnn = state.deployment.spec.template.metadata?.annotations ?? {};
+  assert.equal(appliedAnn['checksum/config'], 'sha-v1');
+  assert.equal('platform-visualizer/restartedAt' in appliedAnn, false);
+  assert.equal('kubectl.kubernetes.io/restartedAt' in appliedAnn, false);
+});
+
+test('Unit 4 / Astra P0-B & Fable P1: fail-closed pagination throws KubernetesTruncationError on safety reads (not events) and scaleWorkload falls back to autoscaling/v1', async () => {
+  const state = createBadImageRolloutState();
+  state.alwaysContinuePaths = new Set();
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  // 1. Truncated HPA list -> KubernetesTruncationError, zero PATCHes
+  state.alwaysContinuePaths.add('/apis/autoscaling/v2/namespaces/prod/horizontalpodautoscalers');
+  await assert.rejects(
+    () => client.scaleWorkload('prod', 'checkout', 'Deployment', 4),
+    (err) => err instanceof KubernetesTruncationError,
+  );
+  assert.equal(state.patches.length, 0);
+  state.alwaysContinuePaths.clear();
+
+  // 2. Truncated node list in cordonNode -> KubernetesTruncationError, zero PATCHes
+  state.alwaysContinuePaths.add('/api/v1/nodes');
+  await assert.rejects(
+    () =>
+      client.cordonNode('worker-2', {
+        operationId: 'op-trunc-node',
+        incidentId: 'inc-trunc-node',
+        actor: 'alice',
+      }),
+    (err) => err instanceof KubernetesTruncationError,
+  );
+  assert.equal(state.patches.length, 0);
+  state.alwaysContinuePaths.clear();
+
+  // 3. Truncated ReplicaSet list -> KubernetesTruncationError
+  state.alwaysContinuePaths.add('/apis/apps/v1/namespaces/prod/replicasets');
+  await assert.rejects(
+    () => client.inspectWorkload('prod', 'checkout', 'Deployment'),
+    (err) => err instanceof KubernetesTruncationError,
+  );
+  state.alwaysContinuePaths.clear();
+
+  // 4. Truncated events list -> best-effort diagnostic does NOT throw
+  state.alwaysContinuePaths.add('/api/v1/namespaces/prod/events');
+  const events = await client.collectEvents('prod');
+  assert.ok(events.length > 0);
+  state.alwaysContinuePaths.clear();
+
+  // 5. autoscaling/v2 returns 404 -> falls back to autoscaling/v1 and refuses scaling when v1 HPA manages workload
+  state.hpaStatus = 404;
+  state.hpasV1 = [
+    {
+      metadata: { name: 'checkout-v1-hpa', namespace: 'prod' },
+      spec: { scaleTargetRef: { kind: 'Deployment', name: 'checkout' } },
+    },
+  ];
+  await assert.rejects(
+    () => client.scaleWorkload('prod', 'checkout', 'Deployment', 4),
+    /HorizontalPodAutoscaler "checkout-v1-hpa"/,
+  );
+  assert.equal(state.patches.length, 0);
+
+  // 6. autoscaling/v2 returns 404 AND autoscaling/v1 returns 403 -> fails closed!
+  state.hpaV1Status = 403;
+  await assert.rejects(
+    () => client.scaleWorkload('prod', 'checkout', 'Deployment', 4),
+    /Cannot verify HPA ownership.*refusing to scale/i,
+  );
+  assert.equal(state.patches.length, 0);
+
+  // 7. BOTH autoscaling/v2 and autoscaling/v1 return 404 -> allowed!
+  state.hpaV1Status = 404;
+  const scaled = await client.scaleWorkload('prod', 'checkout', 'Deployment', 4);
+  assert.equal(scaled.replicas, 4);
+  assert.equal(state.patches.length, 1);
+});
+
+test('Unit 4 / Astra P0-D: ContainerCreating and PodInitializing are excluded from failingReasons, and paused Deployments refuse rollback and restart', async () => {
+  const state = createBadImageRolloutState();
+  state.pods = [
+    {
+      metadata: {
+        name: 'checkout-def222-init',
+        namespace: 'prod',
+        uid: 'pod-init-1',
+        labels: { app: 'checkout' },
+        ownerReferences: [{ kind: 'ReplicaSet', name: 'checkout-def222', uid: 'rs-2', controller: true }],
+      },
+      spec: { nodeName: 'worker-1', containers: [{ name: 'app', image: 'registry.example/checkout:v1.5.0' }] },
+      status: {
+        phase: 'Pending',
+        initContainerStatuses: [
+          {
+            name: 'init-migrations',
+            image: 'registry.example/migrations:v1',
+            ready: false,
+            restartCount: 0,
+            state: { waiting: { reason: 'PodInitializing' } },
+          },
+        ],
+        containerStatuses: [
+          {
+            name: 'app',
+            image: 'registry.example/checkout:v1.5.0',
+            ready: false,
+            restartCount: 0,
+            state: { waiting: { reason: 'ContainerCreating' } },
+          },
+        ],
+      },
+    },
+  ];
+  state.deployment.spec.paused = true;
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  const inspected = await client.inspectWorkload('prod', 'checkout', 'Deployment');
+  assert.deepEqual(inspected.failingReasons, []);
+  assert.deepEqual(inspected.pods[0]!.failingReasons, []);
+  assert.equal(inspected.paused, true);
+
+  await assert.rejects(
+    () =>
+      client.rollbackDeployment('prod', 'checkout', {
+        targetRevision: 1,
+        operationId: 'op-paused-rb',
+        incidentId: 'inc-paused-rb',
+        actor: 'alice',
+      }),
+    (err) => err instanceof KubernetesClientError && /paused Deployment/i.test(err.message),
+  );
+  await assert.rejects(
+    () =>
+      client.restartWorkload('prod', 'checkout', 'Deployment', {
+        operationId: 'op-paused-rs',
+        incidentId: 'inc-paused-rs',
+        actor: 'alice',
+      }),
+    (err) => err instanceof KubernetesClientError && /paused Deployment/i.test(err.message),
+  );
+  assert.equal(state.patches.length, 0);
+});
+
+test('Unit 4 / Astra P0-F: verifyWorkloadHealth rejects lingering old-revision replicas, rejects insufficient ready current-revision pods, and enforces overall deadline on stalled HTTP', async () => {
+  const state = createBadImageRolloutState();
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  const makeReadyCurrentPod = (idx: number) => ({
+    metadata: {
+      name: `checkout-def222-ready-${idx}`,
+      namespace: 'prod',
+      uid: `pod-cur-${idx}`,
+      labels: { app: 'checkout' },
+      ownerReferences: [{ kind: 'ReplicaSet', name: 'checkout-def222', uid: 'rs-2', controller: true }],
+    },
+    spec: { nodeName: 'worker-1', containers: [{ name: 'app', image: 'checkout:v1.5.0' }] },
+    status: {
+      phase: 'Running',
+      containerStatuses: [{ name: 'app', image: 'checkout:v1.5.0', ready: true, restartCount: 0, state: { running: {} } }],
+    },
+  });
+
+  // 1. Lingering old-revision replica (status.replicas=3 > desired=2) -> healthy: false!
+  state.deployment.spec.replicas = 2;
+  state.deployment.status = {
+    observedGeneration: 2,
+    replicas: 3,
+    updatedReplicas: 2,
+    readyReplicas: 2,
+    availableReplicas: 2,
+    unavailableReplicas: 0,
+  };
+  state.pods = [makeReadyCurrentPod(1), makeReadyCurrentPod(2)];
+  const lingering = await client.verifyWorkloadHealth('prod', 'checkout', 'Deployment', {
+    timeoutMs: 15,
+    pollIntervalMs: 5,
+    expectedGeneration: 2,
+    expectedUid: 'dep-uid-1',
+  });
+  assert.equal(lingering.healthy, false);
+  assert.ok(lingering.failingReasons.some((r) => r.includes('total replicas 3 !== desired 2')));
+
+  // 2. status.replicas === desired (2), BUT only 1 ready current-revision pod (< desired 2) -> healthy: false!
+  state.deployment.status.replicas = 2;
+  state.pods = [makeReadyCurrentPod(1)];
+  const partialPods = await client.verifyWorkloadHealth('prod', 'checkout', 'Deployment', {
+    timeoutMs: 15,
+    pollIntervalMs: 5,
+    expectedGeneration: 2,
+    expectedUid: 'dep-uid-1',
+  });
+  assert.equal(partialPods.healthy, false);
+  assert.ok(partialPods.failingReasons.some((r) => r.includes('only 1/2 ready current-revision pods')));
+
+  // 3. All 2 current-revision pods ready AND status.replicas === 2 -> healthy: true!
+  state.pods = [makeReadyCurrentPod(1), makeReadyCurrentPod(2)];
+  const healthy = await client.verifyWorkloadHealth('prod', 'checkout', 'Deployment', {
+    timeoutMs: 15,
+    pollIntervalMs: 5,
+    expectedGeneration: 2,
+    expectedUid: 'dep-uid-1',
+  });
+  assert.equal(healthy.healthy, true);
+
+  // 4. Stalled HTTP response (> timeoutMs) is aborted promptly by overall deadline signal and returns healthy: false!
+  state.delayMsByPath = { '/apis/apps/v1/namespaces/prod/deployments/checkout': 1500 };
+  const startedAt = Date.now();
+  const stalled = await client.verifyWorkloadHealth('prod', 'checkout', 'Deployment', {
+    timeoutMs: 80,
+    pollIntervalMs: 10,
+  });
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(stalled.healthy, false);
+  assert.equal(stalled.timedOut, true);
+  assert.ok(elapsedMs < 700, `expected overall deadline abort well under 1500ms stall, took ${elapsedMs}ms`);
+
+  // 5. Caller AbortSignal cancellation still throws 'Health verification cancelled'
+  const callerAbort = new AbortController();
+  setTimeout(() => callerAbort.abort(), 20);
+  await assert.rejects(
+    () =>
+      client.verifyWorkloadHealth('prod', 'checkout', 'Deployment', {
+        timeoutMs: 5000,
+        pollIntervalMs: 10,
+        signal: callerAbort.signal,
+      }),
+    /Health verification cancelled/,
+  );
+});
+
+test('Unit 4 / Astra P0-K: separate remediationKubeconfig with mismatched or unreadable kube-system UID is rejected with 409 and zero PATCHes', async () => {
+  const readState = createBadImageRolloutState();
+  readState.kubeSystemUid = 'cluster-uid-read-111';
+  const writeState = createBadImageRolloutState();
+  writeState.kubeSystemUid = 'cluster-uid-wrong-999';
+
+  const readSrv = await startMockK8sServer(readState);
+  const writeSrv = await startMockK8sServer(writeState);
+  try {
+    // 1. Direct client write rejects mismatched expectedClusterUid with KubernetesConflictError (409)
+    const writeConn = await connectionFromConnectorConfig(
+      { kubeconfig: makeKubeconfig(writeSrv.url), path: '', context: '' },
+      undefined,
+      'read',
+    );
+    const writeClient = createKubernetesClient(writeConn);
+    await assert.rejects(
+      () =>
+        writeClient.rollbackDeployment('prod', 'checkout', {
+          targetRevision: 1,
+          expectedClusterUid: 'cluster-uid-read-111',
+          operationId: 'op-uid-mismatch',
+          incidentId: 'inc-uid-mismatch',
+          actor: 'alice',
+        }),
+      (err) => err instanceof KubernetesConflictError && /Cluster identity mismatch/i.test(err.message),
+    );
+    assert.equal(writeState.patches.length, 0);
+
+    // 2. Direct client write rejects unreadable kube-system UID with KubernetesConflictError (409)
+    writeState.kubeSystemUid = undefined;
+    await assert.rejects(
+      () =>
+        writeClient.rollbackDeployment('prod', 'checkout', {
+          targetRevision: 1,
+          expectedClusterUid: 'cluster-uid-read-111',
+          operationId: 'op-uid-unreadable',
+          incidentId: 'inc-uid-unreadable',
+          actor: 'alice',
+        }),
+      (err) => err instanceof KubernetesConflictError && /Cannot verify target cluster identity/i.test(err.message),
+    );
+    assert.equal(writeState.patches.length, 0);
+
+    // 3. End-to-end Platform approval with separate remediationKubeconfig pointing to DIFFERENT cluster UID -> 409, zero PATCHes
+    writeState.kubeSystemUid = 'cluster-uid-wrong-999';
+    const snapshot: Snapshot = {
+      entities: [
+        {
+          id: 'workload:dep-uid-1',
+          kind: 'workload',
+          name: 'checkout',
+          group: 'prod',
+          status: 'down',
+          attributes: { Type: 'Deployment' },
+        },
+      ],
+      links: [],
+    };
+    const staticK8sConnector: ConnectorDefinition = { ...kubernetes, collect: async () => snapshot };
+    const platform = new Platform(store, new Map([['kubernetes', staticK8sConnector]]), {
+      monitoring: {
+        now: () => new Date('2026-12-30T19:00:00Z'),
+        verifyOptions: { timeoutMs: 200, pollIntervalMs: 10 },
+      },
+    });
+    const connectorId = store.create({
+      type: 'kubernetes',
+      name: 'Split Cluster',
+      enabled: true,
+      intervalMinutes: 15,
+      config: {
+        path: '',
+        kubeconfig: makeKubeconfig(readSrv.url),
+        remediationKubeconfig: makeKubeconfig(writeSrv.url),
+        context: 'test-cluster',
+        remediationContext: 'test-cluster',
+        exclude: '',
+      },
+    });
+    store.recordSuccess(connectorId, snapshot, []);
+    store.saveMonitoringConfig({ ...DEFAULT_MONITORING_CONFIG, remediationEnabled: true });
+
+    const entityId = platform.topology().entities[0]!.id;
+    const paused = await platform.triggerTroubleshooting({ entityId });
+    assert.equal(paused.status, 'awaiting_approval');
+    assert.equal(paused.plannedRemediations[0]!.executionPlan!.clusterUid, 'cluster-uid-read-111');
+
+    await assert.rejects(
+      () => platform.approveRemediation(paused.id, { decision: 'approve' }),
+      /different cluster|cluster identity mismatch/i,
+    );
+    assert.equal(readState.patches.length, 0);
+    assert.equal(writeState.patches.length, 0);
+
+    // 4. Separate remediationKubeconfig with unreadable kube-system -> ALSO rejected with 409 and zero PATCHes
+    writeState.kubeSystemUid = undefined;
+    const paused2 = await platform.triggerTroubleshooting({ entityId });
+    assert.equal(paused2.status, 'awaiting_approval');
+    await assert.rejects(
+      () => platform.approveRemediation(paused2.id, { decision: 'approve' }),
+      /Cannot verify kube-system UID on separate remediationKubeconfig/i,
+    );
+    assert.equal(readState.patches.length, 0);
+    assert.equal(writeState.patches.length, 0);
+  } finally {
+    await new Promise<void>((resolve) => readSrv.server.close(() => resolve()));
+    await new Promise<void>((resolve) => writeSrv.server.close(() => resolve()));
+  }
+});
+
+test('Unit 4 / Astra P1 & Fable P1: uncordonNode removes PV cordon ownership annotations and cordon/uncordon perform bounded 409 retry when resourceVersion is unpinned', async () => {
+  const state = createBadImageRolloutState();
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  // 1. Benign 409 resourceVersion bumps (2 conflicts) retry cleanly when expectedResourceVersion is unpinned
+  state.nodePatchConflictCount = 2;
+  const cordoned = await client.cordonNode('worker-2', {
+    expectedUid: 'node-uid-2',
+    operationId: 'op-cordon-retry',
+    incidentId: 'inc-cordon-retry',
+    actor: 'alice',
+    maxCordonedNodePercent: 25,
+  });
+  assert.equal(cordoned.alreadyCordoned, false);
+  assert.equal(state.patches.length, 3, '1 initial + 2 retries');
+  const node2 = state.nodes.find((n) => n.metadata.name === 'worker-2')!;
+  assert.equal(node2.spec.unschedulable, true);
+  assert.ok(node2.metadata.annotations['platform-visualizer/cordoned-at']);
+  assert.equal(node2.metadata.annotations['platform-visualizer/operation-id'], 'op-cordon-retry');
+
+  // 2. Uncordon with 1 benign 409 retry removes PV cordon ownership annotations and writes uncordon audit trail
+  state.patches.length = 0;
+  state.nodePatchConflictCount = 1;
+  const uncordoned = await client.uncordonNode('worker-2', {
+    expectedUid: 'node-uid-2',
+    operationId: 'op-uncordon-retry',
+    incidentId: 'inc-uncordon-retry',
+    actor: 'bob',
+  });
+  assert.equal(uncordoned.alreadySchedulable, false);
+  assert.equal(state.patches.length, 2, '1 initial + 1 retry');
+  const node2After = state.nodes.find((n) => n.metadata.name === 'worker-2')!;
+  assert.equal(node2After.spec.unschedulable, false);
+  assert.equal('platform-visualizer/cordoned-at' in node2After.metadata.annotations, false);
+  assert.equal('platform-visualizer/incident-id' in node2After.metadata.annotations, false);
+  assert.equal('platform-visualizer/operation-id' in node2After.metadata.annotations, false);
+  assert.ok(node2After.metadata.annotations['platform-visualizer/last-uncordoned-at']);
+  assert.equal(node2After.metadata.annotations['platform-visualizer/last-uncordon-operation-id'], 'op-uncordon-retry');
+  assert.equal(node2After.metadata.annotations['platform-visualizer/approved-by'], 'bob');
+
+  const inspectedAfterUncordon = await client.inspectNode('worker-2');
+  assert.equal(inspectedAfterUncordon.cordonedByPlatformVisualizer, false);
+
+  // 3. Subsequent manual human `kubectl cordon` (without PV cordon annotations) MUST be refused by a second uncordonNode!
+  state.patches.length = 0;
+  node2After.spec.unschedulable = true;
+  await assert.rejects(
+    () =>
+      client.uncordonNode('worker-2', {
+        operationId: 'op-uncordon-manual',
+        incidentId: 'inc-uncordon-manual',
+        actor: 'bob',
+      }),
+    /not cordoned by Platform Visualizer/i,
+  );
+  assert.equal(state.patches.length, 0);
+
+  // 4. Pinned expectedResourceVersion does NOT retry on 409
+  node2After.spec.unschedulable = false;
+  state.nodePatchConflictCount = 1;
+  await assert.rejects(
+    () =>
+      client.cordonNode('worker-2', {
+        expectedUid: 'node-uid-2',
+        expectedResourceVersion: node2After.metadata.resourceVersion,
+        operationId: 'op-pinned-409',
+        incidentId: 'inc-pinned-409',
+        actor: 'alice',
+        maxCordonedNodePercent: 25,
+      }),
+    (err) => err instanceof KubernetesConflictError,
+  );
+  assert.equal(state.patches.length, 1, 'pinned resourceVersion must NOT retry on 409');
+
+  // 5. Unpinned retry is bounded at 3 attempts (initial + 2 retries)
+  state.patches.length = 0;
+  state.nodePatchConflictCount = 5;
+  await assert.rejects(
+    () =>
+      client.cordonNode('worker-2', {
+        expectedUid: 'node-uid-2',
+        operationId: 'op-bounded-409',
+        incidentId: 'inc-bounded-409',
+        actor: 'alice',
+        maxCordonedNodePercent: 25,
+      }),
+    (err) => err instanceof KubernetesConflictError,
+  );
+  assert.equal(state.patches.length, 3, 'bounded retry must stop after 1 initial + 2 retries');
 });

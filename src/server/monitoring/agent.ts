@@ -679,6 +679,7 @@ function buildExecutionPlan(
     targetReplicaSet?: string;
     targetReplicaSetUid?: string;
     targetTemplateHash?: string;
+    targetSubmittedPayloadHash?: string;
     restoredImages?: string[];
     diffSummary?: string[];
   },
@@ -700,10 +701,12 @@ function buildExecutionPlan(
     const clusterKey = workload.clusterKey ?? fallbackClusterKey;
     const targetRsUid = extras?.targetReplicaSetUid ?? workload.targetReplicaSetUid ?? workload.previousReplicaSetUid;
     const targetHash = extras?.targetTemplateHash ?? workload.previousTemplateHash;
+    const targetSubmittedHash = extras?.targetSubmittedPayloadHash ?? workload.previousSubmittedPayloadHash;
     return {
       operationId: crypto.randomUUID(),
       clusterName: connector.name,
       clusterKey,
+      ...(workload.clusterUid ? { clusterUid: workload.clusterUid } : {}),
       connectorId: connector.id,
       namespace: k8sTarget.namespace,
       resourceKind: k8sTarget.workloadKind,
@@ -719,6 +722,7 @@ function buildExecutionPlan(
       ...(targetRsUid ? { targetReplicaSetUid: targetRsUid } : {}),
       ...(workload.currentTemplateHash ? { currentTemplateHash: workload.currentTemplateHash } : {}),
       ...(targetHash ? { targetTemplateHash: targetHash } : {}),
+      ...(targetSubmittedHash ? { targetSubmittedPayloadHash: targetSubmittedHash } : {}),
       restoredImages: extras?.restoredImages ?? [],
       diffSummary: extras?.diffSummary ?? [],
       capturedAt,
@@ -737,6 +741,7 @@ function buildExecutionPlan(
     operationId: crypto.randomUUID(),
     clusterName: connector.name,
     clusterKey,
+    ...(node.clusterUid ? { clusterUid: node.clusterUid } : {}),
     connectorId: connector.id,
     resourceKind: 'Node',
     resourceName: k8sTarget.nodeName,
@@ -890,6 +895,12 @@ function planRemediations(
     }
 
     if (rollbackStep && state.k8sTarget.workloadKind === 'Deployment' && workload.desiredReplicas > 0) {
+      if (workload.paused) {
+        return {
+          planned: [],
+          decisionSummary: `Deployment ${targetLabel} is paused (spec.paused=true); refusing to roll back or restart a paused Deployment.`,
+        };
+      }
       if (workload.rolledBackByPlatformVisualizer) {
         return {
           planned: [],
@@ -906,6 +917,7 @@ function planRemediations(
             replicaSetName?: string;
             replicaSetUid?: string;
             templateHash?: string;
+            submittedPayloadHash?: string;
             restoredImages: string[];
           }
         | undefined;
@@ -939,6 +951,7 @@ function planRemediations(
           replicaSetName: matchedRs.name,
           ...(matchedRs.uid ? { replicaSetUid: matchedRs.uid } : {}),
           ...(matchedRs.templateHash ? { templateHash: matchedRs.templateHash } : {}),
+          ...(matchedRs.submittedPayloadHash ? { submittedPayloadHash: matchedRs.submittedPayloadHash } : {}),
           restoredImages: matchedRs.images,
         };
       } else {
@@ -960,6 +973,8 @@ function planRemediations(
             replicaSetUid:
               workload.targetReplicaSetUid ?? workload.previousReplicaSetUid ?? matchedPrevRs?.uid,
             templateHash: workload.previousTemplateHash ?? matchedPrevRs?.templateHash,
+            submittedPayloadHash:
+              workload.previousSubmittedPayloadHash ?? matchedPrevRs?.submittedPayloadHash,
             restoredImages: workload.previousRestoredImages ?? matchedPrevRs?.images ?? [],
           };
         }
@@ -980,6 +995,9 @@ function planRemediations(
             ...(chosenTarget.replicaSetName ? { targetReplicaSet: chosenTarget.replicaSetName } : {}),
             ...(chosenTarget.replicaSetUid ? { targetReplicaSetUid: chosenTarget.replicaSetUid } : {}),
             ...(chosenTarget.templateHash ? { targetTemplateHash: chosenTarget.templateHash } : {}),
+            ...(chosenTarget.submittedPayloadHash
+              ? { targetSubmittedPayloadHash: chosenTarget.submittedPayloadHash }
+              : {}),
             restoredImages: chosenTarget.restoredImages,
             diffSummary: workload.revisionDiff?.changes ?? [],
           },
@@ -1059,6 +1077,12 @@ function planRemediations(
     }
 
     if (restartStep && workload.desiredReplicas > 0) {
+      if (state.k8sTarget.workloadKind === 'Deployment' && workload.paused) {
+        return {
+          planned: [],
+          decisionSummary: `Deployment ${targetLabel} is paused (spec.paused=true); refusing to restart a paused Deployment.`,
+        };
+      }
       if (
         (state.k8sTarget.workloadKind === 'StatefulSet' || state.k8sTarget.workloadKind === 'DaemonSet') &&
         workload.updateStrategyType === 'OnDelete'
@@ -2332,6 +2356,17 @@ async function revalidateExecutionPlan(
   // Re-inspect live Kubernetes object to verify UID, generation, revision, replicas, and rollback target RS hash.
   if (plan.resourceKind === 'Node') {
     const liveNode = await k8s.inspectNode(plan.resourceName, deps.signal);
+    if (plan.clusterUid && liveNode.clusterUid !== plan.clusterUid) {
+      failStaleOrExpiredIncident(
+        incident,
+        remediation,
+        'stale',
+        'Cluster identity drifted',
+        `Cluster kube-system UID changed for Node ${plan.resourceName} (expected ${plan.clusterUid}, found ${liveNode.clusterUid ?? 'unreadable'}); aborting stale remediation.`,
+        `Cluster identity changed since approval was requested for Node ${plan.resourceName}.`,
+        deps,
+      );
+    }
     if (liveNode.uid && liveNode.uid !== plan.resourceUid) {
       failStaleOrExpiredIncident(
         incident,
@@ -2373,6 +2408,7 @@ async function revalidateExecutionPlan(
   }
 
   const liveWorkload = await k8s.inspectWorkload(plan.namespace, plan.resourceName, plan.resourceKind, deps.signal);
+  const clusterUidDrifted = Boolean(plan.clusterUid && liveWorkload.clusterUid !== plan.clusterUid);
   const uidDrifted = Boolean(liveWorkload.uid && liveWorkload.uid !== plan.resourceUid);
   const genDrifted =
     plan.expectedGeneration !== undefined &&
@@ -2397,16 +2433,22 @@ async function revalidateExecutionPlan(
       targetRsDrifted = true;
     } else if (plan.targetTemplateHash && liveTargetRs.templateHash !== plan.targetTemplateHash) {
       targetRsDrifted = true;
+    } else if (
+      plan.targetSubmittedPayloadHash &&
+      liveTargetRs.submittedPayloadHash !== plan.targetSubmittedPayloadHash
+    ) {
+      targetRsDrifted = true;
     }
   }
 
-  if (uidDrifted || genDrifted || revDrifted || replicasDrifted || targetRsDrifted) {
+  if (clusterUidDrifted || uidDrifted || genDrifted || revDrifted || replicasDrifted || targetRsDrifted) {
     const reasons: string[] = [];
+    if (clusterUidDrifted) reasons.push('cluster UID mismatch');
     if (uidDrifted) reasons.push('UID mismatch');
     if (genDrifted) reasons.push('generation mismatch');
     if (revDrifted) reasons.push('currentRevision mismatch');
     if (replicasDrifted) reasons.push('replica count mismatch');
-    if (targetRsDrifted) reasons.push('target ReplicaSet UID/templateHash mismatch');
+    if (targetRsDrifted) reasons.push('target ReplicaSet UID/templateHash/submittedPayloadHash mismatch');
     failStaleOrExpiredIncident(
       incident,
       remediation,
@@ -2434,12 +2476,14 @@ async function executePlannedRemediation(
   incident: Incident,
   config: MonitoringConfig,
   actorName: string,
+  expectedClusterUid?: string,
   signal?: AbortSignal,
 ): Promise<{ summary: string; patchedGeneration?: number; restoredImmediately?: boolean }> {
   const action = remediation.action;
   const common = {
     expectedUid: plan.resourceUid,
     expectedResourceVersion: liveResourceVersion,
+    ...(expectedClusterUid ? { expectedClusterUid } : {}),
     operationId: plan.operationId,
     incidentId: incident.id,
     actor: actorName,
@@ -2459,6 +2503,9 @@ async function executePlannedRemediation(
         ...(targetRev !== undefined ? { targetRevision: targetRev } : {}),
         ...(plan.targetReplicaSetUid ? { expectedTargetReplicaSetUid: plan.targetReplicaSetUid } : {}),
         ...(plan.targetTemplateHash ? { expectedTargetTemplateHash: plan.targetTemplateHash } : {}),
+        ...(plan.targetSubmittedPayloadHash
+          ? { expectedTargetSubmittedPayloadHash: plan.targetSubmittedPayloadHash }
+          : {}),
       });
       return { summary: res.summary, patchedGeneration: res.patchedGeneration };
     }
@@ -2582,6 +2629,7 @@ async function executeRemediationsAndConclude(
       remediation: PlannedRemediation;
       plan: ExecutionPlan;
       liveResourceVersion: string;
+      expectedClusterUid?: string;
       readK8s: KubernetesOperations;
       writeK8s: KubernetesOperations;
     }[] = [];
@@ -2627,6 +2675,93 @@ async function executeRemediationsAndConclude(
         );
       }
 
+      // Independently verify kube-system UID across read/write connections (fail closed if separate remediationKubeconfig is in use).
+      const pinnedConnector =
+        k8sCache.connectors.get(plan.connectorId) ??
+        deps.connectors().find((c) => c.id === plan.connectorId);
+      const resolvedConnectorCfg = pinnedConnector ? deps.resolveConnectorConfig(pinnedConnector) : undefined;
+      const hasSeparateRemediationKubeconfig = Boolean(
+        resolvedConnectorCfg && text(resolvedConnectorCfg, 'remediationKubeconfig'),
+      );
+      const readIdentity = readK8s.getClusterIdentity
+        ? await readK8s.getClusterIdentity(deps.signal, { forceFresh: true })
+        : undefined;
+      const writeIdentity = writeK8s.getClusterIdentity
+        ? await writeK8s.getClusterIdentity(deps.signal, { forceFresh: true })
+        : undefined;
+      let expectedClusterUid: string | undefined = plan.clusterUid ?? readIdentity?.clusterUid;
+
+      if (hasSeparateRemediationKubeconfig) {
+        if (!readIdentity?.clusterUid) {
+          failStaleOrExpiredIncident(
+            incident,
+            remediation,
+            'stale',
+            'Cluster identity unverifiable',
+            `Read kubeconfig for connector "${plan.clusterName}" could not read kube-system UID while separate remediationKubeconfig is configured; aborting remediation.`,
+            'Cannot verify kube-system UID on read kubeconfig while separate remediationKubeconfig is configured.',
+            deps,
+          );
+        }
+        if (!writeIdentity?.clusterUid) {
+          failStaleOrExpiredIncident(
+            incident,
+            remediation,
+            'stale',
+            'Remediation cluster identity unverifiable',
+            `Separate remediationKubeconfig for connector "${plan.clusterName}" could not read kube-system UID; aborting remediation.`,
+            'Cannot verify kube-system UID on separate remediationKubeconfig.',
+            deps,
+          );
+        }
+        if (plan.clusterUid && readIdentity.clusterUid !== plan.clusterUid) {
+          failStaleOrExpiredIncident(
+            incident,
+            remediation,
+            'stale',
+            'Read cluster identity mismatch',
+            `Read kubeconfig kube-system UID (${readIdentity.clusterUid}) does not match execution plan cluster UID (${plan.clusterUid}); aborting remediation.`,
+            `Read cluster identity mismatch (expected ${plan.clusterUid}, found ${readIdentity.clusterUid}).`,
+            deps,
+          );
+        }
+        if (writeIdentity.clusterUid !== readIdentity.clusterUid) {
+          failStaleOrExpiredIncident(
+            incident,
+            remediation,
+            'stale',
+            'Remediation cluster identity mismatch',
+            `Separate remediationKubeconfig kube-system UID (${writeIdentity.clusterUid}) does not match read kubeconfig kube-system UID (${readIdentity.clusterUid}); aborting remediation.`,
+            `Separate remediationKubeconfig points to a different cluster (expected kube-system UID ${readIdentity.clusterUid}, found ${writeIdentity.clusterUid}).`,
+            deps,
+          );
+        }
+        if (plan.clusterUid && writeIdentity.clusterUid !== plan.clusterUid) {
+          failStaleOrExpiredIncident(
+            incident,
+            remediation,
+            'stale',
+            'Remediation cluster identity mismatch',
+            `Separate remediationKubeconfig kube-system UID (${writeIdentity.clusterUid}) does not match execution plan cluster UID (${plan.clusterUid}); aborting remediation.`,
+            `Separate remediationKubeconfig cluster UID mismatch (expected ${plan.clusterUid}, found ${writeIdentity.clusterUid}).`,
+            deps,
+          );
+        }
+        expectedClusterUid = writeIdentity.clusterUid;
+      } else if (expectedClusterUid && writeK8s.getClusterIdentity) {
+        if (!writeIdentity?.clusterUid || writeIdentity.clusterUid !== expectedClusterUid) {
+          failStaleOrExpiredIncident(
+            incident,
+            remediation,
+            'stale',
+            'Cluster identity mismatch',
+            `Write connection kube-system UID (${writeIdentity?.clusterUid ?? 'unreadable'}) does not match expected cluster UID (${expectedClusterUid}); aborting remediation.`,
+            `Cluster identity mismatch on write connection (expected ${expectedClusterUid}, found ${writeIdentity?.clusterUid ?? 'unreadable'}).`,
+            deps,
+          );
+        }
+      }
+
       // Check mutation budgets (per-target and cluster-wide hourly limit)
       const oneHourAgo = new Date(deps.now().getTime() - 60 * 60_000).toISOString();
       const targetAttempts = deps.store.countRecentRemediations(oneHourAgo, canonicalTargetKey);
@@ -2642,7 +2777,7 @@ async function executeRemediationsAndConclude(
         );
       }
 
-      validated.push({ remediation, plan, liveResourceVersion, readK8s, writeK8s });
+      validated.push({ remediation, plan, liveResourceVersion, expectedClusterUid, readK8s, writeK8s });
     }
 
     if (deps.isCancelled?.(incident.id) || deps.signal?.aborted) {
@@ -2652,7 +2787,7 @@ async function executeRemediationsAndConclude(
     transitionIncident(incident, 'remediating', deps.now().toISOString());
     persistIncident(incident, deps);
 
-    for (const { remediation, plan, liveResourceVersion, readK8s, writeK8s } of validated) {
+    for (const { remediation, plan, liveResourceVersion, expectedClusterUid, readK8s, writeK8s } of validated) {
       if (deps.isCancelled?.(incident.id) || deps.signal?.aborted) {
         throw new Error('Playbook run was cancelled');
       }
@@ -2695,6 +2830,7 @@ async function executeRemediationsAndConclude(
           incident,
           preDispatchConfig,
           actorName,
+          expectedClusterUid,
           deps.signal,
         );
       };
