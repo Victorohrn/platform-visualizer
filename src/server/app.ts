@@ -5,10 +5,16 @@ import { bodyLimit } from 'hono/body-limit';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import { advisorConfigInputSchema, analyzeRequestSchema } from '../shared/advisor.ts';
+import {
+  approveRemediationSchema,
+  monitoringConfigInputSchema,
+  playbookInputSchema,
+  triggerTroubleshootingSchema,
+} from '../shared/monitoring.ts';
 import type { AuthConfig } from './auth.ts';
 import { messageOf } from './connectors/contract.ts';
 import { inventorySnapshot } from './connectors/inventory.ts';
-import { InputError, type Platform } from './platform.ts';
+import { InputError, NotFoundError, type Platform } from './platform.ts';
 
 export interface AppOptions {
   auth?: AuthConfig;
@@ -58,6 +64,7 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
 
   app.onError((error, c) => {
     if (error instanceof InputError) return c.json({ error: error.message }, 400);
+    if (error instanceof NotFoundError) return c.json({ error: error.message }, 404);
     console.error(error);
     return c.json({ error: 'Something went wrong on the server. Its log has the details.' }, 500);
   });
@@ -124,6 +131,49 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
   app.delete('/api/advisor/report', (c) => {
     platform.clearAdvisorReport();
     return c.body(null, 204);
+  });
+  app.get('/api/monitoring/config', (c) => c.json(platform.monitoringConfig()));
+  app.put('/api/monitoring/config', async (c) => c.json(platform.saveMonitoringConfig(await readBody(c, monitoringConfigInputSchema))));
+  app.get('/api/monitoring/playbooks', (c) => c.json(platform.playbooks()));
+  app.post('/api/monitoring/playbooks', async (c) => c.json(platform.createPlaybook(await readBody(c, playbookInputSchema)), 201));
+  app.put('/api/monitoring/playbooks/:id', async (c) => {
+    const updated = platform.updatePlaybook(c.req.param('id'), await readBody(c, playbookInputSchema));
+    return updated ? c.json(updated) : c.json({ error: 'That playbook no longer exists' }, 404);
+  });
+  app.delete('/api/monitoring/playbooks/:id', (c) =>
+    platform.deletePlaybook(c.req.param('id')) ? c.body(null, 204) : c.json({ error: 'That playbook override does not exist' }, 404),
+  );
+  app.get('/api/monitoring/incidents', (c) => c.json(platform.incidents()));
+  app.get('/api/monitoring/incidents/:id', (c) => {
+    const found = platform.incident(c.req.param('id'));
+    return found ? c.json(found) : c.json({ error: 'That incident does not exist' }, 404);
+  });
+  app.post('/api/monitoring/troubleshoot', async (c) =>
+    c.json(await platform.triggerTroubleshooting(await readBody(c, triggerTroubleshootingSchema)), 201),
+  );
+  app.post('/api/monitoring/incidents/:id/approve', async (c) =>
+    c.json(await platform.approveRemediation(c.req.param('id'), await readBody(c, approveRemediationSchema))),
+  );
+  app.post('/api/monitoring/incidents/:id/resolve', (c) => {
+    const resolved = platform.resolveIncident(c.req.param('id'));
+    return resolved ? c.json(resolved) : c.json({ error: 'That incident does not exist' }, 404);
+  });
+  app.delete('/api/monitoring/incidents/:id', (c) =>
+    platform.deleteIncident(c.req.param('id')) ? c.body(null, 204) : c.json({ error: 'That incident does not exist' }, 404),
+  );
+  app.post('/api/monitoring/scan', async (c) => c.json(await platform.scanMonitoring()));
+  app.get('/api/monitoring/changes', (c) => {
+    const entityId = c.req.query('entityId')?.trim() || undefined;
+    const rawLimit = c.req.query('limit');
+    let limit = 100;
+    if (rawLimit !== undefined && rawLimit !== '') {
+      const parsed = Number.parseInt(rawLimit, 10);
+      if (!Number.isFinite(parsed) || parsed < 1) {
+        throw new InputError('limit must be a positive integer');
+      }
+      limit = Math.min(parsed, 500);
+    }
+    return c.json(platform.entityChanges({ ...(entityId ? { entityId } : {}), limit }));
   });
   app.get('/api/connector-types', (c) => c.json(platform.connectorTypes()));
   app.get('/api/suggestions', async (c) => c.json(await platform.suggestions()));

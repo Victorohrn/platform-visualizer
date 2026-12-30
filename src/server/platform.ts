@@ -2,8 +2,16 @@ import { EventEmitter } from 'node:events';
 import type { Access } from '../shared/access.ts';
 import type { AdvisorConfigInput, AnalyzeRequest } from '../shared/advisor.ts';
 import type { ConnectorInfo, ConnectorSuggestion, ConnectorTypeInfo, Topology } from '../shared/model.ts';
+import type {
+  ApproveRemediationInput,
+  MonitoringConfigInput,
+  NormalizedPlaybookInput,
+  TriggerTroubleshootingInput,
+} from '../shared/monitoring.ts';
 import { Advisor, AdvisorError } from './advisor.ts';
 import { messageOf, snapshotSchema, type Config, type ConnectorDefinition, type Snapshot } from './connectors/contract.ts';
+import type { K8sClientFactory } from './monitoring/agent.ts';
+import { MonitorEngine, MonitoringInputError, MonitoringNotFoundError } from './monitoring/engine.ts';
 import { resolveSources, type Resolved } from './resolve.ts';
 import type { ConnectorSettings, Store, StoredConnector } from './store.ts';
 
@@ -12,6 +20,16 @@ const SCHEDULER_TICK_MS = 15_000;
 const DETECT_TIMEOUT_MS = 800;
 
 export class InputError extends Error {}
+export class NotFoundError extends Error {}
+
+export interface PlatformOptions {
+  advisorFetch?: typeof fetch;
+  monitoring?: {
+    fetch?: typeof fetch;
+    k8sClientFactory?: K8sClientFactory;
+    now?: () => Date;
+  };
+}
 
 interface Run {
   abort: AbortController;
@@ -23,18 +41,39 @@ export class Platform {
   private readonly runs = new Map<string, Run>();
   private readonly store: Store;
   private readonly advisor: Advisor;
+  private readonly monitor: MonitorEngine;
   private readonly types: Map<string, ConnectorDefinition>;
   private cached: Resolved | undefined;
   private timer: NodeJS.Timeout | undefined;
 
-  constructor(store: Store, types: Map<string, ConnectorDefinition>, options: { advisorFetch?: typeof fetch } = {}) {
+  constructor(store: Store, types: Map<string, ConnectorDefinition>, options: PlatformOptions = {}) {
     this.store = store;
     this.types = types;
     this.advisor = new Advisor(store, this, options.advisorFetch);
+    this.monitor = new MonitorEngine(
+      store,
+      {
+        topology: () => this.topology(),
+        connectors: () => this.store.list(),
+        resolveConnectorConfig: (connector) => withEnvironment(connector.config),
+        triggerSync: (connectorId) => {
+          void this.sync(connectorId);
+        },
+        onChange: () => {
+          this.events.emit('change');
+        },
+      },
+      {
+        fetch: options.monitoring?.fetch ?? options.advisorFetch,
+        k8sClientFactory: options.monitoring?.k8sClientFactory,
+        now: options.monitoring?.now,
+      },
+    );
     this.events.setMaxListeners(0);
   }
 
   start() {
+    this.monitor.start();
     this.syncDue();
     this.timer = setInterval(() => this.syncDue(), SCHEDULER_TICK_MS);
   }
@@ -43,6 +82,7 @@ export class Platform {
     clearInterval(this.timer);
     for (const run of this.runs.values()) run.abort.abort();
     await Promise.all([...this.runs.values()].map((r) => r.done));
+    await this.monitor.stop();
   }
 
   private resolved(): Resolved {
@@ -78,6 +118,82 @@ export class Platform {
       return await this.advisor.analyze(request);
     } catch (error) {
       if (error instanceof AdvisorError) throw new InputError(error.message);
+      throw error;
+    }
+  }
+
+  monitoringConfig() {
+    return this.monitor.getConfig();
+  }
+
+  saveMonitoringConfig(input: MonitoringConfigInput) {
+    return this.monitor.saveConfig(input);
+  }
+
+  playbooks() {
+    return this.monitor.listPlaybooks();
+  }
+
+  playbook(id: string) {
+    return this.monitor.getPlaybook(id);
+  }
+
+  createPlaybook(input: NormalizedPlaybookInput) {
+    return this.monitor.createPlaybook(input);
+  }
+
+  updatePlaybook(id: string, input: NormalizedPlaybookInput) {
+    return this.monitor.updatePlaybook(id, input);
+  }
+
+  deletePlaybook(id: string) {
+    return this.monitor.deletePlaybook(id);
+  }
+
+  incidents(limit?: number) {
+    return this.monitor.listIncidents(limit);
+  }
+
+  incident(id: string) {
+    return this.monitor.getIncident(id);
+  }
+
+  deleteIncident(id: string) {
+    return this.monitor.deleteIncident(id);
+  }
+
+  resolveIncident(id: string) {
+    return this.monitor.resolveIncident(id);
+  }
+
+  entityChanges(options?: { entityId?: string; limit?: number }) {
+    return this.monitor.listChanges(options);
+  }
+
+  scanMonitoring() {
+    return this.monitor.scan();
+  }
+
+  waitForMonitoringIdle() {
+    return this.monitor.waitForIdle();
+  }
+
+  async triggerTroubleshooting(input: TriggerTroubleshootingInput) {
+    try {
+      return await this.monitor.triggerTroubleshooting(input);
+    } catch (error) {
+      if (error instanceof MonitoringNotFoundError) throw new NotFoundError(error.message);
+      if (error instanceof MonitoringInputError) throw new InputError(error.message);
+      throw error;
+    }
+  }
+
+  async approveRemediation(incidentId: string, input: ApproveRemediationInput) {
+    try {
+      return await this.monitor.approveRemediation(incidentId, input);
+    } catch (error) {
+      if (error instanceof MonitoringNotFoundError) throw new NotFoundError(error.message);
+      if (error instanceof MonitoringInputError) throw new InputError(error.message);
       throw error;
     }
   }
@@ -215,7 +331,11 @@ export class Platform {
         warn: (message) => warnings.add(message),
       });
       const snapshot = snapshotSchema.parse(found);
-      if (!cancelled.aborted) this.store.recordSuccess(connector.id, snapshot, [...warnings]);
+      if (!cancelled.aborted) {
+        this.store.recordSuccess(connector.id, snapshot, [...warnings]);
+        this.cached = undefined;
+        void this.monitor.onTopologyChanged();
+      }
     } catch (error) {
       if (cancelled.aborted) return;
       this.store.recordFailure(connector.id, timeout.aborted ? `Gave up after ${SYNC_TIMEOUT_MS / 60_000} minutes` : messageOf(error));
@@ -225,6 +345,7 @@ export class Platform {
   receive(id: string, snapshot: Snapshot) {
     this.store.recordSuccess(id, snapshot, []);
     this.changed();
+    void this.monitor.onTopologyChanged();
   }
 
   pushToken(id: string): string | undefined {
