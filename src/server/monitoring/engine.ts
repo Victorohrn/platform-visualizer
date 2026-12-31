@@ -2060,6 +2060,10 @@ export class MonitorEngine {
         if (!verifiedHealthy) {
           return undefined;
         }
+        const postIdentity = await k8s.getClusterIdentity(verifySignal, { forceFresh: true });
+        if (!postIdentity?.clusterUid || postIdentity.clusterUid !== plan.clusterUid) {
+          return undefined;
+        }
         if (summary) {
           summaries.push(summary);
         }
@@ -2095,15 +2099,33 @@ export class MonitorEngine {
       }
 
       const liveConnectorById = new Map(liveConnectors.map((c) => [c.id, c]));
-      let liveObsLatestMs = Number.NaN;
-      for (const sourceId of liveEntity.sources) {
-        const ts = liveConnectorById.get(sourceId)?.lastSuccessAt;
-        if (!ts) continue;
-        const parsedMs = Date.parse(ts);
-        if (Number.isFinite(parsedMs) && (!Number.isFinite(liveObsLatestMs) || parsedMs > liveObsLatestMs)) {
-          liveObsLatestMs = parsedMs;
+      const latestEntitySuccessMs = (entity: Entity): number => {
+        let latestMs = Number.NaN;
+        for (const sourceId of entity.sources) {
+          const ts = liveConnectorById.get(sourceId)?.lastSuccessAt;
+          if (!ts) continue;
+          const parsedMs = Date.parse(ts);
+          if (Number.isFinite(parsedMs) && (!Number.isFinite(latestMs) || parsedMs > latestMs)) {
+            latestMs = parsedMs;
+          }
         }
-      }
+        return latestMs;
+      };
+      const hasFailedSourceSync = (entity: Entity): boolean => {
+        for (const sourceId of entity.sources) {
+          const conn = liveConnectorById.get(sourceId);
+          if (!conn?.lastError) continue;
+          if (!conn.lastAttemptAt) return true;
+          const attemptMs = Date.parse(conn.lastAttemptAt);
+          const successMs = conn.lastSuccessAt ? Date.parse(conn.lastSuccessAt) : Number.NaN;
+          if (!Number.isFinite(successMs) || !Number.isFinite(attemptMs) || attemptMs >= successMs) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      const liveObsLatestMs = latestEntitySuccessMs(liveEntity);
       const updatedMs = Date.parse(latestIncident.updatedAt);
       const evidenceMs = latestIncident.evidenceCapturedAt
         ? Date.parse(latestIncident.evidenceCapturedAt)
@@ -2112,7 +2134,12 @@ export class MonitorEngine {
         Number.isFinite(updatedMs) ? updatedMs : 0,
         Number.isFinite(evidenceMs) ? evidenceMs : 0,
       );
-      if (!Number.isFinite(liveObsLatestMs) || referenceMs <= 0 || liveObsLatestMs <= referenceMs) {
+      if (
+        !Number.isFinite(liveObsLatestMs) ||
+        referenceMs <= 0 ||
+        liveObsLatestMs <= referenceMs ||
+        hasFailedSourceSync(liveEntity)
+      ) {
         return undefined;
       }
 
@@ -2132,9 +2159,25 @@ export class MonitorEngine {
           !liveConnector ||
           liveConnector.type !== 'kubernetes' ||
           !liveConnector.enabled ||
+          Boolean(liveConnector.lastError) ||
           computeConnectorConfigHash(liveConnector) !== plan.connectorConfigHash
         ) {
           return undefined;
+        }
+
+        if (plan.targetEntityId) {
+          const liveTargetEntity = liveTopology.entities.find((e) => e.id === plan.targetEntityId);
+          if (!liveTargetEntity || liveTargetEntity.status !== 'up') {
+            return undefined;
+          }
+          const targetObsLatestMs = latestEntitySuccessMs(liveTargetEntity);
+          if (
+            !Number.isFinite(targetObsLatestMs) ||
+            targetObsLatestMs <= referenceMs ||
+            hasFailedSourceSync(liveTargetEntity)
+          ) {
+            return undefined;
+          }
         }
 
         const sourceEntity = plan.sourceEntityId
@@ -2155,6 +2198,7 @@ export class MonitorEngine {
             plan.resourceName,
             plan.resourceUid,
             plan.sourceEntityId ?? liveEntity.id,
+            plan.targetEntityId ?? liveEntity.id,
           )
         ) {
           return undefined;

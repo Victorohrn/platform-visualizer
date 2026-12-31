@@ -302,9 +302,27 @@ export function snapshotWorkloadUidMatches(
   name: string,
   resourceUid: string,
   sourceEntityId?: string,
+  targetEntityId?: string,
 ): boolean {
   const snapshot = store.snapshot(connectorId);
   if (!snapshot) return true;
+
+  const expectedRawId = `workload:${resourceUid}`;
+  const prefix = `${connectorId}:`;
+
+  if (targetEntityId) {
+    const targetRawId = targetEntityId.startsWith(prefix)
+      ? targetEntityId.slice(prefix.length)
+      : targetEntityId;
+    if (targetRawId.startsWith('workload:')) {
+      if (targetRawId !== expectedRawId) {
+        return false;
+      }
+      if (!snapshot.entities.some((e) => e.id === expectedRawId)) {
+        return false;
+      }
+    }
+  }
 
   const expectedNamespace = namespace || 'default';
   const matchingWorkloads = snapshot.entities.filter(
@@ -313,16 +331,21 @@ export function snapshotWorkloadUidMatches(
       e.name === name &&
       (e.group || 'default') === expectedNamespace,
   );
+  if (matchingWorkloads.length === 0) {
+    if (snapshot.entities.some((e) => e.id.startsWith('workload:'))) {
+      return false;
+    }
+    return true;
+  }
+
   const hasUidKeyedWorkload = matchingWorkloads.some((e) => e.id.startsWith('workload:'));
   if (!hasUidKeyedWorkload) return true;
 
-  const expectedRawId = `workload:${resourceUid}`;
   if (!matchingWorkloads.some((e) => e.id === expectedRawId)) {
     return false;
   }
 
   if (sourceEntityId) {
-    const prefix = `${connectorId}:`;
     const sourceRawId = sourceEntityId.startsWith(prefix)
       ? sourceEntityId.slice(prefix.length)
       : sourceEntityId;
@@ -1179,6 +1202,7 @@ function planRemediations(
         state.k8sTarget.name,
         workload.uid,
         state.k8sTarget.routedFrom?.id,
+        state.k8sTarget.entity.id,
       )
     ) {
       return {
@@ -2989,6 +3013,7 @@ async function revalidateExecutionPlan(
     plan.resourceName,
     plan.resourceUid,
     plan.sourceEntityId ?? incident.entityId,
+    plan.targetEntityId ?? incident.entityId,
   );
   const clusterUidDrifted = Boolean(plan.clusterUid && liveWorkload.clusterUid !== plan.clusterUid);
   const uidDrifted = Boolean(liveWorkload.uid && liveWorkload.uid !== plan.resourceUid);
@@ -3264,6 +3289,7 @@ function assertDispatchAuthorized(
       plan.resourceName,
       plan.resourceUid,
       plan.sourceEntityId ?? incident.entityId,
+      plan.targetEntityId ?? incident.entityId,
     )
   ) {
     throw new MonitoringConflictError(
@@ -4328,16 +4354,18 @@ async function executeRemediationsAndConclude(
   let verificationCompletedAtMs = deps.now().getTime();
   let obsAtVerificationMs = Number.NaN;
   let targetObsAtVerificationMs = Number.NaN;
-  const captureVerificationBaseline = (): void => {
+  let verificationBaselineCaptured = false;
+  const captureVerificationBaseline = (plan?: ExecutionPlan): void => {
+    verificationBaselineCaptured = true;
     verificationCompletedAtMs = deps.now().getTime();
     const snapTopology = deps.topology();
     const snapConnectors = deps.connectors();
     const snapEntity = snapTopology.entities.find((e) => e.id === incident.entityId);
     obsAtVerificationMs = latestEntityObservationMs(snapEntity, snapConnectors);
-    const executedPlan = executedWorkloadPlan ?? executedNodePlan;
+    const effectivePlan = plan ?? executedWorkloadPlan ?? executedNodePlan;
     const snapTargetEntity =
-      executedPlan?.targetEntityId && executedPlan.targetEntityId !== incident.entityId
-        ? snapTopology.entities.find((e) => e.id === executedPlan.targetEntityId)
+      effectivePlan?.targetEntityId && effectivePlan.targetEntityId !== incident.entityId
+        ? snapTopology.entities.find((e) => e.id === effectivePlan.targetEntityId)
         : undefined;
     targetObsAtVerificationMs = latestEntityObservationMs(snapTargetEntity, snapConnectors);
   };
@@ -4396,6 +4424,7 @@ async function executeRemediationsAndConclude(
           data: { verification },
         });
         if (workloadVerifiedHealthy) {
+          captureVerificationBaseline(executedWorkloadPlan);
           const clusterIdentityError = await verifyPostRemediationClusterIdentity(
             k8s,
             executedWorkloadClusterUid,
@@ -4440,7 +4469,9 @@ async function executeRemediationsAndConclude(
     } else {
       verifiedUnhealthy = true;
     }
-    captureVerificationBaseline();
+    if (!verificationBaselineCaptured) {
+      captureVerificationBaseline(executedWorkloadPlan);
+    }
   } else if (anyExecuted && executedNodePlan && executedNodeAction) {
     let nodeVerifiedRestored = false;
     const readK8s = await getK8sClient(incident, state, deps, k8sCache, executedNodePlan.connectorId, 'read');
@@ -4465,6 +4496,7 @@ async function executeRemediationsAndConclude(
               ? liveNode.ready === true && liveNode.unschedulable === false
               : liveNode.ready === true;
           if (nodeVerifiedRestored) {
+            captureVerificationBaseline(executedNodePlan);
             const clusterIdentityError = await verifyPostRemediationClusterIdentity(
               readK8s,
               executedNodeClusterUid,
@@ -4505,7 +4537,9 @@ async function executeRemediationsAndConclude(
         });
       }
     }
-    captureVerificationBaseline();
+    if (!verificationBaselineCaptured) {
+      captureVerificationBaseline(executedNodePlan);
+    }
   } else {
     captureVerificationBaseline();
   }
