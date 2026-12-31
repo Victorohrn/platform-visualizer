@@ -542,6 +542,14 @@ function isWorkloadCurrentlyHealthy(workload: WorkloadInspection): boolean {
   );
 }
 
+function findNotableK8sEvent(events: readonly K8sEventSummary[]): K8sEventSummary | undefined {
+  return events.find(
+    (e) =>
+      e.type === 'Warning' ||
+      /ScalingReplicaSet|SuccessfulCreate|Failed|BackOff|OOM|Unhealthy|NodeNotReady/i.test(e.reason),
+  );
+}
+
 function buildChangeCorrelation(
   state: DiagnosticState,
   incident: Incident,
@@ -590,11 +598,7 @@ function buildChangeCorrelation(
     };
   }
 
-  const notableEvent = state.events.find(
-    (e) =>
-      e.type === 'Warning' ||
-      /ScalingReplicaSet|SuccessfulCreate|Failed|BackOff|OOM|Unhealthy|NodeNotReady/i.test(e.reason),
-  );
+  const notableEvent = findNotableK8sEvent(state.events);
 
   const entityIds = new Set<string>();
   if (state.targetEntity) entityIds.add(state.targetEntity.id);
@@ -1651,6 +1655,138 @@ function buildHeuristicRca(
   };
 }
 
+function buildAiDeterministicEvidence(state: DiagnosticState, incident?: Incident): string[] {
+  const evidence: string[] = [];
+
+  if (state.workloadInspection) {
+    evidence.push(state.workloadInspection.summary);
+    if (state.workloadInspection.revisionDiff && state.workloadInspection.revisionDiff.changes.length > 0) {
+      const diff = state.workloadInspection.revisionDiff;
+      const mgr = diff.fieldManager ?? diff.actor;
+      evidence.push(
+        `Revision diff (rev ${diff.fromRevision} -> rev ${diff.toRevision}${mgr ? `, fieldManager: ${mgr}` : ''}): ${diff.changes.slice(0, 10).join('; ')}`,
+      );
+    }
+    for (const pod of state.workloadInspection.pods.slice(0, 3)) {
+      if (!pod.ready || pod.failingReasons.length > 0) {
+        evidence.push(
+          `Pod ${pod.name} (${pod.phase}, restarts: ${pod.restarts}): ${pod.failingReasons.join(', ') || 'not ready'}`,
+        );
+      }
+    }
+  }
+
+  if (state.nodeInspection) {
+    evidence.push(state.nodeInspection.summary);
+    for (const cond of state.nodeInspection.failingConditions) {
+      evidence.push(`Node condition ${cond.type}=${cond.status}${cond.reason ? ` (${cond.reason})` : ''}`);
+    }
+  }
+
+  if (state.dependencyCheck) {
+    if (state.dependencyCheck.backingWorkload) {
+      const bw = state.dependencyCheck.backingWorkload;
+      evidence.push(`Routed to backing ${bw.workloadKind} ${bw.namespace}/${bw.name} (status: ${bw.status})`);
+    }
+    if (state.dependencyCheck.upstreamDown.length > 0) {
+      evidence.push(
+        `Upstream dependencies down: ${state.dependencyCheck.upstreamDown.map((u) => `${u.name} (${u.kind})`).join(', ')}`,
+      );
+    }
+    if (state.dependencyCheck.downstreamDownNames.length > 0) {
+      evidence.push(`Downstream blast radius (down): ${state.dependencyCheck.downstreamDownNames.join(', ')}`);
+    }
+  }
+
+  for (const event of state.events.filter((e) => e.type === 'Warning').slice(0, 4)) {
+    evidence.push(
+      `K8s Warning [${event.reason}] on ${event.involvedKind}/${event.involvedName} (count=${event.count})`,
+    );
+  }
+
+  for (const change of state.recentChanges.slice(0, 3)) {
+    evidence.push(`Topology history (${change.timestamp}): ${change.summary}`);
+  }
+
+  if (state.verification) {
+    evidence.push(`Post-remediation verification: ${state.verification.summary}`);
+  }
+
+  if (evidence.length === 0 && incident) {
+    evidence.push(`Incident opened: ${incident.triggerReason}`);
+  }
+
+  return evidence.map((line) => redactText(line));
+}
+
+function buildAiChangeCorrelation(state: DiagnosticState, heuristic: RcaReport): ChangeCorrelation {
+  const suspected = heuristic.changeCorrelation.suspectedChange;
+  if (!suspected) {
+    return heuristic.changeCorrelation;
+  }
+
+  switch (suspected.source) {
+    case 'kubernetes_event': {
+      const notableEvent = findNotableK8sEvent(state.events);
+      if (notableEvent) {
+        return redactRecord({
+          changeDetected: heuristic.changeCorrelation.changeDetected,
+          summary: `No recent rollout or configuration diff was detected; Kubernetes reported ${notableEvent.reason} on ${notableEvent.involvedKind}/${notableEvent.involvedName} (count=${notableEvent.count}).`,
+          suspectedChange: {
+            source: 'kubernetes_event',
+            description: `${notableEvent.involvedKind}/${notableEvent.involvedName} ${notableEvent.reason} (count=${notableEvent.count})`,
+            ...(notableEvent.timestamp ? { changedAt: notableEvent.timestamp } : {}),
+          },
+        }) as ChangeCorrelation;
+      }
+      return {
+        changeDetected: heuristic.changeCorrelation.changeDetected,
+        summary: 'No recent rollout or configuration diff was detected; a Kubernetes event was reported.',
+        suspectedChange: {
+          source: 'kubernetes_event',
+          description: 'Kubernetes event reported.',
+          ...(suspected.changedAt ? { changedAt: suspected.changedAt } : {}),
+        },
+      };
+    }
+    case 'kubernetes_revision': {
+      const diff = state.workloadInspection?.revisionDiff;
+      if (diff && diff.changes.length > 0) {
+        const fieldManager = diff.fieldManager ?? diff.actor;
+        return redactRecord({
+          changeDetected: true,
+          summary: `Recent rollout changed revision ${diff.fromRevision} to rev ${diff.toRevision}: ${diff.changes[0]}.`,
+          suspectedChange: {
+            source: 'kubernetes_revision',
+            description: `Rollout from revision ${diff.fromRevision} (${diff.fromReplicaSet}) to revision ${diff.toRevision} (${diff.toReplicaSet})`,
+            ...(diff.changedAt ? { changedAt: diff.changedAt } : {}),
+            ...(fieldManager ? { actor: `fieldManager:${fieldManager}` } : {}),
+            diff: diff.changes.slice(0, 10),
+          },
+        }) as ChangeCorrelation;
+      }
+      return {
+        changeDetected: heuristic.changeCorrelation.changeDetected,
+        summary: 'Recent Kubernetes revision rollout correlated with the outage.',
+        suspectedChange: {
+          source: 'kubernetes_revision',
+          description: 'Kubernetes revision rollout detected.',
+          ...(suspected.changedAt ? { changedAt: suspected.changedAt } : {}),
+          ...(suspected.actor ? { actor: suspected.actor } : {}),
+          ...(suspected.diff ? { diff: suspected.diff.slice(0, 10) } : {}),
+        },
+      };
+    }
+    case 'dependency':
+    case 'topology_history':
+      return redactRecord(heuristic.changeCorrelation) as ChangeCorrelation;
+    default: {
+      const _exhaustive: never = suspected.source;
+      throw new Error(`Unhandled suspected change source: ${String(_exhaustive)}`);
+    }
+  }
+}
+
 function buildAdvisoryRcaPrompts(
   incident: Incident,
   playbook: Playbook,
@@ -1698,33 +1834,11 @@ function buildAdvisoryRcaPrompts(
     (r) => `[${r.status}] ${r.action} on ${r.target}${r.result ? `: ${redactText(r.result)}` : ''}`,
   );
 
-  // Strip arbitrary K8s event free-text from deterministic findings before outbound AI telemetry.
-  const aiChangeCorrelation: ChangeCorrelation =
-    heuristic.changeCorrelation.suspectedChange?.source === 'kubernetes_event'
-      ? {
-          changeDetected: heuristic.changeCorrelation.changeDetected,
-          summary: heuristic.changeCorrelation.summary.replace(
-            /(Kubernetes reported [^:\r\n]+):[\s\S]*$/,
-            '$1.',
-          ),
-          suspectedChange: {
-            source: 'kubernetes_event',
-            description: heuristic.changeCorrelation.suspectedChange.description.replace(
-              /^([^:\r\n]+):[\s\S]*$/,
-              '$1',
-            ),
-            ...(heuristic.changeCorrelation.suspectedChange.changedAt
-              ? { changedAt: heuristic.changeCorrelation.suspectedChange.changedAt }
-              : {}),
-          },
-        }
-      : heuristic.changeCorrelation;
+  // Build AI-safe deterministic findings purely from typed allowlisted fields (never regex-stripping prose).
+  const aiChangeCorrelation = buildAiChangeCorrelation(state, heuristic);
+  const aiEvidence = buildAiDeterministicEvidence(state, incident);
 
-  const aiEvidence = heuristic.evidence
-    .filter((line) => !/^Pod .+ log excerpt:/i.test(line))
-    .map((line) => line.replace(/^(K8s Warning \[[^\]]+\] on [^:\r\n]+):[\s\S]*$/, '$1'));
-
-  // Strict allowlist of safe fields — NEVER serialize raw un-allowlisted objects, pod logs, or K8s event free-text into AI prompts.
+  // Strict allowlist of safe fields — NEVER serialize raw un-allowlisted objects, pod logs, K8s event free-text, or untrusted change-cause into AI prompts.
   const sanitizedTelemetry = redactRecord({
     entityName: incident.entityName,
     entityKind: incident.entityKind,

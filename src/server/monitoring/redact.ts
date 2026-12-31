@@ -5,19 +5,22 @@ const REDACTED_PRIVATE_KEY = '[REDACTED_PRIVATE_KEY]';
 const REDACTED_JWT = '[REDACTED_JWT]';
 const REDACTED_AWS_KEY = '[REDACTED_AWS_KEY]';
 const REDACTED_TOKEN = '[REDACTED_TOKEN]';
+const TRUNCATED_FOR_REDACTION = '...[TRUNCATED_FOR_REDACTION]';
+
+export const MAX_REDACT_INPUT_CHARS = 65_536;
 
 const PEM_PRIVATE_KEY_RE =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
+  /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|$)/g;
 
 const SLACK_WEBHOOK_RE = /\b(https?:\/\/hooks\.slack\.com\/services\/)[A-Za-z0-9/_-]+/gi;
 
 const URL_CREDENTIALS_RE =
-  /\b([a-z][a-z0-9+.-]*:\/\/)([^\s/?#'"]+)@([^\s/?#'"]+)/gi;
+  /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31}:\/\/)([^\s/?#'"]+)@([^\s/?#'"@]+)/gi;
 
 const AUTH_HEADER_SCHEME_RE =
-  /\b(Authorization\s*[:=]\s*(?:Bearer|Basic|Token|ApiKey|Digest)\s+)[^\s'",;]+/gi;
+  /\b(Authorization[ \t]*[:=][ \t]*(?:Bearer|Basic|Token|ApiKey|Digest)[ \t]+)[^\s'",;]+/gi;
 
-const BEARER_OR_BASIC_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const BEARER_OR_BASIC_RE = /\b(Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]{6,}/gi;
 
 const JWT_RE =
   /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g;
@@ -29,11 +32,11 @@ const VENDOR_TOKEN_RE =
   /(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gl(?:pat|rt|dt)-[A-Za-z0-9_-]{16,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})(?![A-Za-z0-9_-])/g;
 
 const AZURE_ACCOUNT_KEY_RE =
-  /(?<![A-Za-z0-9_.-])((?:AccountKey|SharedAccessKey)\s*=\s*)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s&,;'"}\]]+)/gi;
+  /(?<![A-Za-z0-9_.-])((?:AccountKey|SharedAccessKey)[ \t]*=[ \t]*)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*(?:"|(?=\r|\n|$))|'(?:\\.|[^'\\\r\n])*(?:'|(?=\r|\n|$))|[^\s&,;'"}\]]+)/gi;
 
-const SET_COOKIE_HEADER_RE = /(?<![A-Za-z0-9-])(Set-Cookie\s*:\s*)([^=;\r\n]+)=([^;\r\n]+)/gi;
+const SET_COOKIE_HEADER_RE = /(?<![A-Za-z0-9-])(Set-Cookie[ \t]*:[ \t]*)([^=;\r\n]+)=([^;\r\n]+)/gi;
 
-const COOKIE_HEADER_RE = /(?<![A-Za-z0-9-])(Cookie\s*:\s*)([^\r\n]+)/gi;
+const COOKIE_HEADER_RE = /(?<![A-Za-z0-9-])(Cookie[ \t]*:[ \t]*)([^\r\n]+)/gi;
 
 const QUERY_SENSITIVE_KEY_RE =
   /(?:^(?:sig|signature|key)$|x-amz-(?:signature|credential|security-token))/i;
@@ -41,38 +44,24 @@ const QUERY_SENSITIVE_KEY_RE =
 const URL_QUERY_PARAM_RE =
   /([?&])([A-Za-z0-9_.-]{1,128})=(\[REDACTED(?:_[A-Z0-9_]+)?\]|[^&\s#'"}\]]+)/g;
 
-const CLI_MYSQL_ATTACHED_RE =
-  /\b((?:mysql|mysqldump|mysqladmin)\b[^\r\n]*?\s-p)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;'"}\]]+)/gi;
+const CLI_TOOL_HINT_RE = /\b(?:mysql(?:dump|admin)?|redis-cli|curl)\b/i;
 
-const CLI_MYSQL_SPACED_RE =
-  /\b((?:mysql|mysqldump|mysqladmin)\b[^\r\n]*?\s-p\s+)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s-,;'"}\]][^\s,;'"}\]]*)/gi;
-
-const CLI_REDIS_ATTACHED_RE =
-  /\b(redis-cli\b[^\r\n]*?\s-a)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;'"}\]]+)/gi;
-
-const CLI_REDIS_SPACED_RE =
-  /\b(redis-cli\b[^\r\n]*?\s-a\s+)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s-,;'"}\]][^\s,;'"}\]]*)/gi;
-
-const CLI_CURL_ATTACHED_RE =
-  /\b(curl\b[^\r\n]*?\s(?:-u|--(?:proxy-)?user=))(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;'"}\]]+)/gi;
-
-const CLI_CURL_SPACED_RE =
-  /\b(curl\b[^\r\n]*?\s(?:-u|--(?:proxy-)?user)\s+)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s-,;'"}\]][^\s,;'"}\]]*)/gi;
+const REDACTED_TOKEN_STICKY_RE = /\[REDACTED(?:_[A-Z0-9_]+)?\]/y;
 
 const CLI_LONG_FLAG_RE =
-  /(?<!\S)(--[A-Za-z0-9][A-Za-z0-9_-]{1,64})(?:(=)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;'"}\]]+)|(\s+)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s-,;'"}\]][^\s,;'"}\]]*))/g;
+  /(?<!\S)(--[A-Za-z0-9][A-Za-z0-9_-]{1,64})(?:(=)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*(?:"|(?=\r|\n|$))|'(?:\\.|[^'\\\r\n])*(?:'|(?=\r|\n|$))|[^\s,;'"}\]]+)|([ \t]+)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*(?:"|(?=\r|\n|$))|'(?:\\.|[^'\\\r\n])*(?:'|(?=\r|\n|$))|[^\s-,;'"}\]][^\s,;'"}\]]*))/g;
 
 const JSON_KV_RE =
-  /("(?:\\.|[^"\\]){1,128}")(\s*:\s*)(?:"((?:\\.|[^"\\])*)"|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)|(\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s,}\][{"']+))/g;
+  /("(?:\\.|[^"\\\r\n]){1,128}")(\s*:\s*)(?:"((?:\\.|[^"\\\r\n])*)(?:"|(?=\r|\n|$))|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)|(\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s,}\][{"']+))/g;
 
-const MULTIWORD_PASSWORD_RE =
-  /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]*(?:password|passwd|passphrase)[A-Za-z0-9_.-]*)(\s*=\s*|:(?!\/\/)\s*)(\[REDACTED(?:_[A-Z0-9_]+)?\]|(?:(?![\r\n;,&'"}\]]|\s+[A-Za-z0-9_.-]+(?:\s*=|:\s)).)+)/gi;
+const PASSWORD_KEY_SEP_RE =
+  /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}(?:password|passwd|passphrase)[A-Za-z0-9_.-]{0,64})([ \t]*=[ \t]*|:(?!\/\/)[ \t]*)/gi;
 
 const ASSIGNMENT_KV_RE =
-  /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{2,128})(\s*=\s*|:(?!\/\/)\s*)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s&,;'"}\]])+)/g;
+  /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{2,128})([ \t]*=[ \t]*|:(?!\/\/)[ \t]*)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*(?:"|(?=\r|\n|$))|'(?:\\.|[^'\\\r\n])*(?:'|(?=\r|\n|$))|(?:[^\s&,;'"}\]\[]|\[REDACTED(?:_[A-Z0-9_]+)?\]|\[(?!REDACTED(?:_[A-Z0-9_]+)?\]))+)/g;
 
 const SPACE_ENV_RE =
-  /(?<![A-Za-z0-9_.-])([A-Z][A-Z0-9_]{2,127})(\s+)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s&,;'"}\]=])+)(?!\s*=)/g;
+  /(?<![A-Za-z0-9_.-])([A-Z][A-Z0-9_]{2,127})([ \t]+)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*(?:"|(?=\r|\n|$))|'(?:\\.|[^'\\\r\n])*(?:'|(?=\r|\n|$))|[^\s&,;'"}\]=]+)(?=$|[\s&,;'"}\]])(?![ \t]*=)/g;
 
 const ENV_ENGLISH_STOPWORDS = new Set([
   'is',
@@ -101,8 +90,346 @@ const SENSITIVE_KEY_RE =
   /(?:password|passwd|passphrase|secret|token|api[_.-]?key|apikey|access[_.-]?key|account[_.-]?key|private[_.-]?key|client[_.-]?secret|authorization|credential|cookie|session[_.-]?key|signing[_.-]?key|bearer|webhook|(?:^|[_.-])(?:pass|pwd|pin|dsn|private|cert|certificate|key[_.-]?id)(?:$|[_.-])|(?:^|[_.-])auth(?:$|[_.-](?:token|key|secret|pass|password|header|value|data|cred|credentials|string|code)))/i;
 
 const JSON_NUMBER_STICKY_RE = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
-const MAX_ENV_OBJECT_SCAN_CHARS = 8192;
 const MAX_ENV_OBJECT_PROPS = 32;
+const MAX_ENV_NESTED_DEPTH = 8;
+const MAX_ENV_NESTED_VALUE_CHARS = 2048;
+
+function isHorizontalWs(ch: number): boolean {
+  return ch === 32 || ch === 9;
+}
+
+function isWordChar(ch: number): boolean {
+  return (
+    (ch >= 65 && ch <= 90) ||
+    (ch >= 97 && ch <= 122) ||
+    (ch >= 48 && ch <= 57) ||
+    ch === 95 ||
+    ch === 45
+  );
+}
+
+function isKeyChar(ch: number): boolean {
+  return isWordChar(ch) || ch === 46;
+}
+
+function isMultiwordHardDelimiter(ch: number): boolean {
+  return (
+    ch === 10 ||
+    ch === 13 ||
+    ch === 59 ||
+    ch === 38 ||
+    ch === 44 ||
+    ch === 39 ||
+    ch === 34 ||
+    ch === 125 ||
+    ch === 93
+  );
+}
+
+function isCliValueDelimiter(ch: number): boolean {
+  return (
+    ch === 32 ||
+    ch === 9 ||
+    ch === 10 ||
+    ch === 13 ||
+    ch === 44 ||
+    ch === 59 ||
+    ch === 39 ||
+    ch === 34 ||
+    ch === 125 ||
+    ch === 93
+  );
+}
+
+function readCliValueToken(
+  line: string,
+  pos: number,
+  allowLeadingDash: boolean,
+): { end: number; alreadyRedacted: boolean } | undefined {
+  if (pos >= line.length) return undefined;
+
+  REDACTED_TOKEN_STICKY_RE.lastIndex = pos;
+  const redMatch = REDACTED_TOKEN_STICKY_RE.exec(line);
+  if (redMatch) {
+    return { end: pos + redMatch[0].length, alreadyRedacted: true };
+  }
+
+  const first = line.charCodeAt(pos);
+  if (first === 34 || first === 39) {
+    let p = pos + 1;
+    while (p < line.length) {
+      const ch = line.charCodeAt(p);
+      if (ch === 92 && p + 1 < line.length) {
+        p += 2;
+        continue;
+      }
+      if (ch === first) {
+        return { end: p + 1, alreadyRedacted: false };
+      }
+      p += 1;
+    }
+    return { end: line.length, alreadyRedacted: false };
+  }
+
+  if (!allowLeadingDash && first === 45) return undefined;
+
+  let p = pos;
+  while (p < line.length && !isCliValueDelimiter(line.charCodeAt(p))) {
+    p += 1;
+  }
+  if (p === pos) return undefined;
+  return { end: p, alreadyRedacted: false };
+}
+
+function matchCliTool(line: string, pos: number): { tool: 'mysql' | 'redis' | 'curl'; end: number } | undefined {
+  const candidates: readonly { prefix: string; tool: 'mysql' | 'redis' | 'curl' }[] = [
+    { prefix: 'mysqldump', tool: 'mysql' },
+    { prefix: 'mysqladmin', tool: 'mysql' },
+    { prefix: 'mysql', tool: 'mysql' },
+    { prefix: 'redis-cli', tool: 'redis' },
+    { prefix: 'curl', tool: 'curl' },
+  ];
+  for (const { prefix, tool } of candidates) {
+    const end = pos + prefix.length;
+    if (end > line.length) continue;
+    if (line.slice(pos, end).toLowerCase() !== prefix) continue;
+    if (end < line.length && isWordChar(line.charCodeAt(end))) continue;
+    return { tool, end };
+  }
+  return undefined;
+}
+
+function redactCliLine(line: string): string {
+  if (!CLI_TOOL_HINT_RE.test(line)) return line;
+
+  const replacements: { start: number; end: number }[] = [];
+  let activeTool: 'mysql' | 'redis' | 'curl' | null = null;
+  let i = 0;
+
+  while (i < line.length) {
+    const ch = line.charCodeAt(i);
+    if (isHorizontalWs(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === 59 || ch === 124 || ch === 38) {
+      activeTool = null;
+      i += 1;
+      continue;
+    }
+
+    if (i === 0 || !isWordChar(line.charCodeAt(i - 1))) {
+      const matchedTool = matchCliTool(line, i);
+      if (matchedTool) {
+        activeTool = matchedTool.tool;
+        i = matchedTool.end;
+        continue;
+      }
+    }
+
+    if (activeTool !== null && ch === 45 && (i === 0 || isHorizontalWs(line.charCodeAt(i - 1)))) {
+      const rest2 = line.slice(i, i + 2).toLowerCase();
+      if ((activeTool === 'mysql' && rest2 === '-p') || (activeTool === 'redis' && rest2 === '-a') || (activeTool === 'curl' && rest2 === '-u')) {
+        if (i + 2 < line.length && isHorizontalWs(line.charCodeAt(i + 2))) {
+          let valStart = i + 2;
+          while (valStart < line.length && isHorizontalWs(line.charCodeAt(valStart))) {
+            valStart += 1;
+          }
+          const token = readCliValueToken(line, valStart, false);
+          if (token) {
+            if (!token.alreadyRedacted) {
+              replacements.push({ start: valStart, end: token.end });
+            }
+            i = token.end;
+            continue;
+          }
+          i = valStart;
+          continue;
+        }
+        if (i + 2 < line.length) {
+          const token = readCliValueToken(line, i + 2, true);
+          if (token) {
+            if (!token.alreadyRedacted) {
+              replacements.push({ start: i + 2, end: token.end });
+            }
+            i = token.end;
+            continue;
+          }
+        }
+      } else if (activeTool === 'curl') {
+        let flagLen = 0;
+        const lower12 = line.slice(i, i + 12).toLowerCase();
+        if (lower12 === '--proxy-user') {
+          flagLen = 12;
+        } else if (lower12.startsWith('--user')) {
+          flagLen = 6;
+        }
+        if (flagLen > 0) {
+          const flagEnd = i + flagLen;
+          if (flagEnd < line.length && line.charCodeAt(flagEnd) === 61) {
+            const token = readCliValueToken(line, flagEnd + 1, true);
+            if (token) {
+              if (!token.alreadyRedacted) {
+                replacements.push({ start: flagEnd + 1, end: token.end });
+              }
+              i = token.end;
+              continue;
+            }
+          } else if (flagEnd < line.length && isHorizontalWs(line.charCodeAt(flagEnd))) {
+            let valStart = flagEnd;
+            while (valStart < line.length && isHorizontalWs(line.charCodeAt(valStart))) {
+              valStart += 1;
+            }
+            const token = readCliValueToken(line, valStart, false);
+            if (token) {
+              if (!token.alreadyRedacted) {
+                replacements.push({ start: valStart, end: token.end });
+              }
+              i = token.end;
+              continue;
+            }
+            i = valStart;
+            continue;
+          }
+        }
+      }
+    }
+
+    if (isWordChar(ch)) {
+      while (i < line.length && isWordChar(line.charCodeAt(i))) {
+        i += 1;
+      }
+    } else {
+      i += 1;
+    }
+  }
+
+  if (replacements.length === 0) return line;
+  let out = '';
+  let last = 0;
+  for (const rep of replacements) {
+    out += line.slice(last, rep.start) + REDACTED;
+    last = rep.end;
+  }
+  out += line.slice(last);
+  return out;
+}
+
+function redactCliToolSecrets(text: string): string {
+  if (!CLI_TOOL_HINT_RE.test(text)) return text;
+  const lines = text.split('\n');
+  let changed = false;
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const updated = redactCliLine(lines[idx]!);
+    if (updated !== lines[idx]) {
+      lines[idx] = updated;
+      changed = true;
+    }
+  }
+  return changed ? lines.join('\n') : text;
+}
+
+function redactMultiwordPasswords(text: string): string {
+  PASSWORD_KEY_SEP_RE.lastIndex = 0;
+  const replacements: { start: number; end: number }[] = [];
+  let match: RegExpExecArray | null;
+
+  while ((match = PASSWORD_KEY_SEP_RE.exec(text)) !== null) {
+    const valStart = match.index + match[0].length;
+    if (valStart >= text.length) break;
+
+    if (isMultiwordHardDelimiter(text.charCodeAt(valStart))) {
+      continue;
+    }
+
+    let p = valStart;
+    let valEnd = valStart;
+    let resumeAt = valStart;
+
+    while (p < text.length) {
+      const ch = text.charCodeAt(p);
+      if (ch === 91) {
+        REDACTED_TOKEN_STICKY_RE.lastIndex = p;
+        const redMatch = REDACTED_TOKEN_STICKY_RE.exec(text);
+        if (redMatch) {
+          p += redMatch[0].length;
+          valEnd = p;
+          resumeAt = p;
+          continue;
+        }
+      }
+      if (isMultiwordHardDelimiter(ch)) {
+        resumeAt = p;
+        break;
+      }
+
+      if (isHorizontalWs(ch)) {
+        const wsStart = p;
+        let q = p;
+        while (q < text.length && isHorizontalWs(text.charCodeAt(q))) {
+          q += 1;
+        }
+        if (q >= text.length || isMultiwordHardDelimiter(text.charCodeAt(q))) {
+          resumeAt = q;
+          break;
+        }
+
+        let k = q;
+        while (k < text.length && isKeyChar(text.charCodeAt(k))) {
+          k += 1;
+        }
+        if (k > q) {
+          let s = k;
+          while (s < text.length && isHorizontalWs(text.charCodeAt(s))) {
+            s += 1;
+          }
+          const isNextAssignment =
+            (s < text.length && text.charCodeAt(s) === 61) ||
+            (s === k &&
+              k + 1 < text.length &&
+              text.charCodeAt(k) === 58 &&
+              isHorizontalWs(text.charCodeAt(k + 1)));
+          if (isNextAssignment) {
+            valEnd = wsStart;
+            resumeAt = q;
+            break;
+          }
+          p = k;
+          valEnd = k;
+          resumeAt = k;
+          continue;
+        }
+
+        p = q + 1;
+        valEnd = p;
+        resumeAt = p;
+        continue;
+      }
+
+      p += 1;
+      valEnd = p;
+      resumeAt = p;
+    }
+
+    const core = text.slice(valStart, valEnd);
+    if (core.length > 0 && !isAlreadyRedacted(core)) {
+      replacements.push({ start: valStart, end: valEnd });
+    }
+    if (resumeAt > PASSWORD_KEY_SEP_RE.lastIndex) {
+      PASSWORD_KEY_SEP_RE.lastIndex = resumeAt;
+    }
+  }
+
+  if (replacements.length === 0) return text;
+  let out = '';
+  let last = 0;
+  for (const rep of replacements) {
+    out += text.slice(last, rep.start) + REDACTED;
+    last = rep.end;
+  }
+  out += text.slice(last);
+  return out;
+}
 
 function skipWs(text: string, index: number): number {
   let i = index;
@@ -134,6 +461,7 @@ function readJsonString(
     let p = index + 1;
     while (p < len) {
       const ch = text.charCodeAt(p);
+      if (ch === 10 || ch === 13) return undefined;
       if (ch === 92) {
         p += 2;
         continue;
@@ -152,7 +480,7 @@ function readJsonString(
   let p = index + 2;
   while (p < len) {
     const ch = text.charCodeAt(p);
-    if (ch === 34) return undefined;
+    if (ch === 34 || ch === 10 || ch === 13) return undefined;
     if (ch === 92) {
       if (p + 1 >= len) return undefined;
       const next = text.charCodeAt(p + 1);
@@ -174,6 +502,39 @@ function readJsonString(
     p += 1;
   }
   return undefined;
+}
+
+function readTruncatedJsonString(
+  text: string,
+  index: number,
+  escaped: boolean,
+): { end: number; content: string } | undefined {
+  const len = text.length;
+  if (!escaped) {
+    if (index >= len || text.charCodeAt(index) !== 34) return undefined;
+    let p = index + 1;
+    while (p < len) {
+      const ch = text.charCodeAt(p);
+      if (ch === 10 || ch === 13) break;
+      p += 1;
+    }
+    return { end: p, content: text.slice(index + 1, p) };
+  }
+
+  if (index + 1 >= len || text.charCodeAt(index) !== 92 || text.charCodeAt(index + 1) !== 34) {
+    return undefined;
+  }
+  let p = index + 2;
+  while (p < len) {
+    const ch = text.charCodeAt(p);
+    if (ch === 34 || ch === 10 || ch === 13) break;
+    if (ch === 92 && p + 1 < len) {
+      p += 2;
+      continue;
+    }
+    p += 1;
+  }
+  return { end: p, content: text.slice(index + 2, p) };
 }
 
 function readJsonValue(
@@ -212,16 +573,18 @@ function readJsonValue(
   if (ch === 123 || ch === 91) {
     let depth = 0;
     let p = index;
-    while (p < maxScanEnd) {
+    const nestedLimit = Math.min(maxScanEnd, index + MAX_ENV_NESTED_VALUE_CHARS);
+    while (p < nestedLimit) {
       const c = text.charCodeAt(p);
-      if (c === 34 || (escaped && c === 92 && p + 1 < maxScanEnd && text.charCodeAt(p + 1) === 34)) {
+      if (c === 34 || (escaped && c === 92 && p + 1 < nestedLimit && text.charCodeAt(p + 1) === 34)) {
         const inner = readJsonString(text, p, escaped);
-        if (!inner) return undefined;
+        if (!inner || inner.end > nestedLimit) return undefined;
         p = inner.end;
         continue;
       }
       if (c === 123 || c === 91) {
         depth += 1;
+        if (depth > MAX_ENV_NESTED_DEPTH) return undefined;
       } else if (c === 125 || c === 93) {
         depth -= 1;
         if (depth === 0) {
@@ -253,10 +616,9 @@ function redactJsonEnvObjects(text: string, escaped: boolean): string {
       continue;
     }
 
-    const maxScanEnd = Math.min(text.length, startIdx + MAX_ENV_OBJECT_SCAN_CHARS);
+    const maxScanEnd = text.length;
     let nameValue: string | undefined;
     let valueTarget: { start: number; end: number; isString: boolean; strContent?: string } | undefined;
-    let validObject = false;
 
     for (let propCount = 0; propCount < MAX_ENV_OBJECT_PROPS && p < maxScanEnd; propCount += 1) {
       p = skipWs(text, p);
@@ -268,7 +630,20 @@ function redactJsonEnvObjects(text: string, escaped: boolean): string {
 
       const valStart = p;
       const valToken = readJsonValue(text, p, escaped, maxScanEnd);
-      if (!valToken) break;
+      if (!valToken) {
+        if (keyToken.content === 'value' && nameValue !== undefined && isSensitiveKey(nameValue)) {
+          const truncatedStr = readTruncatedJsonString(text, p, escaped);
+          if (truncatedStr) {
+            valueTarget = {
+              start: valStart,
+              end: truncatedStr.end,
+              isString: true,
+              strContent: truncatedStr.content,
+            };
+          }
+        }
+        break;
+      }
 
       if (keyToken.content === 'name' && valToken.isString && valToken.strContent !== undefined) {
         nameValue = valToken.strContent;
@@ -289,13 +664,12 @@ function redactJsonEnvObjects(text: string, escaped: boolean): string {
         continue;
       }
       if (sep === 125) {
-        validObject = true;
         break;
       }
       break;
     }
 
-    if (validObject && nameValue !== undefined && valueTarget !== undefined && isSensitiveKey(nameValue)) {
+    if (nameValue !== undefined && valueTarget !== undefined && isSensitiveKey(nameValue)) {
       const skip =
         valueTarget.isString &&
         (valueTarget.strContent === '' || isAlreadyRedacted(valueTarget.strContent ?? ''));
@@ -307,6 +681,9 @@ function redactJsonEnvObjects(text: string, escaped: boolean): string {
             end: valueTarget.end,
             value: escaped ? `\\"${REDACTED}\\"` : `"${REDACTED}"`,
           });
+          if (cursor !== -1 && cursor < valueTarget.end) {
+            cursor = text.indexOf('{', valueTarget.end);
+          }
         }
       }
     }
@@ -347,7 +724,16 @@ function isAlreadyRedacted(value: string): boolean {
 
 export function redactText(text: string): string {
   if (!text) return text;
+  let truncated = false;
   let result = text;
+  if (result.length > MAX_REDACT_INPUT_CHARS) {
+    let end = MAX_REDACT_INPUT_CHARS - TRUNCATED_FOR_REDACTION.length;
+    if (end > 0 && result.charCodeAt(end - 1) >= 0xd800 && result.charCodeAt(end - 1) <= 0xdbff) {
+      end -= 1;
+    }
+    result = result.slice(0, end);
+    truncated = true;
+  }
 
   result = result.replace(PEM_PRIVATE_KEY_RE, REDACTED_PRIVATE_KEY);
   result = result.replace(SLACK_WEBHOOK_RE, `$1${REDACTED}`);
@@ -392,30 +778,8 @@ export function redactText(text: string): string {
     return `${sep}${key}=${REDACTED}`;
   });
 
-  result = result.replace(CLI_MYSQL_ATTACHED_RE, (full, prefix: string, rawVal: string) => {
-    if (isAlreadyRedacted(rawVal)) return full;
-    return `${prefix}${REDACTED}`;
-  });
-  result = result.replace(CLI_MYSQL_SPACED_RE, (full, prefix: string, rawVal: string) => {
-    if (isAlreadyRedacted(rawVal)) return full;
-    return `${prefix}${REDACTED}`;
-  });
-  result = result.replace(CLI_REDIS_ATTACHED_RE, (full, prefix: string, rawVal: string) => {
-    if (isAlreadyRedacted(rawVal)) return full;
-    return `${prefix}${REDACTED}`;
-  });
-  result = result.replace(CLI_REDIS_SPACED_RE, (full, prefix: string, rawVal: string) => {
-    if (isAlreadyRedacted(rawVal)) return full;
-    return `${prefix}${REDACTED}`;
-  });
-  result = result.replace(CLI_CURL_ATTACHED_RE, (full, prefix: string, rawVal: string) => {
-    if (isAlreadyRedacted(rawVal)) return full;
-    return `${prefix}${REDACTED}`;
-  });
-  result = result.replace(CLI_CURL_SPACED_RE, (full, prefix: string, rawVal: string) => {
-    if (isAlreadyRedacted(rawVal)) return full;
-    return `${prefix}${REDACTED}`;
-  });
+  result = redactCliToolSecrets(result);
+
   result = result.replace(
     CLI_LONG_FLAG_RE,
     (
@@ -460,14 +824,7 @@ export function redactText(text: string): string {
     },
   );
 
-  result = result.replace(MULTIWORD_PASSWORD_RE, (full, key: string, sep: string, rawVal: string) => {
-    const trailing = /\s+$/.exec(rawVal)?.[0] ?? '';
-    const core = rawVal.slice(0, rawVal.length - trailing.length);
-    if (!core || isAlreadyRedacted(core)) {
-      return full;
-    }
-    return `${key}${sep}${REDACTED}${trailing}`;
-  });
+  result = redactMultiwordPasswords(result);
 
   result = result.replace(ASSIGNMENT_KV_RE, (full, key: string, sep: string, rawVal: string) => {
     if (!isSensitiveKey(key) || isAlreadyRedacted(rawVal)) {
@@ -492,7 +849,7 @@ export function redactText(text: string): string {
     return `${key}${sep}${REDACTED}`;
   });
 
-  return result;
+  return truncated ? `${result}${TRUNCATED_FOR_REDACTION}` : result;
 }
 
 function redactValue(value: unknown, seen: WeakSet<object>): unknown {

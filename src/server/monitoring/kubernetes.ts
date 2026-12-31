@@ -10,6 +10,8 @@ import { redactText, sha256Hex } from './redact.ts';
 const DEFAULT_KUBECONFIG = join(homedir(), '.kube', 'config');
 const MAX_EVENTS = 20;
 const MAX_LOG_BYTES = 4096;
+const MAX_RAW_LOG_WINDOW_BYTES = 16_384;
+const MAX_FIELD_REDACT_CHARS = 4096;
 const MONITORING_MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
 const MAX_LIST_PAGES = 5;
 const LIST_PAGE_LIMIT = 500;
@@ -1164,7 +1166,7 @@ function summarizeContainerStatus(
     restartCount,
     state,
     ...(reason ? { reason } : {}),
-    ...(message ? { message: redactText(message).slice(0, 300) } : {}),
+    ...(message ? { message: redactBoundedField(message, MAX_FIELD_REDACT_CHARS).slice(0, 300) } : {}),
     ...(lastTerminationReason ? { lastTerminationReason } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
   };
@@ -1234,18 +1236,61 @@ function inspectPod(pod: K8sPod, currentOwnerUid?: string): PodInspection {
   };
 }
 
+const PEM_END_WITHOUT_BEGIN_RE =
+  /^[\s\S]*?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/;
+
+function redactBoundedField(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return redactText(value);
+  let end = maxChars;
+  if (end > 0 && value.charCodeAt(end - 1) >= 0xd800 && value.charCodeAt(end - 1) <= 0xdbff) {
+    end -= 1;
+  }
+  return `${redactText(value.slice(0, end))}...[TRUNCATED]`;
+}
+
 export function redactSecrets(raw: string): string {
   return redactText(raw);
 }
 
-function truncateLogs(textValue: string): { lines: string; truncated: boolean } {
-  const sanitized = redactText(textValue);
+export function truncateLogs(textValue: string): { lines: string; truncated: boolean } {
+  const rawBuf = Buffer.from(textValue, 'utf8');
+  let rawWindow = textValue;
+  let preSliced = false;
+
+  if (rawBuf.byteLength > MAX_RAW_LOG_WINDOW_BYTES) {
+    preSliced = true;
+    let start = rawBuf.byteLength - MAX_RAW_LOG_WINDOW_BYTES;
+    while (start < rawBuf.byteLength && (rawBuf[start]! & 0xc0) === 0x80) {
+      start += 1;
+    }
+
+    if (start > 0 && rawBuf[start - 1] !== 0x0a) {
+      const firstNewline = rawBuf.indexOf(0x0a, start);
+      if (firstNewline === -1 || firstNewline + 1 >= rawBuf.byteLength) {
+        return { lines: '[TRUNCATED_OVERSIZED_LOG_LINE]', truncated: true };
+      }
+      rawWindow = rawBuf.subarray(firstNewline + 1).toString('utf8');
+    } else {
+      rawWindow = rawBuf.subarray(start).toString('utf8');
+    }
+
+    // If slicing landed inside a multi-line PEM private key block (after BEGIN, before END), redact the dangling tail.
+    const beginIdx = rawWindow.indexOf('-----BEGIN ');
+    const endMatch = PEM_END_WITHOUT_BEGIN_RE.exec(rawWindow);
+    if (endMatch && (beginIdx === -1 || endMatch[0].length <= beginIdx)) {
+      rawWindow = `[REDACTED_PRIVATE_KEY]${rawWindow.slice(endMatch[0].length)}`;
+    }
+  }
+
+  const sanitized = redactText(rawWindow);
   const buf = Buffer.from(sanitized, 'utf8');
-  if (buf.byteLength <= MAX_LOG_BYTES) return { lines: sanitized, truncated: false };
+  if (buf.byteLength <= MAX_LOG_BYTES) {
+    return { lines: sanitized, truncated: preSliced };
+  }
   // Keep the tail bytes without splitting a UTF-8 sequence at the start.
   let start = buf.byteLength - MAX_LOG_BYTES;
   while (start < buf.byteLength && (buf[start]! & 0xc0) === 0x80) {
-    start++;
+    start += 1;
   }
   return { lines: buf.subarray(start).toString('utf8'), truncated: true };
 }
@@ -1602,7 +1647,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
           images: (rs.spec?.template?.spec?.containers ?? []).map((c) => c.image).filter((img): img is string => Boolean(img)),
           templateHash: computeNormalizedTemplateHash(rs.spec?.template),
           submittedPayloadHash: computeSubmittedPayloadHash(rs.spec?.template),
-          ...(changeCause ? { changeCause: redactText(changeCause) } : {}),
+          ...(changeCause ? { changeCause: redactBoundedField(changeCause, MAX_FIELD_REDACT_CHARS) } : {}),
           ...(mgr.fieldManager ? { fieldManager: mgr.fieldManager } : {}),
           ...(mgr.managedAt ? { managedAt: mgr.managedAt } : {}),
         };
@@ -1669,7 +1714,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
           const rawCause =
             workload.metadata.annotations?.['kubernetes.io/change-cause'] ??
             currentRs.metadata.annotations?.['kubernetes.io/change-cause'];
-          const changeCause = rawCause ? redactText(rawCause) : undefined;
+          const changeCause = rawCause ? redactBoundedField(rawCause, MAX_FIELD_REDACT_CHARS) : undefined;
           revisionDiff = {
             fromRevision: previousRevision,
             toRevision: currentRevision,
@@ -1723,7 +1768,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         ),
       ];
       const rawChangeCause = workload.metadata.annotations?.['kubernetes.io/change-cause'];
-      const changeCause = rawChangeCause ? redactText(rawChangeCause) : undefined;
+      const changeCause = rawChangeCause ? redactBoundedField(rawChangeCause, MAX_FIELD_REDACT_CHARS) : undefined;
       const updateStrategyType = workload.spec?.updateStrategy?.type;
       const partition = workload.spec?.updateStrategy?.rollingUpdate?.partition;
       const reasonSuffix = failingReasons.length > 0 ? ` (${failingReasons.join(', ')})` : '';
@@ -1909,7 +1954,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         type: c.type,
         status: c.status,
         ...(c.reason ? { reason: c.reason } : {}),
-        ...(c.message ? { message: redactText(c.message) } : {}),
+        ...(c.message ? { message: redactBoundedField(c.message, MAX_FIELD_REDACT_CHARS) } : {}),
         ...(c.lastTransitionTime ? { lastTransitionTime: c.lastTransitionTime } : {}),
       }));
 

@@ -18,6 +18,7 @@ import {
   createKubernetesClient,
   diffPodTemplates,
   parseWorkloadKind,
+  truncateLogs,
 } from '../src/server/monitoring/kubernetes.ts';
 import { Platform } from '../src/server/platform.ts';
 import { Store } from '../src/server/store.ts';
@@ -2898,4 +2899,53 @@ test('Unit 6 / Astra P0-E: beforeDispatch mass-outage gate is cluster-scoped (al
   assert.match(incBlocked.lastError ?? '', /Mass outage circuit breaker is active/i);
   assert.equal(state.patches.length, 0, 'same-cluster mass outage at beforeDispatch must block HTTP PATCH');
   await platform.stop();
+});
+
+test('Astra P1-8 / Fable P1-4: 100KB single-line secret log and oversized multi-line log never leak secret tails through truncateLogs or collectPodLogs', async () => {
+  const secretToken = 'ULTRA_SECRET_TAIL_MARKER_987654321';
+  const oversizedSingleLine = `{"name":"DB_PASSWORD","value":"${'S'.repeat(100_000)}${secretToken}"}`;
+
+  // 1. Direct truncateLogs check on 100KB single-line secret (with and without trailing newline)
+  const startDirect = performance.now();
+  const singleRes = truncateLogs(oversizedSingleLine);
+  const singleNewlineRes = truncateLogs(`${oversizedSingleLine}\n`);
+  const elapsedDirect = performance.now() - startDirect;
+  assert.ok(elapsedDirect < 200, `truncateLogs should bound 100KB input in <200ms, took ${elapsedDirect.toFixed(2)}ms`);
+  assert.equal(singleRes.truncated, true);
+  assert.equal(singleRes.lines, '[TRUNCATED_OVERSIZED_LOG_LINE]');
+  assert.ok(!singleRes.lines.includes(secretToken), '100KB single-line secret tail must never leak');
+  assert.equal(singleNewlineRes.truncated, true);
+  assert.equal(singleNewlineRes.lines, '[TRUNCATED_OVERSIZED_LOG_LINE]');
+  assert.ok(!singleNewlineRes.lines.includes(secretToken), '100KB single-line secret with trailing newline must never leak');
+
+  // 2. Multi-line log with 100KB secret line followed by normal lines drops partial leading secret line & redacts trailing lines
+  const multiLineLog = `${oversizedSingleLine}\nservice booted ok\nDB_PASSWORD=trailing-secret-42\n`;
+  const multiRes = truncateLogs(multiLineLog);
+  assert.equal(multiRes.truncated, true);
+  assert.ok(!multiRes.lines.includes(secretToken), 'partial leading secret line must be discarded');
+  assert.ok(!multiRes.lines.includes('SSSS'), 'oversized secret body must not appear');
+  assert.ok(!multiRes.lines.includes('trailing-secret-42'), 'trailing line secret must be redacted');
+  assert.ok(multiRes.lines.includes('service booted ok'));
+  assert.ok(multiRes.lines.includes('DB_PASSWORD=[REDACTED]'));
+
+  // 3. End-to-end collectPodLogs through HTTP against mock K8s server
+  const state = createBadImageRolloutState();
+  state.logsByPod['checkout-def222-x9k1'] = {
+    current: oversizedSingleLine,
+  };
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+
+  const kubeconfigPath = join(directory, 'kubeconfig-logs.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  const startHttp = performance.now();
+  const collected = await client.collectPodLogs('prod', 'checkout-def222-x9k1');
+  const elapsedHttp = performance.now() - startHttp;
+  assert.ok(elapsedHttp < 500, `collectPodLogs on 100KB log should stay fast, took ${elapsedHttp.toFixed(2)}ms`);
+  assert.equal(collected.truncated, true);
+  assert.equal(collected.lines, '[TRUNCATED_OVERSIZED_LOG_LINE]');
+  assert.ok(!collected.lines.includes(secretToken));
 });

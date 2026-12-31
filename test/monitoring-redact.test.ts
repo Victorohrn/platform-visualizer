@@ -395,3 +395,121 @@ test('redactText redacts Fable P1 patterns (redis-cli, curl, *_PASS, GitLab/Stri
     assert.equal(redactText(once), once, `expected idempotency for: ${sample}`);
   }
 });
+
+test('redactText is linear-time (no ReDoS) on 64KB+ pathological Fable P1-4 vectors and bounds oversized input', () => {
+  const vectors: { name: string; input: string; verify: (out: string) => void }[] = [
+    {
+      name: 'password=x + 64KB spaces',
+      input: 'password=x' + ' '.repeat(65_536),
+      verify: (out) => {
+        assert.ok(out.startsWith('password=[REDACTED] '));
+        assert.ok(!out.includes('password=x'));
+      },
+    },
+    {
+      name: 'password=x + 65500 spaces (below cap)',
+      input: 'password=x' + ' '.repeat(65_500),
+      verify: (out) => {
+        assert.equal(out, 'password=[REDACTED]' + ' '.repeat(65_500));
+      },
+    },
+    {
+      name: '8x (password=x + 16KB spaces)',
+      input: ('password=x' + ' '.repeat(16_384) + '\n').repeat(8),
+      verify: (out) => {
+        assert.ok(out.startsWith('password=[REDACTED]'));
+        assert.ok(!out.includes('password=x'));
+      },
+    },
+    {
+      name: 'a. repeated 32768 times',
+      input: 'a.'.repeat(32_768),
+      verify: (out) => {
+        assert.equal(out.length, 65_536);
+      },
+    },
+    {
+      name: 'mysql -p + 64KB spaces',
+      input: 'mysql -p ' + ' '.repeat(65_536),
+      verify: (out) => {
+        assert.ok(out.startsWith('mysql -p '));
+      },
+    },
+    {
+      name: 'redis-cli -a + 64KB spaces',
+      input: 'redis-cli -a ' + ' '.repeat(65_536),
+      verify: (out) => {
+        assert.ok(out.startsWith('redis-cli -a '));
+      },
+    },
+    {
+      name: 'curl -u + 64KB spaces',
+      input: 'curl -u ' + ' '.repeat(65_536),
+      verify: (out) => {
+        assert.ok(out.startsWith('curl -u '));
+      },
+    },
+    {
+      name: 'https://a + 64KB b',
+      input: 'https://a' + 'b'.repeat(65_536),
+      verify: (out) => {
+        assert.ok(out.startsWith('https://a'));
+      },
+    },
+  ];
+
+  for (const vec of vectors) {
+    const start = performance.now();
+    const out = redactText(vec.input);
+    const elapsedMs = performance.now() - start;
+    assert.ok(elapsedMs < 200, `expected ${vec.name} to finish in <200ms, took ${elapsedMs.toFixed(2)}ms`);
+    vec.verify(out);
+  }
+
+  // Oversized 200KB input is bounded cleanly without running regexes over 200KB or leaking truncated secrets.
+  const hugeSecret = 'X'.repeat(200_000);
+  const startHuge = performance.now();
+  const boundedOut = redactText(`{"name":"DB_PASSWORD","value":"${hugeSecret}"}`);
+  const elapsedHuge = performance.now() - startHuge;
+  assert.ok(elapsedHuge < 200, `expected 200KB bounded redactText to finish in <200ms, took ${elapsedHuge.toFixed(2)}ms`);
+  assert.ok(!boundedOut.includes('XXXX'), 'truncated oversized secret must not survive');
+  assert.ok(boundedOut.includes('[REDACTED]'));
+  assert.ok(boundedOut.endsWith('...[TRUNCATED_FOR_REDACTION]'));
+});
+
+test('redactText redacts oversized (>8KB) and truncated serialized JSON env pairs (Astra P1-8)', () => {
+  const secret12k = 'S'.repeat(12_000);
+
+  // Oversized complete JSON env pair (forward and reversed key order)
+  const forward = `{"name":"DB_PASSWORD","value":"${secret12k}"}`;
+  const redactedForward = redactText(forward);
+  assert.equal(redactedForward, '{"name":"DB_PASSWORD","value":"[REDACTED]"}');
+  assert.ok(!redactedForward.includes('SSSS'));
+
+  const reversed = `{"value":"${secret12k}","name":"DB_PASSWORD"}`;
+  const redactedReversed = redactText(reversed);
+  assert.equal(redactedReversed, '{"value":"[REDACTED]","name":"DB_PASSWORD"}');
+  assert.ok(!redactedReversed.includes('SSSS'));
+
+  // Truncated JSON env pair without closing quote or brace
+  const truncatedUnclosed = '{"name":"DB_PASSWORD","value":"secret-without-closing-brace-xyz';
+  const redactedTruncated = redactText(truncatedUnclosed);
+  assert.equal(redactedTruncated, '{"name":"DB_PASSWORD","value":"[REDACTED]"');
+  assert.ok(!redactedTruncated.includes('secret-without-closing-brace-xyz'));
+
+  // Truncated JSON env pair with newline after unclosed secret preserves subsequent line
+  const truncatedMultiline = '{"name":"DB_PASSWORD","value":"unclosed-secret-abc\nnext=ok';
+  const redactedMultiline = redactText(truncatedMultiline);
+  assert.equal(redactedMultiline, '{"name":"DB_PASSWORD","value":"[REDACTED]"\nnext=ok');
+  assert.ok(!redactedMultiline.includes('unclosed-secret-abc'));
+
+  // Truncated escaped JSON env pair without closing quote/brace
+  const truncatedEscaped = '{\\"name\\":\\"DB_PASSWORD\\",\\"value\\":\\"escaped-unclosed-secret-999';
+  const redactedEscaped = redactText(truncatedEscaped);
+  assert.equal(redactedEscaped, '{\\"name\\":\\"DB_PASSWORD\\",\\"value\\":\\"[REDACTED]\\"');
+  assert.ok(!redactedEscaped.includes('escaped-unclosed-secret-999'));
+
+  // Non-sensitive oversized JSON env pair is preserved
+  const nonSensitive = `{"name":"APP_ENV","value":"${'a'.repeat(12_000)}"}`;
+  assert.equal(redactText(nonSensitive), nonSensitive);
+});
