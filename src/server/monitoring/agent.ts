@@ -209,6 +209,31 @@ export function assessIncidentSeverity(entity: Entity, topology: Topology): Seve
   return 'medium';
 }
 
+function collectReachableWorkloads(sourceEntity: Entity, topology: Topology): Entity[] {
+  const entitiesById = new Map(topology.entities.map((e) => [e.id, e]));
+  const visited = new Set<string>([sourceEntity.id]);
+  const queue: { id: string; depth: number }[] = [{ id: sourceEntity.id, depth: 0 }];
+  const workloads: Entity[] = [];
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (current.depth >= 3) continue;
+    for (const link of topology.links) {
+      if (link.from !== current.id || link.relation !== 'routes_to') continue;
+      if (visited.has(link.to)) continue;
+      visited.add(link.to);
+      const target = entitiesById.get(link.to);
+      if (!target) continue;
+      if (target.kind === 'workload') {
+        workloads.push(target);
+      } else {
+        queue.push({ id: target.id, depth: current.depth + 1 });
+      }
+    }
+  }
+  return workloads;
+}
+
 export function resolveK8sTarget(entity: Entity, topology: Topology): K8sTarget | undefined {
   if (entity.kind === 'server') {
     return { targetKind: 'node', nodeName: entity.name, entity };
@@ -225,28 +250,7 @@ export function resolveK8sTarget(entity: Entity, topology: Topology): K8sTarget 
     };
   }
   if (entity.kind === 'service' || entity.kind === 'ingress') {
-    const entitiesById = new Map(topology.entities.map((e) => [e.id, e]));
-    const visited = new Set<string>([entity.id]);
-    const queue: { id: string; depth: number }[] = [{ id: entity.id, depth: 0 }];
-    const workloads: Entity[] = [];
-
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      if (current.depth >= 3) continue;
-      for (const link of topology.links) {
-        if (link.from !== current.id || link.relation !== 'routes_to') continue;
-        if (visited.has(link.to)) continue;
-        visited.add(link.to);
-        const target = entitiesById.get(link.to);
-        if (!target) continue;
-        if (target.kind === 'workload') {
-          workloads.push(target);
-        } else {
-          queue.push({ id: target.id, depth: current.depth + 1 });
-        }
-      }
-    }
-
+    const workloads = collectReachableWorkloads(entity, topology);
     const chosen = workloads.find((w) => w.status === 'down') ?? workloads[0];
     if (chosen) {
       const workloadKind = parseWorkloadKind(chosen.attributes.Type);
@@ -262,6 +266,33 @@ export function resolveK8sTarget(entity: Entity, topology: Topology): K8sTarget 
     }
   }
   return undefined;
+}
+
+export function sourceRoutesToPlanTarget(
+  sourceEntity: Entity,
+  plan: ExecutionPlan,
+  topology: Topology,
+): boolean {
+  if (plan.resourceKind === 'Node') {
+    return (
+      sourceEntity.kind === 'server' &&
+      sourceEntity.name === plan.resourceName &&
+      (!plan.targetEntityId || sourceEntity.id === plan.targetEntityId)
+    );
+  }
+  const matchesWorkload = (w: Entity): boolean =>
+    parseWorkloadKind(w.attributes.Type) === plan.resourceKind &&
+    (w.group || 'default') === (plan.namespace || 'default') &&
+    w.name === plan.resourceName &&
+    (!plan.targetEntityId || w.id === plan.targetEntityId);
+
+  if (sourceEntity.kind === 'workload') {
+    return matchesWorkload(sourceEntity);
+  }
+  if (sourceEntity.kind === 'service' || sourceEntity.kind === 'ingress') {
+    return collectReachableWorkloads(sourceEntity, topology).some(matchesWorkload);
+  }
+  return false;
 }
 
 function findRawUnsupportedWorkloadKind(entity: Entity, topology: Topology): string | undefined {
@@ -392,6 +423,39 @@ export function computeCanonicalTargetKey(
     }
   }
   return `entity:${entity.id}`;
+}
+
+export function entityMatchesCanonicalTargetKey(
+  entity: Entity,
+  expectedTargetKey: string,
+  topology: Topology,
+  connectors: StoredConnector[],
+): boolean {
+  if (computeCanonicalTargetKey(entity, topology, connectors) === expectedTargetKey) {
+    return true;
+  }
+  if (entity.kind === 'service' || entity.kind === 'ingress') {
+    for (const w of collectReachableWorkloads(entity, topology)) {
+      const workloadKind = parseWorkloadKind(w.attributes.Type);
+      if (!workloadKind) continue;
+      const k8sTarget: K8sTarget = {
+        targetKind: 'workload',
+        namespace: w.group || 'default',
+        name: w.name,
+        workloadKind,
+        entity: w,
+        routedFrom: entity,
+      };
+      const sourceIds = new Set<string>([...w.sources, ...entity.sources]);
+      const connector = connectors.find((c) => c.type === 'kubernetes' && sourceIds.has(c.id));
+      if (!connector) continue;
+      const clusterKey = computeClusterKey(entity, k8sTarget, topology, connectors);
+      if (`k8s:${clusterKey}:${k8sTarget.namespace}:${k8sTarget.workloadKind}:${k8sTarget.name}` === expectedTargetKey) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function transitionIncident(incident: Incident, to: IncidentStatus, now: string): void {
@@ -1776,11 +1840,17 @@ function collectEvidenceBullets(incident: Incident, state: DiagnosticState): str
   return evidence.map((line) => redactText(line));
 }
 
+interface RcaRecoveryPreview {
+  restored?: boolean;
+  recoveredAt?: string;
+}
+
 function buildHeuristicRca(
   incident: Incident,
   state: DiagnosticState,
   config: MonitoringConfig,
   nowDate: Date,
+  recoveryPreview?: RcaRecoveryPreview,
 ): RcaReport {
   const now = nowDate.toISOString();
   const { category, confidence, rootCause, hypotheses } = classifyRootCause(state, incident, config, nowDate);
@@ -1789,11 +1859,13 @@ function buildHeuristicRca(
     summary: 'No recent change correlation data was collected.',
   };
   const changeCorrelation = redactRecord(rawChangeCorrelation) as ChangeCorrelation;
+  const effectiveRestored = recoveryPreview?.restored ?? incident.restored;
+  const effectiveRecoveredAt = recoveryPreview?.recoveredAt ?? incident.recoveredAt;
 
   let durationSeconds: number | undefined;
-  if (incident.recoveredAt) {
+  if (effectiveRecoveredAt) {
     const startMs = Date.parse(incident.failureObservedAt ?? incident.openedAt);
-    const endMs = Date.parse(incident.recoveredAt);
+    const endMs = Date.parse(effectiveRecoveredAt);
     if (Number.isFinite(startMs) && Number.isFinite(endMs)) {
       durationSeconds = Math.max(0, Math.round((endMs - startMs) / 1000));
     }
@@ -1807,7 +1879,7 @@ function buildHeuristicRca(
     restorationActions.push('No automated remediation was executed.');
   }
 
-  const recoveryNote = incident.restored
+  const recoveryNote = effectiveRestored
     ? ' Service health was verified restored.'
     : incident.status === 'remediated_unverified'
       ? ' Remediation was executed, but post-remediation rollout verification did not confirm healthy state.'
@@ -2065,11 +2137,12 @@ async function generateRcaReport(
   playbook: Playbook,
   state: DiagnosticState,
   deps: AgentDependencies,
+  recoveryPreview?: RcaRecoveryPreview,
 ): Promise<RcaReport> {
   const nowDate = deps.now();
   const now = nowDate.toISOString();
   const config = deps.store.getMonitoringConfig();
-  const heuristic = buildHeuristicRca(incident, state, config, nowDate);
+  const heuristic = buildHeuristicRca(incident, state, config, nowDate, recoveryPreview);
 
   // Strictly opt-in AI: require BOTH Advisor config AND monitoring config sendTelemetryToAi === true.
   const advisorConfig = deps.store.getAdvisorConfig();
@@ -2682,14 +2755,7 @@ async function revalidateExecutionPlan(
         deps,
       );
     }
-    const resolvedNow = resolveK8sTarget(sourceEntity, topology);
-    if (
-      !resolvedNow ||
-      resolvedNow.targetKind !== 'workload' ||
-      resolvedNow.namespace !== plan.namespace ||
-      resolvedNow.workloadKind !== plan.resourceKind ||
-      resolvedNow.name !== plan.resourceName
-    ) {
+    if (!sourceRoutesToPlanTarget(sourceEntity, plan, topology)) {
       failStaleOrExpiredIncident(
         incident,
         remediation,
@@ -2703,14 +2769,7 @@ async function revalidateExecutionPlan(
   } else {
     const currentEntity = topology.entities.find((e) => e.id === incident.entityId);
     if (currentEntity && (currentEntity.kind === 'service' || currentEntity.kind === 'ingress')) {
-      const resolvedNow = resolveK8sTarget(currentEntity, topology);
-      if (
-        !resolvedNow ||
-        resolvedNow.targetKind !== 'workload' ||
-        resolvedNow.namespace !== plan.namespace ||
-        resolvedNow.workloadKind !== plan.resourceKind ||
-        resolvedNow.name !== plan.resourceName
-      ) {
+      if (!sourceRoutesToPlanTarget(currentEntity, plan, topology)) {
         failStaleOrExpiredIncident(
           incident,
           remediation,
@@ -3085,14 +3144,7 @@ function assertDispatchAuthorized(
         `Originating routing entity ${plan.sourceEntityId} was removed before PATCH dispatch.`,
       );
     }
-    const resolvedNow = resolveK8sTarget(sourceEntity, topology);
-    if (
-      !resolvedNow ||
-      resolvedNow.targetKind !== 'workload' ||
-      resolvedNow.namespace !== plan.namespace ||
-      resolvedNow.workloadKind !== plan.resourceKind ||
-      resolvedNow.name !== plan.resourceName
-    ) {
+    if (!sourceRoutesToPlanTarget(sourceEntity, plan, topology)) {
       throw new MonitoringConflictError(
         `Routing target drifted before PATCH dispatch (expected ${plan.namespace}/${plan.resourceName}).`,
       );
@@ -3100,14 +3152,7 @@ function assertDispatchAuthorized(
   } else {
     const currentEntity = topology.entities.find((e) => e.id === incident.entityId);
     if (currentEntity && (currentEntity.kind === 'service' || currentEntity.kind === 'ingress')) {
-      const resolvedNow = resolveK8sTarget(currentEntity, topology);
-      if (
-        !resolvedNow ||
-        resolvedNow.targetKind !== 'workload' ||
-        resolvedNow.namespace !== plan.namespace ||
-        resolvedNow.workloadKind !== plan.resourceKind ||
-        resolvedNow.name !== plan.resourceName
-      ) {
+      if (!sourceRoutesToPlanTarget(currentEntity, plan, topology)) {
         throw new MonitoringConflictError(
           `Routing target drifted before PATCH dispatch (expected ${plan.namespace}/${plan.resourceName}).`,
         );
@@ -3264,11 +3309,14 @@ function latestEntityObservationMs(
   const byId = new Map(connectors.map((c) => [c.id, c]));
   let latestMs = Number.NaN;
   for (const sourceId of entity.sources) {
-    const ts = byId.get(sourceId)?.lastSuccessAt;
-    if (!ts) continue;
-    const parsedMs = Date.parse(ts);
-    if (Number.isFinite(parsedMs) && (!Number.isFinite(latestMs) || parsedMs > latestMs)) {
-      latestMs = parsedMs;
+    const connector = byId.get(sourceId);
+    if (!connector) continue;
+    for (const ts of [connector.lastSuccessAt, connector.lastAttemptAt]) {
+      if (!ts) continue;
+      const parsedMs = Date.parse(ts);
+      if (Number.isFinite(parsedMs) && (!Number.isFinite(latestMs) || parsedMs > latestMs)) {
+        latestMs = parsedMs;
+      }
     }
   }
   return latestMs;
@@ -3292,30 +3340,29 @@ function getExecutedPlanContradiction(
   ) {
     return `Newer connector observation reported ${incident.entityName} as ${liveEntity.status} after verification completed.`;
   }
-  if (executedPlan?.sourceEntityId) {
-    const sourceEntity = liveTopology.entities.find((e) => e.id === executedPlan.sourceEntityId);
-    if (!sourceEntity) {
-      return `Originating routing entity ${executedPlan.sourceEntityId} was removed after remediation verification.`;
-    }
-    const resolvedNow = resolveK8sTarget(sourceEntity, liveTopology);
-    const routingMatches =
-      executedPlan.resourceKind === 'Node'
-        ? Boolean(
-            resolvedNow &&
-              resolvedNow.targetKind === 'node' &&
-              resolvedNow.nodeName === executedPlan.resourceName &&
-              (!executedPlan.targetEntityId || resolvedNow.entity.id === executedPlan.targetEntityId),
-          )
-        : Boolean(
-            resolvedNow &&
-              resolvedNow.targetKind === 'workload' &&
-              resolvedNow.namespace === executedPlan.namespace &&
-              resolvedNow.workloadKind === executedPlan.resourceKind &&
-              resolvedNow.name === executedPlan.resourceName &&
-              (!executedPlan.targetEntityId || resolvedNow.entity.id === executedPlan.targetEntityId),
-          );
-    if (!routingMatches) {
-      return `Routing for ${sourceEntity.kind} ${sourceEntity.name} drifted away from ${executedPlan.namespace ? `${executedPlan.namespace}/` : ''}${executedPlan.resourceName} after verification.`;
+  if (executedPlan) {
+    if (executedPlan.sourceEntityId) {
+      const sourceEntity = liveTopology.entities.find((e) => e.id === executedPlan.sourceEntityId);
+      if (!sourceEntity) {
+        return `Originating routing entity ${executedPlan.sourceEntityId} was removed after remediation verification.`;
+      }
+      if (!sourceRoutesToPlanTarget(sourceEntity, executedPlan, liveTopology)) {
+        return `Routing for ${sourceEntity.kind} ${sourceEntity.name} drifted away from ${executedPlan.namespace ? `${executedPlan.namespace}/` : ''}${executedPlan.resourceName} after verification.`;
+      }
+    } else if (liveEntity.kind === 'service' || liveEntity.kind === 'ingress') {
+      if (!sourceRoutesToPlanTarget(liveEntity, executedPlan, liveTopology)) {
+        return `Routing for ${liveEntity.kind} ${liveEntity.name} drifted away from ${executedPlan.namespace ? `${executedPlan.namespace}/` : ''}${executedPlan.resourceName} after verification.`;
+      }
+    } else {
+      if (executedPlan.targetEntityId && liveEntity.id !== executedPlan.targetEntityId) {
+        return `Target entity ${executedPlan.targetEntityId} no longer matches live entity ${liveEntity.id} after verification.`;
+      }
+      if (executedPlan.resourceKind === 'Node' && liveEntity.name !== executedPlan.resourceName) {
+        return `Target node ${executedPlan.resourceName} no longer matches live entity ${liveEntity.name} after verification.`;
+      }
+      if (!sourceRoutesToPlanTarget(liveEntity, executedPlan, liveTopology)) {
+        return `Live target ${liveEntity.kind} ${liveEntity.name} no longer matches executed plan ${executedPlan.namespace ? `${executedPlan.namespace}/` : ''}${executedPlan.resourceName} after verification.`;
+      }
     }
   }
   return undefined;
@@ -3330,6 +3377,11 @@ function applyContradictionToRca(incident: Incident, contradictionDetail: string
     `${cleaned ? `${cleaned} ` : ''}Recovery contradicted: ${contradictionDetail}`,
   );
   incident.rca.impact.durationSeconds = undefined;
+  for (const entry of incident.timeline) {
+    if (entry.phase === 'rca' && entry.action === 'generate_rca') {
+      entry.detail = incident.rca.summary;
+    }
+  }
 }
 
 async function maybeAttachRca(
@@ -3337,12 +3389,13 @@ async function maybeAttachRca(
   playbook: Playbook,
   state: DiagnosticState,
   deps: AgentDependencies,
+  recoveryPreview?: RcaRecoveryPreview,
 ): Promise<void> {
   if (incident.includeRca === false) return;
   const rcaStep = playbook.steps.find((s) => s.action === 'generate_rca');
   if (incident.includeRca !== true && !rcaStep) return;
 
-  const rca = await generateRcaReport(incident, playbook, state, deps);
+  const rca = await generateRcaReport(incident, playbook, state, deps, recoveryPreview);
   incident.rca = rca;
   appendTimeline(incident, deps.now().toISOString(), {
     ...(rcaStep ? { stepId: rcaStep.id, action: rcaStep.action } : { action: 'generate_rca' }),
@@ -4107,6 +4160,9 @@ async function executeRemediationsAndConclude(
   }
 
   let verifiedUnhealthy = false;
+  let verifiedRestored = false;
+  let verifiedRecoveredAt: string | undefined;
+  let nodeIdentityMismatchDetail: string | undefined;
   let verificationCompletedAtMs = deps.now().getTime();
   let obsAtVerificationMs = Number.NaN;
   const captureVerificationBaseline = (): void => {
@@ -4118,6 +4174,8 @@ async function executeRemediationsAndConclude(
   };
   const verifyStep = playbook.steps.find((s) => s.action === 'k8s_verify_health');
   if (anyExecuted && executedWorkloadPlan && executedWorkloadPlan.resourceKind !== 'Node' && executedWorkloadPlan.namespace) {
+    incident.restored = false;
+    incident.recoveredAt = undefined;
     transitionIncident(incident, 'verifying', deps.now().toISOString());
     persistIncident(incident, deps);
 
@@ -4143,23 +4201,43 @@ async function executeRemediationsAndConclude(
           },
         );
         state.verification = verification;
-        incident.restored = verification.healthy;
-        if (verification.healthy) {
-          incident.recoveredAt = deps.now().toISOString();
+        const uidMatches =
+          Boolean(verification.resourceUid) &&
+          verification.resourceUid === executedWorkloadPlan.resourceUid;
+        const clusterUidMatches =
+          !executedWorkloadPlan.clusterUid ||
+          (Boolean(verification.clusterUid) &&
+            verification.clusterUid === executedWorkloadPlan.clusterUid);
+        const identityMatches = uidMatches && clusterUidMatches;
+        const workloadVerifiedHealthy = verification.healthy === true && identityMatches;
+        let verificationDetail = verification.summary;
+        if (verification.healthy === true && !identityMatches) {
+          verificationDetail = !uidMatches
+            ? `Post-remediation verification rejected: workload UID ${verification.resourceUid ?? 'missing'} did not match planned UID ${executedWorkloadPlan.resourceUid}.`
+            : `Post-remediation verification rejected: cluster UID ${verification.clusterUid ?? 'missing'} did not match planned cluster UID ${executedWorkloadPlan.clusterUid}.`;
+        }
+        incident.restored = false;
+        incident.recoveredAt = undefined;
+        if (workloadVerifiedHealthy) {
+          verifiedRestored = true;
+          verifiedRecoveredAt = deps.now().toISOString();
         } else {
           verifiedUnhealthy = true;
         }
         appendTimeline(incident, deps.now().toISOString(), {
           ...(verifyStep ? { stepId: verifyStep.id, action: verifyStep.action } : {}),
           phase: 'verification',
-          status: verification.healthy ? 'ok' : 'warning',
+          status: workloadVerifiedHealthy ? 'ok' : 'warning',
           title: verifyStep?.title ?? 'Verify Kubernetes health',
-          detail: verification.summary,
+          detail: verificationDetail,
           data: { verification },
         });
       } catch (error) {
         verifiedUnhealthy = true;
+        verifiedRestored = false;
+        verifiedRecoveredAt = undefined;
         incident.restored = false;
+        incident.recoveredAt = undefined;
         appendTimeline(incident, deps.now().toISOString(), {
           ...(verifyStep ? { stepId: verifyStep.id, action: verifyStep.action } : {}),
           phase: 'verification',
@@ -4180,20 +4258,42 @@ async function executeRemediationsAndConclude(
       try {
         const liveNode = await readK8s.inspectNode(executedNodePlan.resourceName, deps.signal);
         state.nodeInspection = liveNode;
-        nodeVerifiedRestored =
-          executedNodeAction === 'k8s_uncordon_node'
-            ? liveNode.ready === true && liveNode.unschedulable === false
-            : liveNode.ready === true;
+        const uidMatches =
+          Boolean(liveNode.uid) && liveNode.uid === executedNodePlan.resourceUid;
+        const clusterUidMatches =
+          !executedNodePlan.clusterUid ||
+          (Boolean(liveNode.clusterUid) && liveNode.clusterUid === executedNodePlan.clusterUid);
+        if (!uidMatches) {
+          nodeIdentityMismatchDetail = `Post-remediation node verification rejected: node ${executedNodePlan.resourceName} UID ${liveNode.uid ?? 'missing'} did not match planned UID ${executedNodePlan.resourceUid}.`;
+          nodeVerifiedRestored = false;
+        } else if (!clusterUidMatches) {
+          nodeIdentityMismatchDetail = `Post-remediation node verification rejected: node ${executedNodePlan.resourceName} cluster UID ${liveNode.clusterUid ?? 'missing'} did not match planned cluster UID ${executedNodePlan.clusterUid}.`;
+          nodeVerifiedRestored = false;
+        } else {
+          nodeVerifiedRestored =
+            executedNodeAction === 'k8s_uncordon_node'
+              ? liveNode.ready === true && liveNode.unschedulable === false
+              : liveNode.ready === true;
+        }
       } catch {
         nodeVerifiedRestored = false;
       }
     }
+    incident.restored = false;
+    incident.recoveredAt = undefined;
     if (nodeVerifiedRestored) {
-      incident.restored = true;
-      incident.recoveredAt = deps.now().toISOString();
+      verifiedRestored = true;
+      verifiedRecoveredAt = deps.now().toISOString();
     } else {
-      incident.restored = false;
       verifiedUnhealthy = true;
+      if (nodeIdentityMismatchDetail) {
+        appendTimeline(incident, deps.now().toISOString(), {
+          phase: 'verification',
+          status: 'warning',
+          title: 'Node verification identity mismatch',
+          detail: nodeIdentityMismatchDetail,
+        });
+      }
     }
     captureVerificationBaseline();
   } else {
@@ -4206,6 +4306,9 @@ async function executeRemediationsAndConclude(
 
   if (anyUncertain || verifiedUnhealthy) {
     const finalNow = deps.now().toISOString();
+    incident.restored = false;
+    incident.recoveredAt = undefined;
+    incident.resolvedAt = undefined;
     transitionIncident(incident, 'remediated_unverified', finalNow);
     appendTimeline(incident, finalNow, {
       phase: 'resolution',
@@ -4213,21 +4316,32 @@ async function executeRemediationsAndConclude(
       title: anyUncertain ? 'Remediation outcome uncertain' : 'Remediation executed but health unverified',
       detail: anyUncertain
         ? `Cluster mutation for ${incident.entityName} had an ambiguous network/server response; operator verification required before any retry.`
-        : executedNodeAction === 'k8s_cordon_node'
-          ? `Node ${incident.entityName} was cordoned to prevent new pods from scheduling, but the node is still NotReady; operator verification or repair is required.`
-          : executedNodeAction === 'k8s_uncordon_node'
-            ? `Node ${incident.entityName} was uncordoned, but post-uncordon verification did not confirm Ready=True and unschedulable=false; operator verification is required.`
-            : `${incident.entityName} did not reach healthy rollout completion; operator verification required.`,
+        : nodeIdentityMismatchDetail
+          ? nodeIdentityMismatchDetail
+          : executedNodeAction === 'k8s_cordon_node'
+            ? `Node ${incident.entityName} was cordoned to prevent new pods from scheduling, but the node is still NotReady; operator verification or repair is required.`
+            : executedNodeAction === 'k8s_uncordon_node'
+              ? `Node ${incident.entityName} was uncordoned, but post-uncordon verification did not confirm Ready=True and unschedulable=false; operator verification is required.`
+              : `${incident.entityName} did not reach healthy rollout completion; operator verification required.`,
     });
     await maybeAttachRca(incident, playbook, state, deps);
     persistIncident(incident, deps);
   } else if (anyFailed) {
     const finalNow = deps.now().toISOString();
+    incident.restored = false;
+    incident.recoveredAt = undefined;
+    incident.resolvedAt = undefined;
     transitionIncident(incident, 'failed', finalNow);
     await maybeAttachRca(incident, playbook, state, deps);
     persistIncident(incident, deps);
   } else {
-    await maybeAttachRca(incident, playbook, state, deps);
+    await maybeAttachRca(
+      incident,
+      playbook,
+      state,
+      deps,
+      verifiedRestored ? { restored: true, recoveredAt: verifiedRecoveredAt } : undefined,
+    );
 
     // Final synchronous recheck with ZERO await between recheck and persistIncident.
     const finalNow = deps.now().toISOString();
@@ -4262,20 +4376,25 @@ async function executeRemediationsAndConclude(
           detail: contradictionDetail,
         });
         applyContradictionToRca(incident, contradictionDetail);
-      } else if (incident.restored || liveEntity?.status === 'up' || workloadAlreadyHealthy) {
+      } else if (verifiedRestored || liveEntity?.status === 'up' || workloadAlreadyHealthy) {
+        if (verifiedRestored) {
+          incident.restored = true;
+          incident.recoveredAt = verifiedRecoveredAt ?? finalNow;
+        }
         transitionIncident(incident, 'resolved', finalNow);
         appendTimeline(incident, finalNow, {
           phase: 'resolution',
-          status: incident.restored ? 'ok' : 'info',
-          title: incident.restored
+          status: verifiedRestored ? 'ok' : 'info',
+          title: verifiedRestored
             ? 'Incident resolved and service restored'
             : 'Entity healthy; investigation completed',
-          detail: incident.restored
+          detail: verifiedRestored
             ? `${incident.entityName} passed post-remediation health verification.`
             : `Completed playbook "${playbook.name}".`,
         });
       } else {
         incident.restored = false;
+        incident.recoveredAt = undefined;
         incident.resolvedAt = undefined;
         transitionIncident(incident, 'investigated', finalNow);
         appendTimeline(incident, finalNow, {

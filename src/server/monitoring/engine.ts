@@ -46,9 +46,11 @@ import {
   computeClusterKey,
   computeConnectorConfigHash,
   defaultK8sClientFactory,
+  entityMatchesCanonicalTargetKey,
   resolveK8sTarget,
   resumePlaybookAgent,
   runPlaybookAgent,
+  sourceRoutesToPlanTarget,
   type AgentDependencies,
   type K8sClientFactory,
 } from './agent.ts';
@@ -487,6 +489,9 @@ export class MonitorEngine {
             }
           }
           incident.status = 'remediated_unverified';
+          incident.restored = false;
+          incident.recoveredAt = undefined;
+          incident.resolvedAt = undefined;
           incident.updatedAt = now;
           incident.lastError =
             'Server restarted while approved remediation execution was recorded; verify cluster state before retrying';
@@ -647,6 +652,9 @@ export class MonitorEngine {
           .map((r) => r.executionPlan?.operationId)
           .filter((id): id is string => Boolean(id));
         incident.status = 'remediated_unverified';
+        incident.restored = false;
+        incident.recoveredAt = undefined;
+        incident.resolvedAt = undefined;
         incident.updatedAt = now;
         incident.lastError =
           'Server restarted while remediation or post-remediation verification was in progress; verify cluster state before retrying';
@@ -2108,7 +2116,7 @@ export class MonitorEngine {
       }
 
       const expectedTargetKey = latestIncident.canonicalTargetKey ?? `entity:${latestIncident.entityId}`;
-      if (computeCanonicalTargetKey(liveEntity, liveTopology, liveConnectors) !== expectedTargetKey) {
+      if (!entityMatchesCanonicalTargetKey(liveEntity, expectedTargetKey, liveTopology, liveConnectors)) {
         return undefined;
       }
 
@@ -2133,34 +2141,17 @@ export class MonitorEngine {
           : liveEntity;
         if (!sourceEntity) return undefined;
 
-        const resolvedNow = resolveK8sTarget(sourceEntity, liveTopology);
-        if (plan.resourceKind === 'Node') {
-          if (
-            !resolvedNow ||
-            resolvedNow.targetKind !== 'node' ||
-            resolvedNow.nodeName !== plan.resourceName ||
-            (plan.targetEntityId && resolvedNow.entity.id !== plan.targetEntityId)
-          ) {
-            return undefined;
-          }
-        } else {
-          if (
-            !resolvedNow ||
-            resolvedNow.targetKind !== 'workload' ||
-            resolvedNow.namespace !== plan.namespace ||
-            resolvedNow.workloadKind !== plan.resourceKind ||
-            resolvedNow.name !== plan.resourceName ||
-            (plan.targetEntityId && resolvedNow.entity.id !== plan.targetEntityId)
-          ) {
-            return undefined;
-          }
+        if (!sourceRoutesToPlanTarget(sourceEntity, plan, liveTopology)) {
+          return undefined;
+        }
+        if (plan.resourceKind !== 'Node') {
           const connectorSnapshot = this.store.snapshot(plan.connectorId);
           if (connectorSnapshot) {
             const matchingWorkloads = connectorSnapshot.entities.filter(
               (e) =>
                 e.kind === 'workload' &&
                 e.name === plan.resourceName &&
-                (e.group || 'default') === plan.namespace,
+                (e.group || 'default') === (plan.namespace || 'default'),
             );
             const hasUidKeyedWorkload = matchingWorkloads.some((e) => e.id.startsWith('workload:'));
             const expectedRawId = `workload:${plan.resourceUid}`;
