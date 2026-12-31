@@ -1,3 +1,7 @@
+# Persistent storage for the Platform Visualizer SQLite database (/data).
+# In enterprise deployments, set storageClassName to a KMS-encrypted StorageClass
+# (for example AWS EBS gp3-encrypted, GCP pd-balanced CMEK, or Azure Disk SSE+CMK)
+# and ensure volume snapshots/backups are encrypted with independently managed keys.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -7,6 +11,7 @@ metadata:
 spec:
   accessModes:
     - ReadWriteOnce
+  # storageClassName: encrypted-ssd
   resources:
     requests:
       storage: 1Gi

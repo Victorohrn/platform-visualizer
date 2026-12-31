@@ -1,10 +1,23 @@
+# Production Docker Compose stack with dedicated oauth2-proxy + nginx auth_request boundary,
+# shared proxy secret, explicit RBAC role mapping, encryption at rest, and keyed HMAC audit logs.
+# Put a TLS-terminating reverse proxy in front of 127.0.0.1:4180 before exposing on a network.
 services:
   platform-visualizer:
     build: ../..
     image: platform-visualizer:local
     environment:
+      PV_ENTERPRISE_MODE: "true"
       AUTH_MODE: proxy
-      AUTH_PROXY_HEADER: X-Forwarded-User
+      AUTH_PROXY_HEADER: X-Auth-Request-User
+      AUTH_PROXY_ROLE_HEADER: X-Auth-Request-Groups
+      AUTH_PROXY_ROLE_MAP: ${AUTH_PROXY_ROLE_MAP:-pv-admins=admin,pv-approvers=approver,pv-operators=operator,pv-auditors=auditor,pv-viewers=viewer}
+      AUTH_PROXY_SHARED_SECRET: ${AUTH_PROXY_SHARED_SECRET:?Set AUTH_PROXY_SHARED_SECRET (>= 32 hex/base64url chars, e.g. openssl rand -hex 32)}
+      PV_ENCRYPTION_KEY: ${PV_ENCRYPTION_KEY:?Set PV_ENCRYPTION_KEY (64 hex chars, e.g. openssl rand -hex 32)}
+      AUDIT_HMAC_KEY: ${AUDIT_HMAC_KEY:?Set AUDIT_HMAC_KEY (>= 32 hex chars, e.g. openssl rand -hex 32)}
+      AI_DISABLED: ${AI_DISABLED:-true}
+      AI_ALLOWED_ORIGINS: ${AI_ALLOWED_ORIGINS:-}
+      MONITORING_REQUIRE_SEPARATE_KUBECONFIG: "true"
+      MONITORING_REQUIRE_SEPARATE_APPROVER: "true"
     volumes:
       - pv-data:/data
     networks:
@@ -12,22 +25,23 @@ services:
     restart: unless-stopped
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:size=64m,noexec,nosuid,nodev
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
 
   oauth2-proxy:
-    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
     depends_on:
       platform-visualizer:
         condition: service_healthy
-    ports:
-      - "127.0.0.1:4180:4180"
     environment:
       OAUTH2_PROXY_HTTP_ADDRESS: 0.0.0.0:4180
-      OAUTH2_PROXY_UPSTREAMS: http://platform-visualizer:4680/
+      OAUTH2_PROXY_UPSTREAMS: static://202
       OAUTH2_PROXY_PROVIDER: ${OAUTH2_PROXY_PROVIDER:-oidc}
       OAUTH2_PROXY_OIDC_ISSUER_URL: ${OAUTH2_PROXY_OIDC_ISSUER_URL:-}
       OAUTH2_PROXY_CLIENT_ID: ${OAUTH2_PROXY_CLIENT_ID:?Set OAUTH2_PROXY_CLIENT_ID}
@@ -44,6 +58,7 @@ services:
       OAUTH2_PROXY_SCOPE: "openid email profile"
       OAUTH2_PROXY_SKIP_AUTH_ROUTES: "PUT=^/api/push/[A-Za-z0-9_-]+$"
       OAUTH2_PROXY_REVERSE_PROXY: "true"
+      OAUTH2_PROXY_SET_XAUTHREQUEST: "true"
       OAUTH2_PROXY_PASS_USER_HEADERS: "true"
       OAUTH2_PROXY_PASS_HOST_HEADER: "true"
       OAUTH2_PROXY_FLUSH_INTERVAL: 500ms
@@ -55,6 +70,39 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
+
+  auth-proxy:
+    image: nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0
+    depends_on:
+      platform-visualizer:
+        condition: service_healthy
+      oauth2-proxy:
+        condition: service_started
+    ports:
+      - "127.0.0.1:4180:8080"
+    environment:
+      NGINX_ENVSUBST_FILTER: "^AUTH_PROXY_SHARED_SECRET$"
+      AUTH_PROXY_SHARED_SECRET: ${AUTH_PROXY_SHARED_SECRET:?Set AUTH_PROXY_SHARED_SECRET}
+    volumes:
+      - ./auth-proxy.conf.template:/etc/nginx/templates/default.conf.template:ro
+    networks:
+      - pv-internal
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /etc/nginx/conf.d:size=4m,noexec,nosuid,nodev
+      - /var/cache/nginx:size=32m,noexec,nosuid,nodev
+      - /tmp:size=16m,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 128
 
 networks:
   pv-internal:

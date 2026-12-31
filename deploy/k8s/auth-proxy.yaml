@@ -4,8 +4,14 @@
 # X-Auth-Request-Groups, and injects X-Auth-Proxy-Secret from the shared Secret
 # before forwarding to http://platform-visualizer:4680.
 #
+# In regulated environments (PCI-DSS, HIPAA, FedRAMP, Zero Trust), deploy a
+# cluster service mesh (Istio/Linkerd/Cilium mTLS) OR enable native TLS/mTLS on
+# platform-visualizer (TLS_CERT_FILE/TLS_KEY_FILE/TLS_CA_FILE) and switch
+# proxy_pass below to https://platform-visualizer:4680.
+#
 # Create these Secrets in the platform-visualizer namespace before applying:
-#   - platform-visualizer-proxy-secret (key: shared-secret)
+#   - platform-visualizer-proxy-secret (key: shared-secret, >= 32 hex/base64url chars)
+#   - platform-visualizer-crypto (keys: encryption-key, audit-hmac-key)
 #   - platform-visualizer-oauth2-proxy (keys: oidc-issuer-url, client-id, client-secret, cookie-secret, redirect-url, email-domains)
 apiVersion: v1
 kind: ConfigMap
@@ -26,9 +32,17 @@ data:
       server_tokens off;
       client_max_body_size 20m;
 
+      add_header X-Content-Type-Options "nosniff" always;
+      add_header X-Frame-Options "DENY" always;
+      add_header Referrer-Policy "no-referrer" always;
+
       location = /proxy-healthz {
         access_log off;
         proxy_pass http://127.0.0.1:4180/ping;
+      }
+
+      location = /healthz {
+        return 404;
       }
 
       location = /oauth2/auth {
@@ -72,7 +86,7 @@ data:
 
       location / {
         auth_request /oauth2/auth;
-        error_page 401 =302 /oauth2/start?rd=$request_uri;
+        error_page 401 =302 /oauth2/start;
 
         auth_request_set $auth_user $upstream_http_x_auth_request_user;
         auth_request_set $auth_groups $upstream_http_x_auth_request_groups;
@@ -115,9 +129,43 @@ spec:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        - name: validate-proxy-secret
+          image: nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              printf '%s' "$AUTH_PROXY_SHARED_SECRET" | grep -Eq '^[A-Za-z0-9._~+-]{32,}$' || {
+                echo "AUTH_PROXY_SHARED_SECRET must be >= 32 safe characters [A-Za-z0-9._~+-]" >&2
+                exit 1
+              }
+          env:
+            - name: AUTH_PROXY_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: platform-visualizer-proxy-secret
+                  key: shared-secret
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+              ephemeral-storage: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+              ephemeral-storage: 16Mi
+          securityContext:
+            runAsUser: 101
+            runAsGroup: 101
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
       containers:
         - name: oauth2-proxy
-          image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6
+          image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
           args:
             - --http-address=127.0.0.1:4180
             - --reverse-proxy=true
@@ -171,8 +219,11 @@ spec:
             requests:
               cpu: 50m
               memory: 64Mi
+              ephemeral-storage: 16Mi
             limits:
+              cpu: 500m
               memory: 256Mi
+              ephemeral-storage: 64Mi
           securityContext:
             runAsUser: 2000
             runAsGroup: 2000
@@ -182,7 +233,7 @@ spec:
               drop:
                 - ALL
         - name: nginx
-          image: nginxinc/nginx-unprivileged:1.27-alpine
+          image: nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0
           ports:
             - name: http
               containerPort: 8080
@@ -213,8 +264,11 @@ spec:
             requests:
               cpu: 50m
               memory: 64Mi
+              ephemeral-storage: 16Mi
             limits:
+              cpu: 500m
               memory: 128Mi
+              ephemeral-storage: 64Mi
           securityContext:
             runAsUser: 101
             runAsGroup: 101
@@ -238,11 +292,14 @@ spec:
           configMap:
             name: platform-visualizer-auth-proxy-nginx
         - name: nginx-conf-d
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 4Mi
         - name: nginx-cache
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 32Mi
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 16Mi
 ---
 apiVersion: v1
 kind: Service

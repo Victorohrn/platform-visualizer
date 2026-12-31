@@ -1,4 +1,4 @@
-FROM node:24-slim AS build
+FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS build
 WORKDIR /app
 
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
@@ -12,19 +12,23 @@ COPY public ./public
 COPY src ./src
 RUN pnpm build && pnpm prune --prod
 
-FROM node:24-slim AS runtime
+FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS runtime
 WORKDIR /app
 
+ARG INSTALL_SSH_CLIENT=true
+
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates openssh-client \
+  && apt-get upgrade -y --no-install-recommends \
+  && apt-get install -y --no-install-recommends ca-certificates $(if [ "$INSTALL_SSH_CLIENT" = "true" ]; then echo openssh-client; fi) \
   && rm -rf /var/lib/apt/lists/* \
   && install -d -o node -g node -m 0700 /data
 
-COPY --from=build --chown=node:node /app/node_modules ./node_modules
-COPY --from=build --chown=node:node /app/package.json ./package.json
-COPY --from=build --chown=node:node /app/src/server ./src/server
-COPY --from=build --chown=node:node /app/src/shared ./src/shared
-COPY --from=build --chown=node:node /app/dist ./dist
+# Application code and dependencies remain owned by root:root (read-only to UID 1000).
+COPY --from=build --chown=root:root /app/node_modules ./node_modules
+COPY --from=build --chown=root:root /app/package.json ./package.json
+COPY --from=build --chown=root:root /app/src/server ./src/server
+COPY --from=build --chown=root:root /app/src/shared ./src/shared
+COPY --from=build --chown=root:root /app/dist ./dist
 
 ENV NODE_ENV=production \
   HOST=0.0.0.0 \

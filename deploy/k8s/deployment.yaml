@@ -27,12 +27,20 @@ spec:
           type: RuntimeDefault
       containers:
         - name: platform-visualizer
-          image: platform-visualizer:latest
+          # Override with your signed, digest-pinned release image in a Kustomize overlay.
+          image: ghcr.io/victorohrn/platform-visualizer:v0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: IfNotPresent
           ports:
             - name: http
               containerPort: 4680
               protocol: TCP
           env:
+            - name: PV_ENTERPRISE_MODE
+              value: "true"
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             - name: AUTH_MODE
               value: proxy
             - name: AUTH_PROXY_HEADER
@@ -45,10 +53,26 @@ spec:
                   name: platform-visualizer-proxy-secret
                   key: shared-secret
             - name: AUTH_PROXY_ROLE_MAP
-              value: "pv-admins=admin,pv-approvers=approver,pv-operators=operator,pv-viewers=viewer"
+              value: "pv-admins=admin,pv-approvers=approver,pv-operators=operator,pv-auditors=auditor,pv-viewers=viewer"
+            - name: PV_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: platform-visualizer-crypto
+                  key: encryption-key
+            - name: AUDIT_HMAC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: platform-visualizer-crypto
+                  key: audit-hmac-key
+            - name: AI_DISABLED
+              value: "true"
             - name: MONITORING_DISALLOW_EXEC_KUBECONFIG
               value: "true"
             - name: KUBECONFIG_DISALLOW_FILE_REFS
+              value: "true"
+            - name: PV_DISALLOW_LOCAL_HOST_ACCESS
+              value: "true"
+            - name: PV_DISALLOW_INSECURE_TLS
               value: "true"
             - name: MONITORING_REQUIRE_SEPARATE_KUBECONFIG
               value: "true"
@@ -72,8 +96,11 @@ spec:
             requests:
               cpu: 100m
               memory: 128Mi
+              ephemeral-storage: 64Mi
             limits:
+              cpu: 1000m
               memory: 512Mi
+              ephemeral-storage: 256Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -90,4 +117,5 @@ spec:
           persistentVolumeClaim:
             claimName: platform-visualizer-data
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 64Mi

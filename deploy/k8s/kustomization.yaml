@@ -4,6 +4,7 @@ kind: Kustomization
 namespace: platform-visualizer
 
 resources:
+  - namespace.yaml
   - serviceaccount.yaml
   - pvc.yaml
   - deployment.yaml

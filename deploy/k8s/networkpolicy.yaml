@@ -1,8 +1,19 @@
-# Reference NetworkPolicy for Platform Visualizer.
-# Restricts ingress on port 4680 strictly to the dedicated in-namespace auth proxy
-# pods, and restricts egress to DNS, the Kubernetes API, and outbound HTTPS (443).
-# Narrow the egress `to` selectors to your cluster's API server CIDR and allowed
-# cloud or AI provider endpoints before applying to production.
+# Default-deny baseline for the platform-visualizer namespace, plus explicit
+# NetworkPolicies for both platform-visualizer and platform-visualizer-auth-proxy.
+# Narrow the egress `ipBlock` CIDRs to your cluster API server, approved IdP,
+# and cloud/egress-proxy CIDRs before deploying to production.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  labels:
+    app.kubernetes.io/name: platform-visualizer
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -26,19 +37,84 @@ spec:
         - protocol: TCP
           port: 4680
   egress:
-    # Cluster DNS resolution (optionally narrow `to` to kube-system CoreDNS pods).
-    - ports:
+    # Cluster DNS resolution strictly to kube-system DNS pods.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
         - protocol: UDP
           port: 53
         - protocol: TCP
           port: 53
-    # Kubernetes API server (6443 is standard; managed clusters may serve on 443).
-    # Narrow `to` with an ipBlock matching your cluster's API server CIDR.
-    - ports:
+    # Kubernetes API server and approved HTTPS endpoints, explicitly blocking
+    # link-local and cloud metadata services (169.254.0.0/16). Narrow cidr in
+    # your overlay to specific API server and egress-proxy CIDRs.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+              - 100.100.100.200/32
+              - 127.0.0.0/8
+      ports:
         - protocol: TCP
           port: 6443
-    # Outbound HTTPS for cloud connectors, AI providers, and HTTPS Kubernetes APIs.
-    # Narrow `to` to specific CIDRs or an egress proxy in restricted environments.
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: platform-visualizer-auth-proxy
+  labels:
+    app.kubernetes.io/name: platform-visualizer-auth-proxy
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: platform-visualizer-auth-proxy
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Admits traffic from your TLS-terminating Ingress controller on port 8080.
+    # Replace/add the namespaceSelector + podSelector matching your Ingress controller.
     - ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    # Forward authenticated requests strictly to platform-visualizer:4680.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: platform-visualizer
+      ports:
+        - protocol: TCP
+          port: 4680
+    # Cluster DNS resolution for OIDC IdP discovery and JWKS fetches.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Outbound HTTPS strictly to your OIDC IdP (block metadata/loopback; narrow CIDR in overlay).
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+              - 100.100.100.200/32
+              - 127.0.0.0/8
+      ports:
         - protocol: TCP
           port: 443

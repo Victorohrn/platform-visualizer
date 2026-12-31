@@ -1,6 +1,106 @@
-# Least-privilege, namespace-scoped RBAC for Platform Visualizer monitoring & remediation.
-# Apply this manifest to each application namespace where remediation is permitted.
-# Secrets are intentionally excluded; never bind cluster-admin to Platform Visualizer.
+# Least-privilege, separated Kubernetes RBAC manifests for Platform Visualizer.
+#
+# SECURITY NOTES:
+# 1. Discovery (read-only) and Remediation (write) use SEPARATE ServiceAccounts
+#    so the discovery kubeconfig stays strictly read-only while remediation
+#    credentials are supplied separately via `remediationKubeconfig`.
+# 2. Pod log access (`pods/log`) is split into a separate opt-in Role and is NOT
+#    bound by default (matches `collectPodLogs: false`).
+# 3. Direct access to Kubernetes Secrets is NOT granted. However, `patch` on
+#    Deployments/StatefulSets/DaemonSets in a namespace can indirectly modify
+#    pod templates to reference Secrets in that same namespace. Bind the
+#    remediation Role ONLY to approved application namespaces and pair it with
+#    an admission policy (Kyverno / OPA Gatekeeper) restricting patches to
+#    approved fields (spec.replicas, rollout annotations, image rollbacks).
+---
+# 1. Minimal cluster-scoped identity verification (read ONLY kube-system UID).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: platform-visualizer-cluster-identity
+  labels:
+    app.kubernetes.io/name: platform-visualizer
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["kube-system"]
+    verbs: ["get"]
+---
+# 2. Dedicated read-only ServiceAccount for discovery kubeconfigs.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: platform-visualizer-discovery
+  namespace: platform-visualizer
+  labels:
+    app.kubernetes.io/name: platform-visualizer
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: platform-visualizer-cluster-identity
+  labels:
+    app.kubernetes.io/name: platform-visualizer
+subjects:
+  - kind: ServiceAccount
+    name: platform-visualizer-discovery
+    namespace: platform-visualizer
+  - kind: ServiceAccount
+    name: platform-visualizer-remediator
+    namespace: platform-visualizer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: platform-visualizer-cluster-identity
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: platform-visualizer-discovery-reader
+  namespace: default
+  labels:
+    app.kubernetes.io/name: platform-visualizer
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "events", "services"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets", "replicasets", "controllerrevisions"]
+    verbs: ["get", "list"]
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: platform-visualizer-discovery-reader
+  namespace: default
+  labels:
+    app.kubernetes.io/name: platform-visualizer
+subjects:
+  - kind: ServiceAccount
+    name: platform-visualizer-discovery
+    namespace: platform-visualizer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: platform-visualizer-discovery-reader
+---
+# 3. Dedicated write ServiceAccount for remediationKubeconfig (apply ONLY to approved namespaces).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: platform-visualizer-remediator
+  namespace: platform-visualizer
+  labels:
+    app.kubernetes.io/name: platform-visualizer
+automountServiceAccountToken: false
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -9,23 +109,15 @@ metadata:
   labels:
     app.kubernetes.io/name: platform-visualizer
 rules:
-  # Read-only diagnostics for pods and events (no Secrets access).
   - apiGroups: [""]
     resources: ["pods", "events"]
     verbs: ["get", "list"]
-  # Optional: include pods/log only if collectPodLogs is enabled in monitoring config.
-  - apiGroups: [""]
-    resources: ["pods/log"]
-    verbs: ["get"]
-  # Inspect rollout history for Deployments, StatefulSets, and DaemonSets.
   - apiGroups: ["apps"]
     resources: ["replicasets", "controllerrevisions"]
     verbs: ["get", "list"]
-  # Inspect and patch workloads for rollback (Deployments), scaling (Deployments/StatefulSets), and rolling restart.
   - apiGroups: ["apps"]
     resources: ["deployments", "statefulsets", "daemonsets"]
     verbs: ["get", "list", "patch"]
-  # Read HPAs so automated scaling refuses to fight an active autoscaler.
   - apiGroups: ["autoscaling"]
     resources: ["horizontalpodautoscalers"]
     verbs: ["get", "list"]
@@ -39,41 +131,23 @@ metadata:
     app.kubernetes.io/name: platform-visualizer
 subjects:
   - kind: ServiceAccount
-    name: platform-visualizer
+    name: platform-visualizer-remediator
     namespace: platform-visualizer
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: platform-visualizer-remediator
 ---
-# Minimal cluster-scoped permission to read ONLY the kube-system namespace UID
-# for mandatory cluster-identity verification (no cluster-wide read/write access).
+# 4. Opt-in Pod Logs Role (bind ONLY if collectPodLogs is explicitly enabled for this namespace).
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+kind: Role
 metadata:
-  name: platform-visualizer-cluster-identity
+  name: platform-visualizer-pod-logs
+  namespace: default
   labels:
     app.kubernetes.io/name: platform-visualizer
 rules:
   - apiGroups: [""]
-    resources: ["namespaces"]
-    resourceNames: ["kube-system"]
+    resources: ["pods/log"]
     verbs: ["get"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: platform-visualizer-cluster-identity
-  labels:
-    app.kubernetes.io/name: platform-visualizer
-subjects:
-  - kind: ServiceAccount
-    name: platform-visualizer
-    namespace: platform-visualizer
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: platform-visualizer-cluster-identity
-# Optional: if node cordoning/uncordoning is explicitly required, grant a minimal
-# ClusterRole with ["get", "list", "patch"] on ["nodes"] and ["list"] on ["pods"]
-# (still excluding Secrets and all other cluster-wide write permissions).
+# Create a RoleBinding to platform-visualizer-discovery ONLY when pod log collection is approved.

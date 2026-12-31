@@ -1,3 +1,6 @@
+# Single-user / evaluation Compose stack using shared-password authentication.
+# For multi-user or enterprise deployments, use deploy/docker/compose.auth-proxy.yaml
+# or the Kubernetes manifests in deploy/k8s/.
 services:
   platform-visualizer:
     build: .
@@ -5,17 +8,24 @@ services:
     ports:
       - "127.0.0.1:4680:4680"
     environment:
-      PLATFORM_PASSWORD: ${PLATFORM_PASSWORD:-}
+      AUTH_MODE: password
+      AUTH_ALLOW_SHARED_PASSWORD: "true"
+      PLATFORM_PASSWORD: ${PLATFORM_PASSWORD:?Set PLATFORM_PASSWORD (>= 16 chars, e.g. openssl rand -base64 24)}
+      PV_ENCRYPTION_KEY: ${PV_ENCRYPTION_KEY:-}
+      AUDIT_HMAC_KEY: ${AUDIT_HMAC_KEY:-}
     volumes:
       - pv-data:/data
     restart: unless-stopped
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:size=64m,noexec,nosuid,nodev
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
 
 volumes:
   pv-data:
