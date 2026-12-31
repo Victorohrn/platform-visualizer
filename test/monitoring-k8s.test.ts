@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -809,7 +809,7 @@ function setupPlatformWithSnapshot(
     name: 'Test Cluster',
     enabled: true,
     intervalMinutes: 15,
-    config: { path: kubeconfigPath, kubeconfig: '', context: 'test-cluster', exclude: '' },
+    config: { path: '', kubeconfig: readFileSync(kubeconfigPath, 'utf8'), context: 'test-cluster', exclude: '' },
   });
   store.recordSuccess(id, snapshot, []);
   store.saveMonitoringConfig({
@@ -1756,7 +1756,7 @@ test('P0-D & Fable P0-4: normal progressing rollout, months-old RS with recent P
         name: 'Test Cluster',
         enabled: true,
         intervalMinutes: 15,
-        config: { path: kube, kubeconfig: '', context: 'test-cluster', exclude: '' },
+        config: { path: '', kubeconfig: makeKubeconfig(srv.url), context: 'test-cluster', exclude: '' },
       });
       subStore.recordSuccess(id, snapshot, []);
       subStore.saveMonitoringConfig({ ...DEFAULT_MONITORING_CONFIG, remediationEnabled: true, consecutiveFailuresBeforeOpen: 1 });
@@ -2802,17 +2802,15 @@ test('Unit 6 / Astra P0-E: two K8s connectors with different API server URL alia
 
   const snap1: Snapshot = {
     entities: [
-      { id: 'cluster', kind: 'cluster', name: 'alias-1', status: 'up', attributes: { 'API server': urlAlias1 } },
       { id: 'workload:dep-uid-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
     ],
-    links: [{ from: 'workload:dep-uid-1', to: 'cluster', relation: 'part_of' }],
+    links: [],
   };
   const snap2: Snapshot = {
     entities: [
-      { id: 'cluster', kind: 'cluster', name: 'alias-2', status: 'up', attributes: { 'API server': urlAlias2 } },
       { id: 'workload:dep-uid-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
     ],
-    links: [{ from: 'workload:dep-uid-1', to: 'cluster', relation: 'part_of' }],
+    links: [],
   };
 
   const staticK8sConnector: ConnectorDefinition = {
@@ -2831,14 +2829,14 @@ test('Unit 6 / Astra P0-E: two K8s connectors with different API server URL alia
     name: 'Cluster Alias 127',
     enabled: true,
     intervalMinutes: 15,
-    config: { path: kube1Path, kubeconfig: '', context: 'test-cluster', exclude: '' },
+    config: { path: '', kubeconfig: makeKubeconfig(urlAlias1), context: 'test-cluster', exclude: '' },
   });
   const conn2 = store.create({
     type: 'kubernetes',
     name: 'Cluster Alias Localhost',
     enabled: true,
     intervalMinutes: 15,
-    config: { path: kube2Path, kubeconfig: '', context: 'test-cluster', exclude: '' },
+    config: { path: '', kubeconfig: makeKubeconfig(urlAlias2), context: 'test-cluster', exclude: '' },
   });
   store.recordSuccess(conn1, snap1, []);
   store.recordSuccess(conn2, snap2, []);
@@ -3626,17 +3624,15 @@ test('Round 6 / Astra P0-1: cross-alias active remediated_unverified incident at
 
   const snap1: Snapshot = {
     entities: [
-      { id: 'cluster:alias-1', kind: 'cluster', name: 'Prod A', status: 'up', attributes: { 'API server': url } },
       { id: 'workload:dep-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
     ],
-    links: [{ from: 'workload:dep-1', to: 'cluster:alias-1', relation: 'part_of' }],
+    links: [],
   };
   const snap2: Snapshot = {
     entities: [
-      { id: 'cluster:alias-2', kind: 'cluster', name: 'Prod B', status: 'up', attributes: { 'API server': aliasUrl } },
       { id: 'workload:dep-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
     ],
-    links: [{ from: 'workload:dep-1', to: 'cluster:alias-2', relation: 'part_of' }],
+    links: [],
   };
 
   const staticK8sConnector: ConnectorDefinition = {
@@ -3656,14 +3652,14 @@ test('Round 6 / Astra P0-1: cross-alias active remediated_unverified incident at
     name: 'Cluster Alias A',
     enabled: true,
     intervalMinutes: 15,
-    config: { path: kube1Path, kubeconfig: '', context: 'test-cluster', exclude: '' },
+    config: { path: '', kubeconfig: makeKubeconfig(url), context: 'test-cluster', exclude: '' },
   });
   const connB = store.create({
     type: 'kubernetes',
     name: 'Cluster Alias B',
     enabled: true,
     intervalMinutes: 15,
-    config: { path: kube2Path, kubeconfig: '', context: 'test-cluster', exclude: '' },
+    config: { path: '', kubeconfig: makeKubeconfig(aliasUrl), context: 'test-cluster', exclude: '' },
   });
   store.recordSuccess(connA, snap1, []);
   store.recordSuccess(connB, snap2, []);
@@ -4155,17 +4151,15 @@ test('Round 7 / Astra P1-2: awaiting_approval claims live UID atomically at plan
 
   const snap1: Snapshot = {
     entities: [
-      { id: 'cluster:r7-a', kind: 'cluster', name: 'Prod A', status: 'up', attributes: { 'API server': url } },
       { id: 'workload:dep-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
     ],
-    links: [{ from: 'workload:dep-1', to: 'cluster:r7-a', relation: 'part_of' }],
+    links: [],
   };
   const snap2: Snapshot = {
     entities: [
-      { id: 'cluster:r7-b', kind: 'cluster', name: 'Prod B', status: 'up', attributes: { 'API server': aliasUrl } },
       { id: 'workload:dep-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
     ],
-    links: [{ from: 'workload:dep-1', to: 'cluster:r7-b', relation: 'part_of' }],
+    links: [],
   };
 
   const staticK8sConnector: ConnectorDefinition = {
@@ -4185,14 +4179,14 @@ test('Round 7 / Astra P1-2: awaiting_approval claims live UID atomically at plan
     name: 'Cluster Alias A',
     enabled: true,
     intervalMinutes: 15,
-    config: { path: kube1Path, kubeconfig: '', context: 'test-cluster', exclude: '' },
+    config: { path: '', kubeconfig: makeKubeconfig(url), context: 'test-cluster', exclude: '' },
   });
   const connB = store.create({
     type: 'kubernetes',
     name: 'Cluster Alias B',
     enabled: true,
     intervalMinutes: 15,
-    config: { path: kube2Path, kubeconfig: '', context: 'test-cluster', exclude: '' },
+    config: { path: '', kubeconfig: makeKubeconfig(aliasUrl), context: 'test-cluster', exclude: '' },
   });
   store.recordSuccess(connA, snap1, []);
   store.recordSuccess(connB, snap2, []);
@@ -4270,17 +4264,15 @@ test('Round 8 / Fable P2-4: scan() sweeps expired awaiting_approval incidents to
 
   const snapA: Snapshot = {
     entities: [
-      { id: 'cluster:alias-a', kind: 'cluster', name: 'alias-a', status: 'up', attributes: { 'API server': url } },
       { id: 'workload:dep-expire-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
     ],
-    links: [{ from: 'workload:dep-expire-1', to: 'cluster:alias-a', relation: 'part_of' }],
+    links: [],
   };
   const snapB: Snapshot = {
     entities: [
-      { id: 'cluster:alias-b', kind: 'cluster', name: 'alias-b', status: 'up', attributes: { 'API server': altUrl } },
       { id: 'workload:dep-expire-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
     ],
-    links: [{ from: 'workload:dep-expire-1', to: 'cluster:alias-b', relation: 'part_of' }],
+    links: [],
   };
 
   let nowMs = Date.parse('2026-12-30T19:00:00.000Z');
@@ -4300,14 +4292,14 @@ test('Round 8 / Fable P2-4: scan() sweeps expired awaiting_approval incidents to
     name: 'Cluster Alias A',
     enabled: true,
     intervalMinutes: 5,
-    config: { path: kcA, kubeconfig: '', context: 'test-cluster', exclude: '' },
+    config: { path: '', kubeconfig: makeKubeconfig(url), context: 'test-cluster', exclude: '' },
   });
   const connB = store.create({
     type: 'kubernetes',
     name: 'Cluster Alias B',
     enabled: true,
     intervalMinutes: 5,
-    config: { path: kcB, kubeconfig: '', context: 'test-cluster', exclude: '' },
+    config: { path: '', kubeconfig: makeKubeconfig(altUrl), context: 'test-cluster', exclude: '' },
   });
   store.recordSuccess(connA, snapA, []);
   store.recordSuccess(connB, snapB, []);

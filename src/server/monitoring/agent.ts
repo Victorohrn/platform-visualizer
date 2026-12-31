@@ -250,6 +250,36 @@ function collectReachableWorkloads(sourceEntity: Entity, topology: Topology): En
   return workloads;
 }
 
+export interface SnapshotResolutionCache {
+  snapshotByConnectorId: ReadonlyMap<
+    string,
+    { connectorId: string; snapshot: Snapshot; stale?: boolean }
+  >;
+  entityMembers: ReadonlyMap<string, readonly ResolvedEntityMember[]>;
+}
+
+function getSnapshotForConnector(
+  store: Store,
+  connectorId: string,
+  cache?: SnapshotResolutionCache,
+): Snapshot | undefined {
+  return cache ? cache.snapshotByConnectorId.get(connectorId)?.snapshot : store.snapshot(connectorId);
+}
+
+function getResolvedEntityMembers(
+  store: Store,
+  entityId: string,
+  cache?: SnapshotResolutionCache,
+): readonly ResolvedEntityMember[] | undefined {
+  return cache
+    ? cache.entityMembers.get(entityId)
+    : resolveSources(store.snapshots()).entityMembers.get(entityId);
+}
+
+export function snapshotHasClusterEntity(snap: Snapshot): boolean {
+  return snap.entities.some((e) => e.kind === 'cluster' || e.id === 'cluster');
+}
+
 function extractClusterUidFromSnapshot(snap: Snapshot): string | undefined {
   const uids = new Set<string>();
   for (const e of snap.entities) {
@@ -264,20 +294,106 @@ function extractClusterUidFromSnapshot(snap: Snapshot): string | undefined {
   return uids.size === 1 ? [...uids][0] : undefined;
 }
 
-export function extractSnapshotClusterUid(store: Store, connectorId: string): string | undefined {
-  const snap = store.snapshot(connectorId);
+export function snapshotClusterUidMatches(
+  snap: Snapshot | undefined,
+  expectedClusterUid: string | undefined,
+): boolean {
+  if (!snap || !snapshotHasClusterEntity(snap)) return true;
+  if (!expectedClusterUid) return false;
+  return extractClusterUidFromSnapshot(snap) === expectedClusterUid;
+}
+
+export function extractSnapshotClusterUid(
+  store: Store,
+  connectorId: string,
+  cache?: SnapshotResolutionCache,
+): string | undefined {
+  const snap = getSnapshotForConnector(store, connectorId, cache);
   if (!snap) return undefined;
   return extractClusterUidFromSnapshot(snap);
+}
+
+function isNodeIdentityKey(key: string): boolean {
+  if (key.startsWith('machine-id:')) return key.length > 'machine-id:'.length;
+  if (key.startsWith('system-uuid:')) return key.length > 'system-uuid:'.length;
+  if (key.startsWith('uuid:')) return key.length > 'uuid:'.length;
+  return false;
+}
+
+export function extractSnapshotNodeUid(
+  store: Store,
+  connectorId: string,
+  nodeName: string,
+  cache?: SnapshotResolutionCache,
+): string | undefined {
+  const snap = getSnapshotForConnector(store, connectorId, cache);
+  if (!snap) return undefined;
+  const rawNode = snap.entities.find((e) => e.id === `node:${nodeName}`);
+  if (!rawNode) return undefined;
+  const uids = new Set<string>();
+  for (const key of rawNode.keys ?? []) {
+    if (key.startsWith('k8s-node-uid:')) {
+      const uid = key.slice('k8s-node-uid:'.length).trim();
+      if (uid.length > 0) uids.add(uid);
+    }
+  }
+  return uids.size === 1 ? [...uids][0] : undefined;
+}
+
+export function extractSnapshotNodeIdentityKeys(
+  store: Store,
+  connectorId: string,
+  nodeName: string,
+  cache?: SnapshotResolutionCache,
+): string[] {
+  const snap = getSnapshotForConnector(store, connectorId, cache);
+  if (!snap) return [];
+  const rawNode = snap.entities.find((e) => e.id === `node:${nodeName}`);
+  if (!rawNode) return [];
+  return [...new Set((rawNode.keys ?? []).filter(isNodeIdentityKey))].sort();
+}
+
+export function snapshotNodeIdentityMatches(
+  store: Store,
+  connectorId: string,
+  nodeName: string,
+  liveUid: string | undefined,
+  pinnedKeys?: readonly string[],
+  cache?: SnapshotResolutionCache,
+): boolean {
+  const snap = getSnapshotForConnector(store, connectorId, cache);
+  if (!snap) return true;
+  const rawNode = snap.entities.find((e) => e.id === `node:${nodeName}`);
+  if (!rawNode) return false;
+  if (liveUid) {
+    const snapNodeUid = extractSnapshotNodeUid(store, connectorId, nodeName, cache);
+    if (snapNodeUid && snapNodeUid !== liveUid) {
+      return false;
+    }
+  }
+  if (pinnedKeys && pinnedKeys.length > 0) {
+    const currentKeys = new Set((rawNode.keys ?? []).filter(isNodeIdentityKey));
+    for (const key of pinnedKeys) {
+      if (!currentKeys.has(key)) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 export function extractSnapshotNodeName(
   store: Store,
   connectorId: string,
   entityId: string,
+  cache?: SnapshotResolutionCache,
 ): string | undefined {
-  const snap = store.snapshot(connectorId);
-  const resolvedMembers = resolveSources(store.snapshots()).entityMembers.get(entityId);
-  if (resolvedMembers !== undefined) {
+  const snap = getSnapshotForConnector(store, connectorId, cache);
+  if (snap) {
+    const resolvedMembers = getResolvedEntityMembers(store, entityId, cache);
+    if (resolvedMembers === undefined) {
+      return undefined;
+    }
     const nodeNames = [
       ...new Set(
         resolvedMembers
@@ -293,7 +409,7 @@ export function extractSnapshotNodeName(
     ];
     if (nodeNames.length === 1) {
       const name = nodeNames[0]!;
-      if (snap && !snap.entities.some((e) => e.id === `node:${name}`)) {
+      if (!snap.entities.some((e) => e.id === `node:${name}`)) {
         return undefined;
       }
       return name;
@@ -306,11 +422,7 @@ export function extractSnapshotNodeName(
     : entityId.startsWith('node:')
       ? entityId.slice('node:'.length)
       : undefined;
-  if (!rawName) return undefined;
-  if (snap) {
-    return snap.entities.some((e) => e.id === `node:${rawName}`) ? rawName : undefined;
-  }
-  return rawName;
+  return rawName && rawName.length > 0 ? rawName : undefined;
 }
 
 export function pinnedRawTargetStillHealthy(
@@ -361,6 +473,9 @@ export function pinnedRawTargetStillHealthy(
   if (!pinnedSnapEntry || pinnedSnapEntry.stale) {
     return false;
   }
+  if (pinned.clusterUidUnverifiedAtOpen) {
+    return false;
+  }
   if (
     pinned.clusterUid &&
     extractClusterUidFromSnapshot(pinnedSnapEntry.snapshot) !== pinned.clusterUid
@@ -385,6 +500,7 @@ export function resolveK8sTarget(
   topology: Topology,
   store?: Store,
   connectors?: StoredConnector[],
+  cache?: SnapshotResolutionCache,
 ): K8sTarget | undefined {
   if (entity.kind === 'server') {
     if (store && connectors) {
@@ -395,8 +511,8 @@ export function resolveK8sTarget(
       if (!k8sConn) {
         return undefined;
       }
-      if (store.snapshot(k8sConn.id)) {
-        const rawNodeName = extractSnapshotNodeName(store, k8sConn.id, entity.id);
+      if (getSnapshotForConnector(store, k8sConn.id, cache)) {
+        const rawNodeName = extractSnapshotNodeName(store, k8sConn.id, entity.id, cache);
         if (!rawNodeName) {
           return undefined;
         }
@@ -697,8 +813,9 @@ export function computeCanonicalTargetKey(
   topology: Topology,
   connectors: StoredConnector[],
   store?: Store,
+  cache?: SnapshotResolutionCache,
 ): string {
-  const k8sTarget = resolveK8sTarget(entity, topology, store, connectors);
+  const k8sTarget = resolveK8sTarget(entity, topology, store, connectors, cache);
   if (k8sTarget) {
     const sourceIds = new Set<string>([...k8sTarget.entity.sources, ...entity.sources]);
     const connector = connectors.find((c) => c.type === 'kubernetes' && sourceIds.has(c.id));
@@ -719,8 +836,9 @@ export function entityMatchesCanonicalTargetKey(
   topology: Topology,
   connectors: StoredConnector[],
   store?: Store,
+  cache?: SnapshotResolutionCache,
 ): boolean {
-  if (computeCanonicalTargetKey(entity, topology, connectors, store) === expectedTargetKey) {
+  if (computeCanonicalTargetKey(entity, topology, connectors, store, cache) === expectedTargetKey) {
     return true;
   }
   if (entity.kind === 'service' || entity.kind === 'ingress') {
@@ -1527,6 +1645,13 @@ function planRemediations(
       decisionSummary: `Skipped remediation because Kubernetes connector "${connector.name}" configuration changed since the incident was opened; refusing cross-cluster mutation.`,
     };
   }
+  if (incident.inspectedTarget?.clusterUidUnverifiedAtOpen) {
+    return {
+      planned: [],
+      decisionSummary:
+        'Connector snapshot lacked verified kube-system cluster UID when this incident opened; refusing cluster mutation until snapshot captures cluster identity.',
+    };
+  }
 
   const upstreamDown = state.dependencyCheck?.upstreamDown ?? [];
   const findStep = (action: PlaybookStepAction) => remediationSteps.find((s) => s.action === action);
@@ -1913,6 +2038,21 @@ function planRemediations(
       return {
         planned: [],
         decisionSummary: `Skipped node remediation because connector "${connector.name}" snapshot membership for ${state.k8sTarget.entity.id} no longer resolves uniquely to Node "${state.k8sTarget.nodeName}".`,
+      };
+    }
+
+    if (
+      !snapshotNodeIdentityMatches(
+        store,
+        connector.id,
+        state.k8sTarget.nodeName,
+        node.uid,
+        incident.inspectedTarget?.pinnedNodeIdentityKeys,
+      )
+    ) {
+      return {
+        planned: [],
+        decisionSummary: `Skipped node remediation because connector "${connector.name}" snapshot identity for Node "${state.k8sTarget.nodeName}" no longer matches live/pinned node identity; refusing to mutate replacement node.`,
       };
     }
 
@@ -3294,6 +3434,17 @@ async function revalidateExecutionPlan(
       deps,
     );
   }
+  if (incident.inspectedTarget?.clusterUidUnverifiedAtOpen) {
+    failStaleOrExpiredIncident(
+      incident,
+      remediation,
+      'stale',
+      'Cluster identity unverified at incident open',
+      'Connector snapshot lacked verified kube-system cluster UID when this incident opened; refusing cluster mutation until snapshot captures cluster identity.',
+      'Connector snapshot lacked verified kube-system cluster UID when this incident opened; refusing cluster mutation until snapshot captures cluster identity.',
+      deps,
+    );
+  }
 
   // Unconditionally re-check live connector state (deleted, disabled, or config modified after plan capture).
   const liveConnector = deps.connectors().find((c) => c.id === plan.connectorId);
@@ -3492,6 +3643,25 @@ async function revalidateExecutionPlan(
         'Node target drifted',
         `Node ${plan.resourceName} UID changed (expected ${plan.resourceUid}, found ${liveNode.uid}); aborting stale remediation.`,
         `Node ${plan.resourceName} changed since approval was requested; re-run troubleshooting.`,
+        deps,
+      );
+    }
+    if (
+      !snapshotNodeIdentityMatches(
+        deps.store,
+        plan.connectorId,
+        plan.resourceName,
+        liveNode.uid,
+        incident.inspectedTarget?.pinnedNodeIdentityKeys,
+      )
+    ) {
+      failStaleOrExpiredIncident(
+        incident,
+        remediation,
+        'stale',
+        'Node snapshot identity drifted',
+        `Connector snapshot identity for Node ${plan.resourceName} no longer matches live/pinned node identity; aborting stale remediation.`,
+        `Node ${plan.resourceName} snapshot identity changed since approval was requested; re-run troubleshooting.`,
         deps,
       );
     }
@@ -3837,6 +4007,11 @@ function assertDispatchAuthorized(
       `Execution plan cluster UID (${plan.clusterUid ?? 'missing'}) does not match originally pinned cluster UID (${incident.inspectedTarget.clusterUid}); dispatch blocked before PATCH.`,
     );
   }
+  if (incident.inspectedTarget?.clusterUidUnverifiedAtOpen) {
+    throw new MonitoringConflictError(
+      'Connector snapshot lacked verified kube-system cluster UID when this incident opened; refusing cluster mutation until snapshot captures cluster identity.',
+    );
+  }
 
   const liveConnector = deps.connectors().find((c) => c.id === plan.connectorId);
   if (!liveConnector) {
@@ -3921,6 +4096,19 @@ function assertDispatchAuthorized(
     ) {
       throw new MonitoringConflictError(
         `Connector snapshot membership for ${nodeTargetEntityId} no longer resolves uniquely to Node ${plan.resourceName}; dispatch blocked before PATCH.`,
+      );
+    }
+    if (
+      !snapshotNodeIdentityMatches(
+        deps.store,
+        plan.connectorId,
+        plan.resourceName,
+        plan.resourceUid,
+        incident.inspectedTarget?.pinnedNodeIdentityKeys,
+      )
+    ) {
+      throw new MonitoringConflictError(
+        `Connector snapshot identity for Node ${plan.resourceName} no longer matches planned/pinned node identity; dispatch blocked before PATCH.`,
       );
     }
   }
@@ -4289,9 +4477,14 @@ function extractSnapshotWorkloadUid(
   store: Store,
   connectorId: string,
   entityId: string,
+  cache?: SnapshotResolutionCache,
 ): string | undefined {
-  const resolvedMembers = resolveSources(store.snapshots()).entityMembers.get(entityId);
-  if (resolvedMembers !== undefined) {
+  const snap = getSnapshotForConnector(store, connectorId, cache);
+  if (snap) {
+    const resolvedMembers = getResolvedEntityMembers(store, entityId, cache);
+    if (resolvedMembers === undefined) {
+      return undefined;
+    }
     const uidMembers = [
       ...new Set(
         resolvedMembers
@@ -4301,7 +4494,8 @@ function extractSnapshotWorkloadUid(
               m.kind === 'workload' &&
               m.foundId.startsWith('workload:'),
           )
-          .map((m) => m.foundId.slice('workload:'.length)),
+          .map((m) => m.foundId.slice('workload:'.length))
+          .filter((uid) => uid.length > 0),
       ),
     ];
     if (uidMembers.length === 1) {
@@ -4310,10 +4504,12 @@ function extractSnapshotWorkloadUid(
     return undefined;
   }
   if (entityId.startsWith(`${connectorId}:workload:`)) {
-    return entityId.slice(`${connectorId}:workload:`.length);
+    const uid = entityId.slice(`${connectorId}:workload:`.length);
+    return uid.length > 0 ? uid : undefined;
   }
   if (entityId.startsWith('workload:')) {
-    return entityId.slice('workload:'.length);
+    const uid = entityId.slice('workload:'.length);
+    return uid.length > 0 ? uid : undefined;
   }
   return undefined;
 }
@@ -4323,8 +4519,9 @@ export function captureInitialInspectedTarget(
   topology: Topology,
   connectors: StoredConnector[],
   store: Store,
+  cache?: SnapshotResolutionCache,
 ): InspectedTarget | undefined {
-  const k8sTarget = resolveK8sTarget(entity, topology, store, connectors);
+  const k8sTarget = resolveK8sTarget(entity, topology, store, connectors, cache);
   if (!k8sTarget) {
     const linkedSourceIds = new Set<string>(entity.sources);
     const connectorObj =
@@ -4333,8 +4530,12 @@ export function captureInitialInspectedTarget(
     if (!connectorObj) return undefined;
 
     const connectorConfigHash = computeConnectorConfigHash(connectorObj);
-    const snapshotClusterUid = extractSnapshotClusterUid(store, connectorObj.id);
-    const resolvedMembers = resolveSources(store.snapshots()).entityMembers.get(entity.id);
+    const snap = getSnapshotForConnector(store, connectorObj.id, cache);
+    const snapshotClusterUid = snap ? extractClusterUidFromSnapshot(snap) : undefined;
+    const hasInlineKubeconfig = Boolean(text(connectorObj.config, 'kubeconfig'));
+    const clusterUidUnverifiedAtOpen =
+      !snapshotClusterUid && (Boolean(snap && snapshotHasClusterEntity(snap)) || !hasInlineKubeconfig);
+    const resolvedMembers = getResolvedEntityMembers(store, entity.id, cache);
     const fromMembers =
       resolvedMembers !== undefined
         ? [
@@ -4347,7 +4548,7 @@ export function captureInitialInspectedTarget(
           ]
         : [];
     const fallbackRawId =
-      fromMembers.length === 0 && entity.id.startsWith(`${connectorObj.id}:`)
+      !snap && fromMembers.length === 0 && entity.id.startsWith(`${connectorObj.id}:`)
         ? entity.id.slice(connectorObj.id.length + 1)
         : '';
     const pinnedRawIds =
@@ -4357,6 +4558,7 @@ export function captureInitialInspectedTarget(
       connectorId: connectorObj.id,
       connectorConfigHash,
       ...(snapshotClusterUid ? { clusterUid: snapshotClusterUid } : {}),
+      ...(clusterUidUnverifiedAtOpen ? { clusterUidUnverifiedAtOpen: true } : {}),
       ...(pinnedRawIds.length > 0 ? { pinnedRawIds } : {}),
     };
   }
@@ -4368,25 +4570,41 @@ export function captureInitialInspectedTarget(
   if (!connectorObj) return undefined;
 
   const connectorConfigHash = computeConnectorConfigHash(connectorObj);
-  const snapshotClusterUid = extractSnapshotClusterUid(store, connectorObj.id);
+  const snap = getSnapshotForConnector(store, connectorObj.id, cache);
+  const snapshotClusterUid = snap ? extractClusterUidFromSnapshot(snap) : undefined;
+  const hasInlineKubeconfig = Boolean(text(connectorObj.config, 'kubeconfig'));
+  const clusterUidUnverifiedAtOpen =
+    !snapshotClusterUid && (Boolean(snap && snapshotHasClusterEntity(snap)) || !hasInlineKubeconfig);
+
   if (k8sTarget.targetKind === 'node') {
+    const snapshotNodeUid = extractSnapshotNodeUid(store, connectorObj.id, k8sTarget.nodeName, cache);
+    const pinnedNodeIdentityKeys = extractSnapshotNodeIdentityKeys(
+      store,
+      connectorObj.id,
+      k8sTarget.nodeName,
+      cache,
+    );
     return {
       entityId: k8sTarget.entity.id,
       connectorId: connectorObj.id,
       connectorConfigHash,
       ...(snapshotClusterUid ? { clusterUid: snapshotClusterUid } : {}),
+      ...(clusterUidUnverifiedAtOpen ? { clusterUidUnverifiedAtOpen: true } : {}),
       resourceKind: 'Node',
       resourceName: k8sTarget.nodeName,
+      ...(snapshotNodeUid ? { resourceUid: snapshotNodeUid } : {}),
+      ...(pinnedNodeIdentityKeys.length > 0 ? { pinnedNodeIdentityKeys } : {}),
     };
   }
 
-  const snapshotUid = extractSnapshotWorkloadUid(store, connectorObj.id, k8sTarget.entity.id);
+  const snapshotUid = extractSnapshotWorkloadUid(store, connectorObj.id, k8sTarget.entity.id, cache);
   return {
     entityId: k8sTarget.entity.id,
     ...(k8sTarget.routedFrom ? { sourceEntityId: k8sTarget.routedFrom.id } : {}),
     connectorId: connectorObj.id,
     connectorConfigHash,
     ...(snapshotClusterUid ? { clusterUid: snapshotClusterUid } : {}),
+    ...(clusterUidUnverifiedAtOpen ? { clusterUidUnverifiedAtOpen: true } : {}),
     resourceKind: k8sTarget.workloadKind,
     namespace: k8sTarget.namespace,
     resourceName: k8sTarget.name,
@@ -4439,38 +4657,58 @@ function buildInspectedTarget(
   const connectorId = connectorObj.id;
   const connectorConfigHash =
     preserved?.connectorConfigHash ?? computeConnectorConfigHash(connectorObj);
+  const unverifiedClusterAtOpen = Boolean(preserved?.clusterUidUnverifiedAtOpen);
 
   if (target.targetKind === 'node') {
     const inspectedNodeClusterMatches =
-      !preserved?.clusterUid ||
-      (Boolean(state.nodeInspection?.clusterUid) &&
-        state.nodeInspection!.clusterUid === preserved.clusterUid);
-    const inspectedNodeUid = inspectedNodeClusterMatches ? state.nodeInspection?.uid : undefined;
+      !unverifiedClusterAtOpen &&
+      (!preserved?.clusterUid ||
+        (Boolean(state.nodeInspection?.clusterUid) &&
+          state.nodeInspection!.clusterUid === preserved.clusterUid));
+    const candidateNodeUid = inspectedNodeClusterMatches ? state.nodeInspection?.uid : undefined;
+    const inspectedNodeUid =
+      candidateNodeUid &&
+      snapshotNodeIdentityMatches(
+        deps.store,
+        connectorId,
+        target.nodeName,
+        candidateNodeUid,
+        preserved?.pinnedNodeIdentityKeys,
+      )
+        ? candidateNodeUid
+        : undefined;
     const resolvedUid = preserved?.resourceUid ?? inspectedNodeUid;
     const inspectedNodeClusterUid =
+      !unverifiedClusterAtOpen &&
       inspectedNodeClusterMatches &&
       state.nodeInspection?.clusterUid &&
       (!preserved?.resourceUid || inspectedNodeUid === resolvedUid)
         ? state.nodeInspection.clusterUid
         : undefined;
     const resolvedClusterUid = preserved?.clusterUid ?? inspectedNodeClusterUid;
+    const pinnedNodeIdentityKeys = preserved?.pinnedNodeIdentityKeys;
     return {
       entityId: target.entity.id,
       ...(preserved?.sourceEntityId ? { sourceEntityId: preserved.sourceEntityId } : {}),
       connectorId,
       connectorConfigHash,
       ...(resolvedClusterUid ? { clusterUid: resolvedClusterUid } : {}),
+      ...(unverifiedClusterAtOpen ? { clusterUidUnverifiedAtOpen: true } : {}),
       resourceKind: 'Node',
       resourceName: target.nodeName,
       ...(resolvedUid ? { resourceUid: resolvedUid } : {}),
+      ...(pinnedNodeIdentityKeys && pinnedNodeIdentityKeys.length > 0
+        ? { pinnedNodeIdentityKeys }
+        : {}),
     };
   }
 
   const sourceEntityId = preserved?.sourceEntityId ?? target.routedFrom?.id;
   const inspectedWorkloadClusterMatches =
-    !preserved?.clusterUid ||
-    !state.workloadInspection?.clusterUid ||
-    state.workloadInspection.clusterUid === preserved.clusterUid;
+    !unverifiedClusterAtOpen &&
+    (!preserved?.clusterUid ||
+      (Boolean(state.workloadInspection?.clusterUid) &&
+        state.workloadInspection!.clusterUid === preserved.clusterUid));
   const inspectedUid = inspectedWorkloadClusterMatches ? state.workloadInspection?.uid : undefined;
   const uidVerified = Boolean(
     inspectedUid &&
@@ -4492,7 +4730,8 @@ function buildInspectedTarget(
   const resolvedUid = preservedUid ?? (uidVerified && inspectedUid ? inspectedUid : snapshotUid);
   const resolvedClusterUid =
     preserved?.clusterUid ??
-    (uidVerified &&
+    (!unverifiedClusterAtOpen &&
+    uidVerified &&
     inspectedUid &&
     resolvedUid &&
     inspectedUid === resolvedUid &&
@@ -4506,6 +4745,7 @@ function buildInspectedTarget(
     connectorId,
     connectorConfigHash,
     ...(resolvedClusterUid ? { clusterUid: resolvedClusterUid } : {}),
+    ...(unverifiedClusterAtOpen ? { clusterUidUnverifiedAtOpen: true } : {}),
     resourceKind: target.workloadKind,
     namespace: target.namespace,
     resourceName: target.name,
@@ -5499,8 +5739,16 @@ async function executeRemediationsAndConclude(
     executedWorkloadPlan?.clusterUid ??
     incident.plannedRemediations.find((r) => r.executionPlan?.clusterUid)?.executionPlan?.clusterUid ??
     reconciledClusterUid;
+  const activeConnectorSnapshot = activeWorkloadConnectorId
+    ? deps.store.snapshot(activeWorkloadConnectorId)
+    : undefined;
+  const expectedWorkloadSnapshotClusterUid =
+    incident.inspectedTarget?.clusterUid ??
+    expectedWorkloadClusterUid ??
+    inspectedWorkload?.clusterUid;
   let workloadAlreadyHealthy = Boolean(
-    inspectedWorkload &&
+    !incident.inspectedTarget?.clusterUidUnverifiedAtOpen &&
+      inspectedWorkload &&
       !state.workloadInspectionError &&
       isWorkloadVerifiedHealthyForResolution(inspectedWorkload) &&
       state.k8sTarget?.targetKind === 'workload' &&
@@ -5518,6 +5766,7 @@ async function executeRemediationsAndConclude(
       (!incident.inspectedTarget?.clusterUid ||
         (Boolean(inspectedWorkload.clusterUid) &&
           inspectedWorkload.clusterUid === incident.inspectedTarget.clusterUid)) &&
+      snapshotClusterUidMatches(activeConnectorSnapshot, expectedWorkloadSnapshotClusterUid) &&
       snapshotWorkloadUidMatches(
         deps.store,
         activeWorkloadConnectorId!,
@@ -5528,8 +5777,11 @@ async function executeRemediationsAndConclude(
         state.k8sTarget.entity.id,
       ),
   );
+  const expectedNodeSnapshotClusterUid =
+    incident.inspectedTarget?.clusterUid ?? state.nodeInspection?.clusterUid;
   let nodeAlreadyHealthy = Boolean(
-    state.k8sTarget?.targetKind === 'node' &&
+    !incident.inspectedTarget?.clusterUidUnverifiedAtOpen &&
+      state.k8sTarget?.targetKind === 'node' &&
       state.nodeInspection &&
       !state.nodeInspectionError &&
       (!incident.inspectedTarget?.entityId ||
@@ -5545,13 +5797,22 @@ async function executeRemediationsAndConclude(
       (!incident.inspectedTarget?.clusterUid ||
         (Boolean(state.nodeInspection.clusterUid) &&
           state.nodeInspection.clusterUid === incident.inspectedTarget.clusterUid)) &&
+      snapshotClusterUidMatches(activeConnectorSnapshot, expectedNodeSnapshotClusterUid) &&
       (!activeWorkloadConnectorId ||
-        !deps.store.snapshot(activeWorkloadConnectorId) ||
+        !activeConnectorSnapshot ||
         extractSnapshotNodeName(
           deps.store,
           activeWorkloadConnectorId,
           state.k8sTarget.entity.id,
-        ) === state.k8sTarget.nodeName),
+        ) === state.k8sTarget.nodeName) &&
+      (!activeWorkloadConnectorId ||
+        snapshotNodeIdentityMatches(
+          deps.store,
+          activeWorkloadConnectorId,
+          state.k8sTarget.nodeName,
+          state.nodeInspection.uid,
+          incident.inspectedTarget?.pinnedNodeIdentityKeys,
+        )),
   );
 
   if (anyUncertain || verifiedUnhealthy) {
@@ -5760,11 +6021,19 @@ async function executeRemediationsAndConclude(
           if (Number.isFinite(planSuccessMs) && planSuccessMs > effectivePlanBaselineMs) {
             const planSnapshot = deps.store.snapshot(planConnector.id);
             if (planSnapshot && inspectedWorkload?.uid && state.k8sTarget?.targetKind === 'workload') {
-              const rawWorkload = planSnapshot.entities.find(
-                (e) => e.id === `workload:${inspectedWorkload.uid}`,
-              );
-              if (!rawWorkload || rawWorkload.status !== 'up') {
-                contradictionDetail = `Connector "${planConnector.name}" snapshot no longer reports ${state.k8sTarget.workloadKind} ${state.k8sTarget.namespace}/${state.k8sTarget.name} (${inspectedWorkload.uid}) as up.`;
+              const expectedClusterUid =
+                incident.inspectedTarget?.clusterUid ??
+                expectedWorkloadClusterUid ??
+                inspectedWorkload.clusterUid;
+              if (!snapshotClusterUidMatches(planSnapshot, expectedClusterUid)) {
+                contradictionDetail = `Connector "${planConnector.name}" snapshot cluster identity no longer matches expected cluster UID (${expectedClusterUid ?? 'missing'}).`;
+              } else {
+                const rawWorkload = planSnapshot.entities.find(
+                  (e) => e.id === `workload:${inspectedWorkload.uid}`,
+                );
+                if (!rawWorkload || rawWorkload.status !== 'up') {
+                  contradictionDetail = `Connector "${planConnector.name}" snapshot no longer reports ${state.k8sTarget.workloadKind} ${state.k8sTarget.namespace}/${state.k8sTarget.name} (${inspectedWorkload.uid}) as up.`;
+                }
               }
             }
           }
@@ -5791,11 +6060,27 @@ async function executeRemediationsAndConclude(
             const planSnapshot = deps.store.snapshot(planConnector.id);
             if (planSnapshot && state.k8sTarget?.targetKind === 'node') {
               const targetNodeName = state.k8sTarget.nodeName;
-              const rawNode = planSnapshot.entities.find(
-                (e) => e.id === `node:${targetNodeName}`,
-              );
-              if (!rawNode || rawNode.status !== 'up') {
-                contradictionDetail = `Connector "${planConnector.name}" snapshot no longer reports Node ${targetNodeName} as up.`;
+              const expectedClusterUid =
+                incident.inspectedTarget?.clusterUid ?? state.nodeInspection?.clusterUid;
+              if (!snapshotClusterUidMatches(planSnapshot, expectedClusterUid)) {
+                contradictionDetail = `Connector "${planConnector.name}" snapshot cluster identity no longer matches expected cluster UID (${expectedClusterUid ?? 'missing'}).`;
+              } else if (
+                !snapshotNodeIdentityMatches(
+                  deps.store,
+                  planConnector.id,
+                  targetNodeName,
+                  state.nodeInspection?.uid,
+                  incident.inspectedTarget?.pinnedNodeIdentityKeys,
+                )
+              ) {
+                contradictionDetail = `Connector "${planConnector.name}" snapshot identity for Node ${targetNodeName} no longer matches inspected/pinned node identity.`;
+              } else {
+                const rawNode = planSnapshot.entities.find(
+                  (e) => e.id === `node:${targetNodeName}`,
+                );
+                if (!rawNode || rawNode.status !== 'up') {
+                  contradictionDetail = `Connector "${planConnector.name}" snapshot no longer reports Node ${targetNodeName} as up.`;
+                }
               }
             }
           }
@@ -5807,6 +6092,14 @@ async function executeRemediationsAndConclude(
       }
       const newerOutageEvidence = Boolean(contradictionDetail);
       const isSupportedK8sTarget = Boolean(incident.inspectedTarget?.resourceKind);
+      const openedMs = Date.parse(incident.openedAt);
+      const failureMs = incident.failureObservedAt
+        ? Date.parse(incident.failureObservedAt)
+        : Number.NaN;
+      const pinnedRawReferenceMs = Math.max(
+        Number.isFinite(openedMs) ? openedMs : 0,
+        Number.isFinite(failureMs) ? failureMs : 0,
+      );
       const pinnedRawTargetHealthy =
         !incident.inspectedTarget ||
         Boolean(
@@ -5816,6 +6109,7 @@ async function executeRemediationsAndConclude(
               incident.inspectedTarget,
               liveConnectors,
               deps.store,
+              { referenceMs: pinnedRawReferenceMs },
             ),
         );
       const canResolveImmediately = isSupportedK8sTarget
@@ -5884,6 +6178,7 @@ export async function runPlaybookAgent(
   if (
     incident.inspectedTarget?.resourceKind &&
     incident.inspectedTarget.connectorId &&
+    !incident.inspectedTarget.clusterUidUnverifiedAtOpen &&
     (!incident.inspectedTarget.clusterUid ||
       (incident.inspectedTarget.resourceKind === 'Node' && !incident.inspectedTarget.resourceUid))
   ) {
@@ -5925,7 +6220,14 @@ export async function runPlaybookAgent(
             if (
               nodeInfo.uid &&
               (!incident.inspectedTarget.clusterUid ||
-                nodeInfo.clusterUid === incident.inspectedTarget.clusterUid)
+                nodeInfo.clusterUid === incident.inspectedTarget.clusterUid) &&
+              snapshotNodeIdentityMatches(
+                deps.store,
+                pinnedConn.id,
+                incident.inspectedTarget.resourceName,
+                nodeInfo.uid,
+                incident.inspectedTarget.pinnedNodeIdentityKeys,
+              )
             ) {
               incident.inspectedTarget.resourceUid = nodeInfo.uid;
               enrichedIdentity = true;
@@ -6015,6 +6317,13 @@ export async function runPlaybookAgent(
           : {}),
         ...(incident.inspectedTarget?.clusterUid
           ? { clusterUid: incident.inspectedTarget.clusterUid }
+          : {}),
+        ...(incident.inspectedTarget?.clusterUidUnverifiedAtOpen
+          ? { clusterUidUnverifiedAtOpen: true }
+          : {}),
+        ...(incident.inspectedTarget?.pinnedNodeIdentityKeys &&
+        incident.inspectedTarget.pinnedNodeIdentityKeys.length > 0
+          ? { pinnedNodeIdentityKeys: incident.inspectedTarget.pinnedNodeIdentityKeys }
           : {}),
       };
     }
@@ -6265,6 +6574,13 @@ export async function resumePlaybookAgent(
               : {}),
             ...(incident.inspectedTarget?.clusterUid
               ? { clusterUid: incident.inspectedTarget.clusterUid }
+              : {}),
+            ...(incident.inspectedTarget?.clusterUidUnverifiedAtOpen
+              ? { clusterUidUnverifiedAtOpen: true }
+              : {}),
+            ...(incident.inspectedTarget?.pinnedNodeIdentityKeys &&
+            incident.inspectedTarget.pinnedNodeIdentityKeys.length > 0
+              ? { pinnedNodeIdentityKeys: incident.inspectedTarget.pinnedNodeIdentityKeys }
               : {}),
           };
         }

@@ -163,7 +163,11 @@ export const kubernetes: ConnectorDefinition = {
       const ready = status.conditions?.find((c) => c.type === 'Ready')?.status;
       entities.push({
         id: `node:${metadata.name}`, kind: 'server', name: metadata.name, status: ready === 'True' ? 'up' : 'down',
-        keys: [...(status.nodeInfo.machineID ? [`machine-id:${status.nodeInfo.machineID}`] : []), ...uuidKey(status.nodeInfo.systemUUID)],
+        keys: [
+          ...(metadata.uid ? [`k8s-node-uid:${metadata.uid}`] : []),
+          ...(status.nodeInfo.machineID ? [`machine-id:${status.nodeInfo.machineID}`] : []),
+          ...uuidKey(status.nodeInfo.systemUUID),
+        ],
         addresses: status.addresses?.filter((a) => a.type !== 'Hostname').map((a) => a.address),
         attributes: facts({ 'Operating system': status.nodeInfo.osImage, Kubelet: status.nodeInfo.kubeletVersion, Architecture: status.nodeInfo.architecture }),
       });

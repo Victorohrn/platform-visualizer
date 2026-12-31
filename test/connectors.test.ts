@@ -217,6 +217,46 @@ test('Kubernetes: a service is as healthy as its pods, and evicted pods are not 
   assert.equal(topology.entities.find((e) => e.kind === 'workload' && e.name === 'api')!.attributes['Pods ready'], '1 of 2');
 });
 
+test('Kubernetes: nodes emit k8s-node-uid alongside machine-id and systemUUID', async () => {
+  const answers: Record<string, unknown[]> = {
+    '/api/v1/pods': [],
+    '/api/v1/nodes': [
+      {
+        metadata: { name: 'worker-1', uid: 'node-uid-abc-123' },
+        spec: {},
+        status: {
+          conditions: [{ type: 'Ready', status: 'True' }],
+          nodeInfo: {
+            machineID: 'machine-abc',
+            systemUUID: '01234567-89ab-cdef-0123-456789abcdef',
+          },
+        },
+      },
+    ],
+    '/api/v1/services': [],
+    '/apis/networking.k8s.io/v1/ingresses': [],
+    '/apis/apps/v1/replicasets': [],
+    '/apis/batch/v1/jobs': [],
+  };
+  const kubeconfig = '{ current-context: a, contexts: [{ name: a, context: { cluster: c, user: u } }], clusters: [{ name: c, cluster: { server: "https://k8s:6443" } }] }';
+  const { snapshot } = await collect(kubernetes, { kubeconfig }, ({ url }) => {
+    const path = url.split('?')[0]!;
+    if (path === '/api/v1/namespaces/kube-system') {
+      return { metadata: { name: 'kube-system', uid: 'cluster-uid-xyz' } };
+    }
+    const items = answers[path];
+    return items && { items, metadata: {} };
+  });
+  const node = snapshot.entities.find((e) => e.id === 'node:worker-1');
+  assert.ok(node, 'collected snapshot must include node:worker-1');
+  assert.ok(node.keys?.includes('k8s-node-uid:node-uid-abc-123'), 'node keys must include k8s-node-uid:<uid>');
+  assert.ok(node.keys?.includes('machine-id:machine-abc'), 'node keys must include machine-id:<id>');
+  assert.ok(
+    node.keys?.some((k) => k.startsWith('uuid:')),
+    'node keys must include normalized systemUUID key',
+  );
+});
+
 test('Proxmox: bridges without a physical port are separate networks on every node', async () => {
   const bridges = (ip: string) => [{ iface: 'vmbr0', type: 'bridge', cidr: `${ip}/24`, bridge_ports: 'eno1' }, { iface: 'vmbr1', type: 'bridge', cidr: '10.10.10.1/24', bridge_ports: '' }];
   const answers: Record<string, unknown> = {

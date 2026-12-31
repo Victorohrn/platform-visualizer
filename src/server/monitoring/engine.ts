@@ -30,7 +30,7 @@ import {
 import { remediationAuthPolicyError, type ActorContext, type AuthConfig } from '../auth.ts';
 import { messageOf, type Config, type Snapshot } from '../connectors/contract.ts';
 import { normalizeAddress } from '../net.ts';
-import { resolveSources, type ResolvedEntityMember } from '../resolve.ts';
+import { resolveSources } from '../resolve.ts';
 import {
   IncidentConflictError,
   type FailureStreakEntry,
@@ -53,10 +53,13 @@ import {
   resolveK8sTarget,
   resumePlaybookAgent,
   runPlaybookAgent,
+  snapshotClusterUidMatches,
+  snapshotNodeIdentityMatches,
   snapshotWorkloadUidMatches,
   sourceRoutesToPlanTarget,
   type AgentDependencies,
   type K8sClientFactory,
+  type SnapshotResolutionCache,
 } from './agent.ts';
 import type { VerifyHealthOptions } from './kubernetes.ts';
 import { redactText } from './redact.ts';
@@ -119,9 +122,10 @@ export function computeFailureScopeKey(
   connectors: StoredConnector[],
   snapshots?: readonly StoredSnapshotEntry[],
   store?: Store,
+  cache?: SnapshotResolutionCache,
 ): string {
   const k8sConnectorIds = new Set(connectors.filter((c) => c.type === 'kubernetes').map((c) => c.id));
-  const k8sTarget = resolveK8sTarget(entity, topology, store, connectors);
+  const k8sTarget = resolveK8sTarget(entity, topology, store, connectors, cache);
   const primary = k8sTarget?.entity ?? entity;
   const entityK8sSources = new Set(
     [...primary.sources, ...entity.sources].filter((id) => k8sConnectorIds.has(id)),
@@ -998,6 +1002,16 @@ export class MonitorEngine {
     const snapshotByConnectorId = new Map<string, StoredSnapshotEntry>(
       snapshots.map((entry) => [entry.connectorId, entry]),
     );
+    let cachedResolution: SnapshotResolutionCache | undefined;
+    const getResolutionCache = (): SnapshotResolutionCache => {
+      if (!cachedResolution) {
+        cachedResolution = {
+          snapshotByConnectorId,
+          entityMembers: resolveSources([...snapshots]).entityMembers,
+        };
+      }
+      return cachedResolution;
+    };
     const topology = this.host.topology();
 
     const entityObservation = (
@@ -1183,7 +1197,6 @@ export class MonitorEngine {
     }
 
     if (config.autoResolveOnRecovery) {
-      let resolvedMembersByEntity: Map<string, readonly ResolvedEntityMember[]> | undefined;
       const hasFailedSourceSync = (target: Entity): boolean => {
         for (const sourceId of target.sources) {
           const conn = connectorById.get(sourceId);
@@ -1243,6 +1256,7 @@ export class MonitorEngine {
               );
               if (
                 !inspected ||
+                inspected.clusterUidUnverifiedAtOpen ||
                 !inspected.resourceKind ||
                 !inspected.connectorId ||
                 !inspected.connectorConfigHash ||
@@ -1293,9 +1307,27 @@ export class MonitorEngine {
                 continue;
               }
               const snap = snapEntry.snapshot;
+              if (
+                inspected.clusterUid &&
+                !snapshotClusterUidMatches(snap, inspected.clusterUid)
+              ) {
+                continue;
+              }
               if (inspected.resourceKind === 'Node') {
                 const rawNode = snap.entities.find((e) => e.id === `node:${inspected.resourceName}`);
                 if (!rawNode || rawNode.status !== 'up') {
+                  continue;
+                }
+                if (
+                  !snapshotNodeIdentityMatches(
+                    this.store,
+                    inspectedConn.id,
+                    inspected.resourceName,
+                    inspected.resourceUid,
+                    inspected.pinnedNodeIdentityKeys,
+                    getResolutionCache(),
+                  )
+                ) {
                   continue;
                 }
               } else {
@@ -1309,7 +1341,7 @@ export class MonitorEngine {
             }
 
             if (incident.inspectedTarget) {
-              resolvedMembersByEntity ??= resolveSources(snapshots).entityMembers;
+              const resolvedMembersByEntity = getResolutionCache().entityMembers;
               if (
                 !pinnedRawTargetStillHealthy(
                   entity,
@@ -1332,7 +1364,7 @@ export class MonitorEngine {
               (s) => connectorById.get(s)?.type === 'kubernetes',
             );
             if (k8sSourceIds.length > 0) {
-              resolvedMembersByEntity ??= resolveSources(snapshots).entityMembers;
+              const resolvedMembersByEntity = getResolutionCache().entityMembers;
               let allK8sSourcesHealthy = true;
               for (const connId of k8sSourceIds) {
                 const conn = connectorById.get(connId);
@@ -1445,6 +1477,7 @@ export class MonitorEngine {
         nextStreaks,
         next,
         nowMs,
+        getResolutionCache,
       );
 
       interface OpenCandidate {
@@ -1464,7 +1497,14 @@ export class MonitorEngine {
         const playbook = matchPlaybook(playbooks, entity, connectorTypes);
         if (!playbook) continue;
 
-        const targetKey = computeCanonicalTargetKey(entity, topology, connectors, this.store);
+        const resolutionCache = getResolutionCache();
+        const targetKey = computeCanonicalTargetKey(
+          entity,
+          topology,
+          connectors,
+          this.store,
+          resolutionCache,
+        );
         if (this.targetQueues.has(targetKey)) continue;
 
         // Deduplicate against an already-active incident on the same canonicalTargetKey.
@@ -1524,7 +1564,14 @@ export class MonitorEngine {
           : now;
         const triggerReason =
           changeByEntity.get(entity.id)?.summary ?? `${entity.name} detected as ${entity.status}`;
-        const scopeKey = computeFailureScopeKey(entity, topology, connectors, snapshots, this.store);
+        const scopeKey = computeFailureScopeKey(
+          entity,
+          topology,
+          connectors,
+          snapshots,
+          this.store,
+          resolutionCache,
+        );
 
         candidatesByTarget.set(targetKey, {
           entity,
@@ -1575,6 +1622,7 @@ export class MonitorEngine {
             triggeredBy: actor.actor,
             correlatedEntityIds: candidate.correlatedEntities.map((e) => e.id),
           },
+          getResolutionCache(),
         );
         if (massOutageTriggered) {
           incident.timeline.push({
@@ -1988,6 +2036,7 @@ export class MonitorEngine {
       triggeredBy: string;
       correlatedEntityIds?: string[];
     },
+    resolutionCache?: SnapshotResolutionCache,
   ): Incident {
     const matchingConnector =
       connectors.find((c) => c.type === 'kubernetes' && c.enabled && entity.sources.includes(c.id)) ??
@@ -1998,6 +2047,7 @@ export class MonitorEngine {
       topology,
       connectors,
       this.store,
+      resolutionCache,
     );
 
     return {
@@ -2048,6 +2098,7 @@ export class MonitorEngine {
     streaks: Readonly<Record<string, FailureStreakEntry>>,
     entityStates: Readonly<Record<string, ObservedEntityState>> | undefined,
     nowMs: number,
+    getResolutionCache?: () => SnapshotResolutionCache,
   ): {
     countsByScope: Map<string, Set<string>>;
     aliasesByScope: Map<string, Set<string>>;
@@ -2056,6 +2107,17 @@ export class MonitorEngine {
     const k8sConnectorIds = new Set(connectors.filter((c) => c.type === 'kubernetes').map((c) => c.id));
     const countsByScope = new Map<string, Set<string>>();
     const aliasesByScope = new Map<string, Set<string>>();
+    let localCache: SnapshotResolutionCache | undefined;
+    const resolveCache = (): SnapshotResolutionCache => {
+      if (getResolutionCache) return getResolutionCache();
+      if (!localCache) {
+        localCache = {
+          snapshotByConnectorId: new Map(snapshots.map((entry) => [entry.connectorId, entry])),
+          entityMembers: resolveSources([...snapshots]).entityMembers,
+        };
+      }
+      return localCache;
+    };
 
     const addAlias = (scopeKey: string, alias: string | undefined) => {
       if (!alias) return;
@@ -2078,12 +2140,26 @@ export class MonitorEngine {
             .filter((type): type is string => Boolean(type)),
         ),
       ];
-      const targetKey = computeCanonicalTargetKey(entity, topology, connectors, this.store);
+      const resolutionCache = resolveCache();
+      const targetKey = computeCanonicalTargetKey(
+        entity,
+        topology,
+        connectors,
+        this.store,
+        resolutionCache,
+      );
       if (!matchPlaybook(playbooks, entity, connectorTypes) && !activeTargetKeys.has(targetKey)) {
         continue;
       }
 
-      const scopeKey = computeFailureScopeKey(entity, topology, connectors, snapshots, this.store);
+      const scopeKey = computeFailureScopeKey(
+        entity,
+        topology,
+        connectors,
+        snapshots,
+        this.store,
+        resolutionCache,
+      );
       let targets = countsByScope.get(scopeKey);
       if (!targets) {
         targets = new Set();
@@ -2092,7 +2168,7 @@ export class MonitorEngine {
       targets.add(targetKey);
 
       addAlias(scopeKey, scopeKey);
-      const k8sTarget = resolveK8sTarget(entity, topology, this.store, connectors);
+      const k8sTarget = resolveK8sTarget(entity, topology, this.store, connectors, resolutionCache);
       const clusterKey = computeClusterKey(entity, k8sTarget, topology, connectors);
       addAlias(scopeKey, clusterKey);
       if (clusterKey.startsWith('api:')) {
@@ -2141,6 +2217,9 @@ export class MonitorEngine {
       connectorId: string;
       connectorConfigHash: string;
       clusterUid?: string;
+      verifiedClusterUid?: string;
+      verifiedNodeUid?: string;
+      pinnedNodeIdentityKeys?: readonly string[];
       resourceKind: 'Deployment' | 'StatefulSet' | 'DaemonSet' | 'Node';
       resourceName: string;
       resourceUid?: string;
@@ -2151,6 +2230,10 @@ export class MonitorEngine {
       expectedGeneration?: number;
     }
 
+    if (fresh.inspectedTarget?.clusterUidUnverifiedAtOpen) {
+      return undefined;
+    }
+
     const verificationTargets: VerificationTarget[] = [];
     if (isInvestigatedK8s) {
       const inspected = fresh.inspectedTarget;
@@ -2159,6 +2242,7 @@ export class MonitorEngine {
       );
       if (
         !inspected ||
+        inspected.clusterUidUnverifiedAtOpen ||
         !inspected.resourceKind ||
         !inspected.connectorId ||
         !inspected.connectorConfigHash ||
@@ -2181,6 +2265,9 @@ export class MonitorEngine {
         connectorId: inspected.connectorId,
         connectorConfigHash: inspected.connectorConfigHash,
         ...(inspected.clusterUid ? { clusterUid: inspected.clusterUid } : {}),
+        ...(inspected.pinnedNodeIdentityKeys && inspected.pinnedNodeIdentityKeys.length > 0
+          ? { pinnedNodeIdentityKeys: inspected.pinnedNodeIdentityKeys }
+          : {}),
         resourceKind: inspected.resourceKind,
         resourceName: inspected.resourceName,
         ...(inspected.resourceUid ? { resourceUid: inspected.resourceUid } : {}),
@@ -2220,6 +2307,10 @@ export class MonitorEngine {
           connectorId: plan.connectorId,
           connectorConfigHash: plan.connectorConfigHash,
           clusterUid: plan.clusterUid,
+          ...(fresh.inspectedTarget?.pinnedNodeIdentityKeys &&
+          fresh.inspectedTarget.pinnedNodeIdentityKeys.length > 0
+            ? { pinnedNodeIdentityKeys: fresh.inspectedTarget.pinnedNodeIdentityKeys }
+            : {}),
           resourceKind: plan.resourceKind,
           resourceName: plan.resourceName,
           resourceUid: plan.resourceUid,
@@ -2275,6 +2366,7 @@ export class MonitorEngine {
           return undefined;
         }
         const effectiveClusterUid = target.clusterUid ?? identity.clusterUid;
+        target.verifiedClusterUid = effectiveClusterUid;
 
         let verifiedHealthy = false;
         let summary = '';
@@ -2290,6 +2382,7 @@ export class MonitorEngine {
           if (!liveNode.clusterUid || liveNode.clusterUid !== effectiveClusterUid) {
             return undefined;
           }
+          target.verifiedNodeUid = liveNode.uid;
           verifiedHealthy = target.requireSchedulableNode
             ? liveNode.ready === true && liveNode.unschedulable === false
             : liveNode.ready === true;
@@ -2454,9 +2547,28 @@ export class MonitorEngine {
         if (!planSnapshot) {
           return undefined;
         }
+        if (
+          !snapshotClusterUidMatches(
+            planSnapshot,
+            target.verifiedClusterUid ?? target.clusterUid,
+          )
+        ) {
+          return undefined;
+        }
         if (target.resourceKind === 'Node') {
           const rawNode = planSnapshot.entities.find((e) => e.id === `node:${target.resourceName}`);
           if (!rawNode || rawNode.status !== 'up') {
+            return undefined;
+          }
+          if (
+            !snapshotNodeIdentityMatches(
+              this.store,
+              target.connectorId,
+              target.resourceName,
+              target.verifiedNodeUid ?? target.resourceUid,
+              target.pinnedNodeIdentityKeys,
+            )
+          ) {
             return undefined;
           }
         } else {

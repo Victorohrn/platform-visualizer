@@ -675,10 +675,12 @@ export const inspectedTargetSchema = z.object({
   connectorId: z.string().min(1).optional(),
   connectorConfigHash: z.string().min(1).optional(),
   clusterUid: z.string().min(1).optional(),
+  clusterUidUnverifiedAtOpen: z.boolean().optional(),
   resourceKind: z.enum(['Deployment', 'StatefulSet', 'DaemonSet', 'Node']).optional(),
   namespace: z.string().min(1).optional(),
   resourceName: z.string().min(1).optional(),
   resourceUid: z.string().min(1).optional(),
+  pinnedNodeIdentityKeys: z.array(z.string().min(1)).optional(),
   pinnedRawIds: z.array(z.string().min(1)).optional(),
 });
 export type InspectedTarget = z.infer<typeof inspectedTargetSchema>;
