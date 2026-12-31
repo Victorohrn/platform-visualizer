@@ -669,12 +669,23 @@ export const rcaReportSchema = z.object({
 });
 export type RcaReport = z.infer<typeof rcaReportSchema>;
 
+export const inspectedTargetSchema = z.object({
+  entityId: z.string().min(1),
+  connectorId: z.string().min(1).optional(),
+  resourceKind: z.enum(['Deployment', 'StatefulSet', 'DaemonSet', 'Node']).optional(),
+  namespace: z.string().min(1).optional(),
+  resourceName: z.string().min(1).optional(),
+  resourceUid: z.string().min(1).optional(),
+});
+export type InspectedTarget = z.infer<typeof inspectedTargetSchema>;
+
 export const incidentSchema = z.object({
   id: z.string().min(1),
   version: z.number().int().nonnegative().default(1),
   entityId: z.string().min(1),
   canonicalTargetKey: z.string().optional(),
   reconciledBudgetKey: z.string().min(1).optional(),
+  inspectedTarget: inspectedTargetSchema.optional(),
   correlatedEntityIds: z.array(z.string()).default([]),
   entityName: z.string(),
   entityKind: z.enum(KIND_NAMES),

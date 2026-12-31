@@ -14,6 +14,7 @@ import {
   type ExecutionPlan,
   type Incident,
   type IncidentStatus,
+  type InspectedTarget,
   type MonitoringConfig,
   type PlannedRemediation,
   type Playbook,
@@ -315,56 +316,65 @@ export function snapshotWorkloadUidMatches(
   const snapshot = store.snapshot(connectorId);
   if (!snapshot) return true;
 
+  const allSnapshotWorkloads = snapshot.entities.filter((e) => e.kind === 'workload');
+  if (allSnapshotWorkloads.length === 0) return false;
+
   const expectedRawId = `workload:${resourceUid}`;
-  const hasUidKeyedSnapshot = snapshot.entities.some((e) => e.id.startsWith('workload:'));
+  const hasUidKeyedSnapshot = allSnapshotWorkloads.some((e) => e.id.startsWith('workload:'));
   const prefix = `${connectorId}:`;
   const expectedNamespace = namespace || 'default';
-  const matchingWorkloads = snapshot.entities.filter(
+  const matchingWorkloads = allSnapshotWorkloads.filter(
     (e) =>
-      e.kind === 'workload' &&
       e.name === name &&
       (e.group || 'default') === expectedNamespace,
   );
 
-  if (targetEntityId && hasUidKeyedSnapshot) {
-    const resolvedMembers = resolveSources(store.snapshots()).entityMembers.get(targetEntityId);
-    if (resolvedMembers !== undefined) {
-      const uidMembers = [
-        ...new Set(
-          resolvedMembers
-            .filter(
-              (m) =>
-                m.connectorId === connectorId &&
-                m.kind === 'workload' &&
-                m.foundId.startsWith('workload:'),
-            )
-            .map((m) => m.foundId),
-        ),
-      ];
-      if (
-        uidMembers.length !== 1 ||
-        uidMembers[0] !== expectedRawId ||
+  if (targetEntityId) {
+    const directRawId = targetEntityId.startsWith(prefix)
+      ? targetEntityId.slice(prefix.length)
+      : undefined;
+    if (
+      hasUidKeyedSnapshot ||
+      directRawId?.startsWith('workload:') ||
+      targetEntityId.startsWith('workload:')
+    ) {
+      const resolvedMembers = resolveSources(store.snapshots()).entityMembers.get(targetEntityId);
+      if (resolvedMembers !== undefined) {
+        const uidMembers = [
+          ...new Set(
+            resolvedMembers
+              .filter(
+                (m) =>
+                  m.connectorId === connectorId &&
+                  m.kind === 'workload' &&
+                  m.foundId.startsWith('workload:'),
+              )
+              .map((m) => m.foundId),
+          ),
+        ];
+        if (
+          uidMembers.length !== 1 ||
+          uidMembers[0] !== expectedRawId ||
+          !snapshot.entities.some((e) => e.id === expectedRawId)
+        ) {
+          return false;
+        }
+      } else if (
+        targetEntityId !== expectedRawId ||
         !snapshot.entities.some((e) => e.id === expectedRawId)
       ) {
         return false;
       }
-    } else if (
-      targetEntityId !== expectedRawId ||
-      !snapshot.entities.some((e) => e.id === expectedRawId)
-    ) {
-      return false;
     }
   }
 
   if (matchingWorkloads.length === 0) {
-    if (hasUidKeyedSnapshot) {
-      return false;
-    }
-    return true;
+    return false;
   }
 
-  const hasUidKeyedWorkload = matchingWorkloads.some((e) => e.id.startsWith('workload:'));
-  if (!hasUidKeyedWorkload) return true;
+  if (!hasUidKeyedSnapshot) {
+    return true;
+  }
 
   if (!matchingWorkloads.some((e) => e.id === expectedRawId)) {
     return false;
@@ -2469,7 +2479,7 @@ async function runDiagnosticStep(
         const snapPlanConnector = inspectConnector
           ? snapConnectors.find((c) => c.id === inspectConnector.id) ?? inspectConnector
           : undefined;
-        state.workloadInspectBaseline = {
+        const candidateBaseline = {
           atMs: deps.now().getTime(),
           obsMs: latestEntityObservationMs(snapEntity, snapConnectors),
           targetObsMs: latestEntityObservationMs(snapTargetEntity, snapConnectors),
@@ -2483,6 +2493,7 @@ async function runDiagnosticStep(
           deps.signal,
         );
         state.workloadInspection = inspection;
+        state.workloadInspectBaseline = candidateBaseline;
         const diffNote =
           inspection.revisionDiff && inspection.revisionDiff.changes.length > 0
             ? ` Revision diff (rev ${inspection.revisionDiff.fromRevision} -> ${inspection.revisionDiff.toRevision}): ${inspection.revisionDiff.changes.join('; ')}.`
@@ -3670,6 +3681,98 @@ async function verifyPostRemediationClusterIdentity(
   }
 }
 
+function buildInspectedTarget(
+  incident: Incident,
+  state: DiagnosticState,
+  deps: AgentDependencies,
+  k8sCache: K8sClientCache,
+  preferredConnectorId?: string,
+): InspectedTarget | undefined {
+  const target = state.k8sTarget;
+  if (!target) return undefined;
+
+  const connectors = deps.connectors();
+  const k8sConnectorFromTarget = target.entity.sources
+    .map((id) => connectors.find((c) => c.id === id))
+    .find((c) => c?.type === 'kubernetes');
+  const incidentK8sConnector =
+    incident.connectorId &&
+    connectors.find((c) => c.id === incident.connectorId)?.type === 'kubernetes'
+      ? incident.connectorId
+      : undefined;
+  const connectorId =
+    preferredConnectorId ??
+    findEnabledKubernetesConnector(connectors, incident, state.targetEntity, target)?.id ??
+    [...k8sCache.connectors.keys()][0] ??
+    k8sConnectorFromTarget?.id ??
+    incidentK8sConnector;
+
+  if (target.targetKind === 'node') {
+    return {
+      entityId: target.entity.id,
+      ...(connectorId ? { connectorId } : {}),
+      resourceKind: 'Node',
+      resourceName: target.nodeName,
+      ...(state.nodeInspection?.uid ? { resourceUid: state.nodeInspection.uid } : {}),
+    };
+  }
+
+  const inspectedUid = state.workloadInspection?.uid;
+  const uidVerified = Boolean(
+    inspectedUid &&
+      connectorId &&
+      snapshotWorkloadUidMatches(
+        deps.store,
+        connectorId,
+        target.namespace,
+        target.name,
+        inspectedUid,
+        target.routedFrom?.id,
+        target.entity.id,
+      ),
+  );
+
+  const preservedUid =
+    incident.inspectedTarget?.entityId === target.entity.id
+      ? incident.inspectedTarget.resourceUid
+      : undefined;
+  let snapshotUid: string | undefined;
+  if (!uidVerified && !preservedUid && connectorId) {
+    const resolvedMembers = resolveSources(deps.store.snapshots()).entityMembers.get(target.entity.id);
+    if (resolvedMembers !== undefined) {
+      const uidMembers = [
+        ...new Set(
+          resolvedMembers
+            .filter(
+              (m) =>
+                m.connectorId === connectorId &&
+                m.kind === 'workload' &&
+                m.foundId.startsWith('workload:'),
+            )
+            .map((m) => m.foundId.slice('workload:'.length)),
+        ),
+      ];
+      if (uidMembers.length === 1) {
+        snapshotUid = uidMembers[0];
+      }
+    } else if (target.entity.id.startsWith(`${connectorId}:workload:`)) {
+      snapshotUid = target.entity.id.slice(`${connectorId}:workload:`.length);
+    } else if (target.entity.id.startsWith('workload:')) {
+      snapshotUid = target.entity.id.slice('workload:'.length);
+    }
+  }
+  const resolvedUid = uidVerified && inspectedUid ? inspectedUid : preservedUid ?? snapshotUid;
+
+  return {
+    entityId: target.entity.id,
+    ...(connectorId ? { connectorId } : {}),
+    resourceKind: target.workloadKind,
+    namespace: target.namespace,
+    resourceName: target.name,
+    ...(resolvedUid ? { resourceUid: resolvedUid } : {}),
+  };
+}
+
 async function executeRemediationsAndConclude(
   incident: Incident,
   playbook: Playbook,
@@ -4666,6 +4769,17 @@ async function executeRemediationsAndConclude(
       ),
   );
 
+  const inspectedTarget = buildInspectedTarget(
+    incident,
+    state,
+    deps,
+    k8sCache,
+    executedWorkloadPlan?.connectorId ?? executedNodePlan?.connectorId,
+  );
+  if (inspectedTarget) {
+    incident.inspectedTarget = inspectedTarget;
+  }
+
   if (anyUncertain || verifiedUnhealthy) {
     const finalNow = deps.now().toISOString();
     incident.restored = false;
@@ -4793,7 +4907,20 @@ async function executeRemediationsAndConclude(
               : -Infinity,
           )
         : planBaselineMs;
-      const liveEntityUp = liveEntity?.status === 'up';
+      const liveTargetEntity =
+        state.k8sTarget && state.k8sTarget.entity.id !== incident.entityId
+          ? liveTopology.entities.find((e) => e.id === state.k8sTarget!.entity.id)
+          : undefined;
+      const liveInspectionUnhealthy =
+        (Boolean(state.workloadInspection) && !workloadAlreadyHealthy) ||
+        (Boolean(state.nodeInspection) &&
+          !(state.nodeInspection!.ready && !state.nodeInspection!.unschedulable));
+      const liveEntityUp =
+        !liveInspectionUnhealthy &&
+        liveEntity?.status === 'up' &&
+        (!state.k8sTarget ||
+          state.k8sTarget.entity.id === incident.entityId ||
+          liveTargetEntity?.status === 'up');
       let contradictionDetail: string | undefined;
       if (!liveEntity) {
         contradictionDetail = `Entity ${incident.entityId} is no longer present in live topology.`;
@@ -4933,6 +5060,11 @@ export async function runPlaybookAgent(
       }
     }
     persistIncident(incident, deps);
+  }
+
+  const diagInspectedTarget = buildInspectedTarget(incident, state, deps, k8sCache);
+  if (diagInspectedTarget) {
+    incident.inspectedTarget = diagInspectedTarget;
   }
 
   const nowDate = deps.now();
@@ -5167,10 +5299,107 @@ export async function resumePlaybookAgent(
           ? `${actorLabel} skipped remediation: ${redactedNote}`
           : `${actorLabel} skipped remediation and requested RCA only.`,
       });
+      const skipInspectedTarget = buildInspectedTarget(incident, state, deps, k8sCache);
+      if (skipInspectedTarget) {
+        incident.inspectedTarget = skipInspectedTarget;
+      }
       await maybeAttachRca(incident, playbook, state, deps);
       const finalNow = deps.now().toISOString();
-      const liveEntity = deps.topology().entities.find((e) => e.id === incident.entityId);
-      if (liveEntity?.status === 'up') {
+      const liveTopology = deps.topology();
+      const liveConnectors = deps.connectors();
+      const liveEntity = liveTopology.entities.find((e) => e.id === incident.entityId);
+      const trackedTargetId =
+        incident.inspectedTarget?.entityId ??
+        (state.k8sTarget && state.k8sTarget.entity.id !== incident.entityId
+          ? state.k8sTarget.entity.id
+          : undefined);
+      const liveTargetEntity =
+        trackedTargetId && trackedTargetId !== incident.entityId
+          ? liveTopology.entities.find((e) => e.id === trackedTargetId)
+          : undefined;
+      const planCaptureMs = incident.plannedRemediations.reduce((maxMs, rem) => {
+        const cap = rem.executionPlan?.capturedAt
+          ? Date.parse(rem.executionPlan.capturedAt)
+          : Number.NaN;
+        return Number.isFinite(cap) && cap > maxMs ? cap : maxMs;
+      }, -Infinity);
+      const incidentEvidenceMs = incident.evidenceCapturedAt
+        ? Date.parse(incident.evidenceCapturedAt)
+        : Number.NaN;
+      const skipReferenceMs = Math.max(
+        Date.parse(now),
+        planCaptureMs,
+        Number.isFinite(incidentEvidenceMs) ? incidentEvidenceMs : -Infinity,
+      );
+      const liveObsMs = latestEntityObservationMs(liveEntity, liveConnectors);
+      const liveTargetObsMs = liveTargetEntity
+        ? latestEntityObservationMs(liveTargetEntity, liveConnectors)
+        : liveObsMs;
+      const entityHasFailedSync = (ent: Entity | undefined): boolean => {
+        if (!ent) return true;
+        for (const sourceId of ent.sources) {
+          const conn = liveConnectors.find((c) => c.id === sourceId);
+          if (!conn?.lastError) continue;
+          const attemptMs = conn.lastAttemptAt ? Date.parse(conn.lastAttemptAt) : Number.NaN;
+          const successMs = conn.lastSuccessAt ? Date.parse(conn.lastSuccessAt) : Number.NaN;
+          if (!Number.isFinite(successMs) || !Number.isFinite(attemptMs) || attemptMs >= successMs) {
+            return true;
+          }
+        }
+        return false;
+      };
+      let liveHealthy =
+        liveEntity?.status === 'up' &&
+        !entityHasFailedSync(liveEntity) &&
+        Number.isFinite(liveObsMs) &&
+        liveObsMs > skipReferenceMs &&
+        (!trackedTargetId ||
+          trackedTargetId === incident.entityId ||
+          (liveTargetEntity?.status === 'up' &&
+            !entityHasFailedSync(liveTargetEntity) &&
+            Number.isFinite(liveTargetObsMs) &&
+            liveTargetObsMs > skipReferenceMs));
+      if (liveHealthy && incident.inspectedTarget?.connectorId) {
+        const inspected = incident.inspectedTarget;
+        const inspectedConn = liveConnectors.find((c) => c.id === inspected.connectorId);
+        const connSuccessMs = inspectedConn?.lastSuccessAt
+          ? Date.parse(inspectedConn.lastSuccessAt)
+          : Number.NaN;
+        if (
+          !inspectedConn ||
+          !inspectedConn.enabled ||
+          Boolean(inspectedConn.lastError) ||
+          !Number.isFinite(connSuccessMs) ||
+          connSuccessMs <= skipReferenceMs
+        ) {
+          liveHealthy = false;
+        } else if (inspected.resourceKind) {
+          const snap = deps.store.snapshot(inspectedConn.id);
+          if (!snap) {
+            liveHealthy = false;
+          } else if (inspected.resourceKind === 'Node') {
+            const rawNode = inspected.resourceName
+              ? snap.entities.find((e) => e.id === `node:${inspected.resourceName}`)
+              : undefined;
+            if (!rawNode || rawNode.status !== 'up') liveHealthy = false;
+          } else if (inspected.resourceUid) {
+            const rawWl = snap.entities.find((e) => e.id === `workload:${inspected.resourceUid}`);
+            if (!rawWl || rawWl.status !== 'up') liveHealthy = false;
+          } else {
+            const expectedNs = inspected.namespace || 'default';
+            const matching = snap.entities.filter(
+              (e) =>
+                e.kind === 'workload' &&
+                e.name === inspected.resourceName &&
+                (e.group || 'default') === expectedNs,
+            );
+            if (matching.length === 0 || !matching.every((e) => e.status === 'up')) {
+              liveHealthy = false;
+            }
+          }
+        }
+      }
+      if (liveHealthy) {
         transitionIncident(incident, 'resolved', finalNow);
         appendTimeline(incident, finalNow, {
           phase: 'resolution',

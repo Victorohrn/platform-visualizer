@@ -1179,6 +1179,20 @@ export class MonitorEngine {
     }
 
     if (config.autoResolveOnRecovery) {
+      const hasFailedSourceSync = (target: Entity): boolean => {
+        for (const sourceId of target.sources) {
+          const conn = connectorById.get(sourceId);
+          if (!conn?.lastError) continue;
+          if (!conn.lastAttemptAt) return true;
+          const attemptMs = Date.parse(conn.lastAttemptAt);
+          const successMs = conn.lastSuccessAt ? Date.parse(conn.lastSuccessAt) : Number.NaN;
+          if (!Number.isFinite(successMs) || !Number.isFinite(attemptMs) || attemptMs >= successMs) {
+            return true;
+          }
+        }
+        return false;
+      };
+
       for (const incident of activeIncidents) {
         if (updatedById.has(incident.id)) continue;
         const targetKey = incident.canonicalTargetKey ?? `entity:${incident.entityId}`;
@@ -1187,8 +1201,12 @@ export class MonitorEngine {
         if (!entity || entity.status !== 'up') continue;
         if (!canTransitionIncident(incident.status, 'resolved')) continue;
 
-        // Never auto-resolve remediated_unverified or awaiting_approval from stale cached snapshots.
-        if (incident.status === 'remediated_unverified' || incident.status === 'awaiting_approval') {
+        // Never auto-resolve remediated_unverified, awaiting_approval, or investigated from stale cached snapshots.
+        if (
+          incident.status === 'remediated_unverified' ||
+          incident.status === 'awaiting_approval' ||
+          incident.status === 'investigated'
+        ) {
           const obs = entityObservation(entity);
           const latestMs = obs.latestAt ? Date.parse(obs.latestAt) : Number.NaN;
           const updatedMs = Date.parse(incident.updatedAt);
@@ -1206,13 +1224,83 @@ export class MonitorEngine {
             continue;
           }
 
+          if (incident.status === 'investigated') {
+            if (hasFailedSourceSync(entity)) {
+              continue;
+            }
+            if (incident.inspectedTarget) {
+              const inspected = incident.inspectedTarget;
+              const liveTarget = entityById.get(inspected.entityId);
+              if (!liveTarget || liveTarget.status !== 'up' || hasFailedSourceSync(liveTarget)) {
+                continue;
+              }
+              const liveTargetObs = entityObservation(liveTarget);
+              const liveTargetLatestMs = liveTargetObs.latestAt
+                ? Date.parse(liveTargetObs.latestAt)
+                : Number.NaN;
+              if (!Number.isFinite(liveTargetLatestMs) || liveTargetLatestMs <= referenceMs) {
+                continue;
+              }
+              if (inspected.connectorId) {
+                const inspectedConn = connectorById.get(inspected.connectorId);
+                if (
+                  !inspectedConn ||
+                  !inspectedConn.enabled ||
+                  Boolean(inspectedConn.lastError)
+                ) {
+                  continue;
+                }
+                const connSuccessMs = inspectedConn.lastSuccessAt
+                  ? Date.parse(inspectedConn.lastSuccessAt)
+                  : Number.NaN;
+                if (!Number.isFinite(connSuccessMs) || connSuccessMs <= referenceMs) {
+                  continue;
+                }
+                const snap = this.store.snapshot(inspectedConn.id);
+                if (inspected.resourceKind) {
+                  if (!snap) {
+                    continue;
+                  }
+                  if (inspected.resourceKind === 'Node') {
+                    if (!inspected.resourceName) continue;
+                    const rawNode = snap.entities.find((e) => e.id === `node:${inspected.resourceName}`);
+                    if (!rawNode || rawNode.status !== 'up') {
+                      continue;
+                    }
+                  } else if (inspected.resourceUid) {
+                    const rawWl = snap.entities.find((e) => e.id === `workload:${inspected.resourceUid}`);
+                    if (!rawWl || rawWl.status !== 'up') {
+                      continue;
+                    }
+                  } else {
+                    const expectedNs = inspected.namespace || 'default';
+                    const matchingWorkloads = snap.entities.filter(
+                      (e) =>
+                        e.kind === 'workload' &&
+                        e.name === inspected.resourceName &&
+                        (e.group || 'default') === expectedNs,
+                    );
+                    if (
+                      matchingWorkloads.length === 0 ||
+                      !matchingWorkloads.every((e) => e.status === 'up')
+                    ) {
+                      continue;
+                    }
+                  }
+                }
+              }
+            }
+          }
+
           // Never blindly auto-resolve pending Kubernetes approvals from topology 'up'; require live action-specific K8s health verification.
-          const hasPendingK8sApproval = incident.plannedRemediations.some(
-            (r) => r.status === 'pending_approval' && r.executionPlan !== undefined,
-          );
-          if (hasPendingK8sApproval) {
-            remediatedVerifyQueue.push({ incident, targetKey, entityName: entity.name });
-            continue;
+          if (incident.status === 'awaiting_approval') {
+            const hasPendingK8sApproval = incident.plannedRemediations.some(
+              (r) => r.status === 'pending_approval' && r.executionPlan !== undefined,
+            );
+            if (hasPendingK8sApproval) {
+              remediatedVerifyQueue.push({ incident, targetKey, entityName: entity.name });
+              continue;
+            }
           }
         }
 
