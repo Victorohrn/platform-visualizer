@@ -168,16 +168,27 @@ function trustedProxyHops(env: NodeJS.ProcessEnv = process.env): number {
 
 function extractClientIp(c: Context, trustForwarded: boolean): string {
   if (trustForwarded) {
+    const hopsCount = trustedProxyHops();
+    const rawForwarded = c.req.header('x-forwarded-for');
+    if (hopsCount > 1 && rawForwarded) {
+      const hops = rawForwarded
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean);
+      if (hops.length > 0) {
+        const index = Math.max(0, hops.length - hopsCount);
+        return hops[index]!.slice(0, 64);
+      }
+    }
     const realIp = c.req.header('x-real-ip')?.trim();
     if (realIp) return realIp.slice(0, 64);
-    const rawForwarded = c.req.header('x-forwarded-for');
     if (rawForwarded) {
       const hops = rawForwarded
         .split(',')
         .map((part) => part.trim())
         .filter(Boolean);
       if (hops.length > 0) {
-        const index = Math.max(0, hops.length - trustedProxyHops());
+        const index = Math.max(0, hops.length - hopsCount);
         return hops[index]!.slice(0, 64);
       }
     }
@@ -252,6 +263,7 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
   const passwordLimiter = new AuthRateLimiter(maxFailures, windowMs);
   const proxyLimiter = new AuthRateLimiter(maxFailures, windowMs);
   const pushLimiter = new AuthRateLimiter(maxFailures, windowMs);
+  const verifiedPushTokenDigestByConnector = new Map<string, string>();
 
   let activeSseClients = 0;
   const sseClientsByActor = new Map<string, number>();
@@ -378,8 +390,12 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
     const id = c.req.param('id');
     const rateIp = auth.mode === 'proxy' && hasValidProxySecret(c) ? c.get('clientIp') : c.get('socketIp');
     const bucketKey = `push:${rateIp}:${id}`;
+    const given = /^Bearer (.+)$/.exec(c.req.header('authorization') ?? '')?.[1] ?? '';
+    const givenDigest = given ? sha256Hex(given) : '';
+    const cachedDigest = verifiedPushTokenDigestByConnector.get(id);
+    const matchesKnownValidToken = Boolean(givenDigest && cachedDigest && same(givenDigest, cachedDigest));
     const rateCheck = pushLimiter.check(bucketKey);
-    if (rateCheck.blocked) {
+    if (rateCheck.blocked && !matchesKnownValidToken) {
       platform.recordMonitoringAccessDenied(
         unauthenticatedActor(c, 'token', 'unauthenticated-push'),
         'auth.push.rate_limited',
@@ -390,8 +406,8 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
       c.header('retry-after', String(rateCheck.retryAfterSeconds));
       return c.json({ error: 'Too many authentication attempts. Try again later.' }, 429);
     }
-    const given = /^Bearer (.+)$/.exec(c.req.header('authorization') ?? '')?.[1] ?? '';
     if (!platform.verifyPushToken(id, given)) {
+      if (matchesKnownValidToken) verifiedPushTokenDigestByConnector.delete(id);
       pushLimiter.recordFailure(bucketKey);
       platform.recordMonitoringAccessDenied(
         unauthenticatedActor(c, 'token', 'unauthenticated-push'),
@@ -402,6 +418,7 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
       );
       return c.json({ error: 'Unknown connector or wrong token' }, 401);
     }
+    if (givenDigest) verifiedPushTokenDigestByConnector.set(id, givenDigest);
     pushLimiter.recordSuccess(bucketKey);
     const body = await readBody(c, z.unknown());
     let snapshot;

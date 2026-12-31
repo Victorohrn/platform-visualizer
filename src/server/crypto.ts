@@ -153,6 +153,7 @@ export function assertAllowedEnvSecretRef(
     );
   }
 
+  const enterprise = isEnterpriseMode(env);
   const rawAllowlist = env.PV_ALLOWED_ENV_REFS?.trim();
   if (rawAllowlist) {
     const rules = rawAllowlist
@@ -163,7 +164,7 @@ export function assertAllowedEnvSecretRef(
     for (const rule of rules) {
       const eq = rule.indexOf('=');
       if (eq === -1) {
-        if (rule === name) {
+        if (!enterprise && rule === name) {
           matched = true;
           break;
         }
@@ -193,9 +194,9 @@ export function assertAllowedEnvSecretRef(
     return;
   }
 
-  if (isEnterpriseMode(env) && !/^PV_(SECRET|CONNECTOR|AI)_[A-Z0-9_]+$/.test(name)) {
+  if (enterprise) {
     throw new Error(
-      `In PV_ENTERPRISE_MODE=true, env: references must use PV_SECRET_*, PV_CONNECTOR_*, or PV_AI_* variables (or be explicitly bound via PV_ALLOWED_ENV_REFS).`,
+      `In PV_ENTERPRISE_MODE=true, env: references require an explicit target binding in PV_ALLOWED_ENV_REFS (for example ${name}=type:${context.connectorType ?? 'kubernetes'} or ${name}=host:api.corp.example or ${name}=ai).`,
     );
   }
 }

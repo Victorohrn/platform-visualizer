@@ -707,7 +707,7 @@ test('Store enforces optimistic concurrency, quarantines corrupt rows, commits a
   const rawDb = new DatabaseSync(join(directory, 'platform-visualizer.db'));
   try {
     const versionRow = rawDb.prepare('PRAGMA user_version').get() as { user_version: number };
-    assert.equal(versionRow.user_version, 8);
+    assert.equal(versionRow.user_version, 9);
     rawDb
       .prepare(
         "INSERT INTO incidents (id, entity_id, status, opened_at, updated_at, version, incident) VALUES ('inc-corrupt-json', 'e1', 'open', '2026-01-01T10:00:00Z', '2026-01-01T10:03:00Z', 1, '{not-json')",
@@ -2049,7 +2049,7 @@ test('Round 9 / Astra R8 P1-3: v6 -> v7 migration paginates >250 incidents via b
       const checkDb = new DatabaseSync(join(batchDir, 'platform-visualizer.db'));
       try {
         const ver = checkDb.prepare('PRAGMA user_version').get() as { user_version: number };
-        assert.equal(ver.user_version, 8, 'schema must migrate to latest version 8');
+        assert.equal(ver.user_version, 9, 'schema must migrate to latest version 9');
         const count = checkDb.prepare('SELECT COUNT(*) AS n FROM incidents').get() as { n: number };
         assert.equal(count.n, totalIncidents);
         const leaked = checkDb

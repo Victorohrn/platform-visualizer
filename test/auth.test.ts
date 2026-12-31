@@ -576,11 +576,13 @@ describe('remediationAuthPolicyError & assertStartupRemediationAuthPolicy', () =
 
 describe('deploy/k8s trust boundary manifests', () => {
   const k8sDir = resolve(import.meta.dirname, '../deploy/k8s');
+  const k8sBaseDir = resolve(k8sDir, 'base');
   const dockerDir = resolve(import.meta.dirname, '../deploy/docker');
+  const readBaseManifest = (name: string) => readFileSync(resolve(k8sBaseDir, name), 'utf8');
   const readManifest = (name: string) => readFileSync(resolve(k8sDir, name), 'utf8');
 
   test('auth-proxy.yaml and compose.auth-proxy.yaml pin oauth2-proxy:v7.15.6 by @sha256 digest instead of floating :v7', () => {
-    const authProxy = readManifest('auth-proxy.yaml');
+    const authProxy = readBaseManifest('auth-proxy.yaml');
     const composeAuthProxy = readFileSync(resolve(dockerDir, 'compose.auth-proxy.yaml'), 'utf8');
 
     for (const manifest of [authProxy, composeAuthProxy]) {
@@ -590,7 +592,7 @@ describe('deploy/k8s trust boundary manifests', () => {
   });
 
   test('auth-proxy.yaml runs oauth2-proxy with --set-xauthrequest=true, 15m reauth, IdP-safe scope, cookie propagation, raw-URI push guard, and shared-secret headers', () => {
-    const authProxy = readManifest('auth-proxy.yaml');
+    const authProxy = readBaseManifest('auth-proxy.yaml');
     assert.match(authProxy, /--set-xauthrequest=true/);
     assert.match(authProxy, /--reverse-proxy=true/);
     assert.match(authProxy, /client_max_body_size\s+20m;/);
@@ -639,10 +641,16 @@ describe('deploy/k8s trust boundary manifests', () => {
   });
 
   test('all deploy/k8s manifests and deploy/docker/compose.auth-proxy.yaml parse cleanly as YAML', () => {
-    const k8sFiles = readdirSync(k8sDir)
-      .filter((name) => name.endsWith('.yaml') || name.endsWith('.yml'))
-      .map((name) => resolve(k8sDir, name));
-    const files = [...k8sFiles, resolve(dockerDir, 'compose.auth-proxy.yaml')];
+    const collectYaml = (dir: string): string[] => {
+      const results: string[] = [];
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = resolve(dir, entry.name);
+        if (entry.isDirectory()) results.push(...collectYaml(full));
+        else if (entry.name.endsWith('.yaml') || entry.name.endsWith('.yml')) results.push(full);
+      }
+      return results;
+    };
+    const files = [...collectYaml(k8sDir), resolve(dockerDir, 'compose.auth-proxy.yaml')];
     assert.ok(files.length > 1);
     for (const file of files) {
       const docs = parseAllDocuments(readFileSync(file, 'utf8'));
@@ -654,7 +662,7 @@ describe('deploy/k8s trust boundary manifests', () => {
   });
 
   test('networkpolicy.yaml enforces default-deny, admits only platform-visualizer-auth-proxy in-namespace (not ingress-nginx), and blocks metadata egress', () => {
-    const netpol = readManifest('networkpolicy.yaml');
+    const netpol = readBaseManifest('networkpolicy.yaml');
     assert.match(netpol, /name:\s+default-deny-all/);
     assert.match(netpol, /name:\s+platform-visualizer-auth-proxy/);
     assert.match(netpol, /ingress:\s*(?:\n\s*#.*)*\n\s*-\s+from:/);
@@ -664,8 +672,8 @@ describe('deploy/k8s trust boundary manifests', () => {
   });
 
   test('kustomization.yaml sets namespace: platform-visualizer and includes restricted namespace, serviceaccount, networkpolicy, and auth-proxy', () => {
-    const kustomization = readManifest('kustomization.yaml');
-    const namespaceManifest = readManifest('namespace.yaml');
+    const kustomization = readBaseManifest('kustomization.yaml');
+    const namespaceManifest = readBaseManifest('namespace.yaml');
     assert.match(kustomization, /^namespace:\s+platform-visualizer\s*$/m);
     assert.match(kustomization, /-\s+namespace\.yaml/);
     assert.match(kustomization, /-\s+serviceaccount\.yaml/);
@@ -685,7 +693,7 @@ describe('deploy/k8s trust boundary manifests', () => {
   });
 
   test('deployment.yaml sets serviceAccountName, disables automountServiceAccountToken, and enables AUTH_PROXY_SHARED_SECRET and AUTH_PROXY_ROLE_MAP', () => {
-    const deployment = readManifest('deployment.yaml');
+    const deployment = readBaseManifest('deployment.yaml');
     assert.match(deployment, /serviceAccountName:\s+platform-visualizer/);
     assert.match(deployment, /automountServiceAccountToken:\s+false/);
     assert.match(deployment, /^\s*-\s+name:\s+AUTH_PROXY_SHARED_SECRET\s*$/m);

@@ -164,9 +164,16 @@ export function usePlatform(): { platform: Platform | undefined; offline: boolea
         if (error instanceof ApiError && error.status === 403) return fallback;
         throw error;
       });
-    const [topology, access, connectors, incidents] = await Promise.all([
+    const [actor, topology] = await Promise.all([
+      optionalCall<MonitoringActor | undefined>('/monitoring/actor', undefined),
       call<Topology>('/topology'),
-      optionalCall<Access>('/access', EMPTY_ACCESS),
+    ]);
+    const canReadAccess =
+      actor === undefined ||
+      monitoringActorHasRole(actor, 'auditor') ||
+      monitoringActorHasRole(actor, 'operator');
+    const [access, connectors, incidents] = await Promise.all([
+      canReadAccess ? optionalCall<Access>('/access', EMPTY_ACCESS) : Promise.resolve(EMPTY_ACCESS),
       optionalCall<ConnectorInfo[]>('/connectors', []),
       optionalCall<Incident[]>('/monitoring/incidents', []),
     ]);

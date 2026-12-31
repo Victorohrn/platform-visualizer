@@ -20,6 +20,7 @@ import {
   isEnvReference,
   isHashedPushToken,
   redactUrlCredentials,
+  secretStoragePolicy,
   verifyHashedPushToken,
 } from './crypto.ts';
 import { isLocalHostAccessAllowed } from './egress.ts';
@@ -137,7 +138,8 @@ export class Platform {
       {
         topology: () => this.topology(),
         connectors: () => this.store.list(),
-        resolveConnectorConfig: (connector) => withEnvironment(connector.config, connector.type),
+        resolveConnectorConfig: (connector) =>
+          withEnvironment(connector.config, this.secretKeys(connector.type), connector.type).config,
         triggerSync: (connectorId) => {
           if (this.stopping) return;
           void this.sync(connectorId);
@@ -550,7 +552,12 @@ export class Platform {
       if (typeof value !== (field.type === 'boolean' ? 'boolean' : 'string')) throw new InputError(`"${field.label}" has the wrong type`);
       if (field.required && String(value).trim() === '') throw new InputError(`"${field.label}" is required`);
       if (field.options && value !== '' && !field.options.some((o) => o.value === value)) throw new InputError(`"${field.label}" is not one of its options`);
-      parseAllowedConnectorEnvRef(value, { connectorType: type, targetHost });
+      if (typeof value === 'string' && ENV_REF_PATTERN.test(value.trim())) {
+        if (field.type !== 'secret') {
+          throw new InputError(`Environment variable references (env:*) are only permitted in secret fields, not "${field.label}".`);
+        }
+        parseAllowedConnectorEnvRef(value, { connectorType: type, targetHost });
+      }
       checked[field.key] = value;
     }
     if (type === 'push') {
@@ -592,12 +599,16 @@ export class Platform {
   private async collect(connector: StoredConnector, definition: ConnectorDefinition | undefined, cancelled: AbortSignal) {
     const timeout = AbortSignal.timeout(SYNC_TIMEOUT_MS);
     const warnings = new Set<string>();
+    const secretKeys = this.secretKeys(connector.type);
+    let resolvedSecrets: string[] = [];
     try {
       if (!definition?.collect) throw new Error(`The connector type "${connector.type}" is not installed`);
+      const resolved = withEnvironment(connector.config, secretKeys, connector.type);
+      resolvedSecrets = resolved.resolvedSecrets;
       const found = await definition.collect({
-        config: withEnvironment(connector.config, connector.type),
+        config: resolved.config,
         signal: AbortSignal.any([cancelled, timeout]),
-        warn: (message) => warnings.add(message),
+        warn: (message) => warnings.add(maskResolvedSecrets(message, resolvedSecrets)),
       });
       const snapshot = snapshotSchema.parse(found);
       if (!cancelled.aborted && !this.stopping) {
@@ -607,7 +618,8 @@ export class Platform {
       }
     } catch (error) {
       if (cancelled.aborted || this.stopping) return;
-      this.store.recordFailure(connector.id, timeout.aborted ? `Gave up after ${SYNC_TIMEOUT_MS / 60_000} minutes` : messageOf(error));
+      const rawMessage = timeout.aborted ? `Gave up after ${SYNC_TIMEOUT_MS / 60_000} minutes` : messageOf(error);
+      this.store.recordFailure(connector.id, maskResolvedSecrets(rawMessage, resolvedSecrets));
     }
   }
 
@@ -657,14 +669,20 @@ export class Platform {
 function prepareStoredConnectorConfig(type: string, checked: Config): Config {
   if (type !== 'push') return checked;
   const raw = String(checked.token ?? '').trim();
-  if (!raw || isEnvReference(raw) || isHashedPushToken(raw)) return checked;
+  if (!raw || isEnvReference(raw)) return checked;
+  if (secretStoragePolicy() === 'managed_only') {
+    throw new InputError(
+      'Inline push token is rejected by PV_REQUIRE_MANAGED_SECRETS=true. Reference an env:PV_* variable instead.',
+    );
+  }
+  if (isHashedPushToken(raw)) return checked;
   return { ...checked, token: hashPushToken(raw) };
 }
 
 function readPushToken(config: Config): string {
   const raw = String(config.token ?? '').trim();
   if (isHashedPushToken(raw)) return raw;
-  const token = String(withEnvironment(config, 'push').token).trim();
+  const token = String(withEnvironment(config, new Set(['token']), 'push').config.token).trim();
   if (token.length < 16) throw new Error('The token needs at least 16 characters');
   return token;
 }
@@ -673,7 +691,7 @@ const ENV_REF_PATTERN = /^env:([A-Za-z_][A-Za-z0-9_]*)$/;
 const ALLOWED_CONNECTOR_ENV_VAR = /^PV_[A-Z0-9_]+$/;
 
 function extractTargetHost(config: Config): string | undefined {
-  for (const key of ['url', 'endpoint', 'server', 'host', 'destination']) {
+  for (const key of ['url', 'endpoint', 'server', 'host', 'destination', 'location']) {
     const raw = config[key];
     if (typeof raw !== 'string' || !raw.trim()) continue;
     const trimmed = raw.trim();
@@ -711,15 +729,37 @@ function parseAllowedConnectorEnvRef(
   return name;
 }
 
-function withEnvironment(config: Config, connectorType?: string): Config {
+function maskResolvedSecrets(input: string, resolvedSecrets: readonly string[]): string {
+  let output = input;
+  for (const secret of resolvedSecrets) {
+    if (secret.length < 6) continue;
+    if (output.includes(secret)) {
+      output = output.split(secret).join('[REDACTED]');
+    }
+  }
+  return redactText(output);
+}
+
+function withEnvironment(
+  config: Config,
+  secretKeys: ReadonlySet<string>,
+  connectorType?: string,
+): { config: Config; resolvedSecrets: string[] } {
   const targetHost = extractTargetHost(config);
-  return Object.fromEntries(
+  const resolvedSecrets: string[] = [];
+  const resolvedConfig = Object.fromEntries(
     Object.entries(config).map(([key, value]) => {
+      if (!secretKeys.has(key)) return [key, value];
       const name = parseAllowedConnectorEnvRef(value, { connectorType, targetHost });
-      if (!name) return [key, value];
+      if (!name) {
+        if (typeof value === 'string' && value.length >= 6) resolvedSecrets.push(value);
+        return [key, value];
+      }
       const fromEnvironment = process.env[name];
       if (!fromEnvironment) throw new Error(`The environment variable ${name} is not set`);
+      if (fromEnvironment.length >= 6) resolvedSecrets.push(fromEnvironment);
       return [key, fromEnvironment];
     }),
   );
+  return { config: resolvedConfig, resolvedSecrets };
 }

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
+import * as https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1095,7 +1097,31 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
             }),
           /reserved/i,
         );
-        // Allowed PV_SECRET_* succeeds in enterprise mode
+        // Unbound env: reference in enterprise mode MUST fail without explicit PV_ALLOWED_ENV_REFS binding
+        assert.throws(
+          () =>
+            platform.create({
+              type: 'dummy',
+              name: 'Unbound',
+              enabled: false,
+              intervalMinutes: 15,
+              config: { url: 'https://good.corp.example', apiToken: 'env:PV_SECRET_GOOD' },
+            }),
+          /PV_ALLOWED_ENV_REFS/,
+        );
+      },
+    );
+
+    // Explicit PV_ALLOWED_ENV_REFS host binding succeeds for matching host, blocks wrong host, and blocks non-secret fields!
+    await withEnv(
+      {
+        PV_ENTERPRISE_MODE: 'true',
+        PV_ENCRYPTION_KEY: KEY_1_HEX,
+        AUDIT_HMAC_KEY: HMAC_KEY,
+        PV_ALLOWED_ENV_REFS: 'PV_SECRET_GOOD=host:good.corp.example',
+        PV_SECRET_GOOD: 'super-secret-value',
+      },
+      () => {
         const ok = platform.create({
           type: 'dummy',
           name: 'Good',
@@ -1104,16 +1130,6 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
           config: { url: 'https://good.corp.example', apiToken: 'env:PV_SECRET_GOOD' },
         });
         assert.equal(ok.name, 'Good');
-      },
-    );
-
-    // Explicit PV_ALLOWED_ENV_REFS host binding blocks pointing secret at another host
-    await withEnv(
-      {
-        PV_ALLOWED_ENV_REFS: 'PV_SECRET_GOOD=host:good.corp.example',
-        PV_SECRET_GOOD: 'super-secret-value',
-      },
-      () => {
         assert.throws(
           () =>
             platform.create({
@@ -1124,6 +1140,18 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
               config: { url: 'https://evil.corp.example', apiToken: 'env:PV_SECRET_GOOD' },
             }),
           /PV_ALLOWED_ENV_REFS/,
+        );
+        // Non-secret text field MUST reject env: references (prevents secret reflection via lastError)
+        assert.throws(
+          () =>
+            platform.create({
+              type: 'dummy',
+              name: 'TextFieldLeak',
+              enabled: false,
+              intervalMinutes: 15,
+              config: { url: 'env:PV_SECRET_GOOD', apiToken: '' },
+            }),
+          /only permitted in secret fields/i,
         );
       },
     );
@@ -1573,6 +1601,316 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
       for (const match of content.matchAll(/uses:\s+([^@\s]+)@([^\s#]+)/g)) {
         assert.match(match[2]!, /^[0-9a-f]{40}$/, `${file} has non-40-char pin for ${match[1]}@${match[2]}`);
       }
+    }
+  });
+
+  test('audit checkpoint refuses to re-sign over tampered state on subsequent writes, detects cross-restart full audit wipe on v9 DB, and upgrades valid populated v8 DB cleanly', () => {
+    const hmacKey = Buffer.from(HMAC_KEY);
+
+    // 1. Tamper-then-write must NOT launder checkpoint (Fable R3-01)
+    const tamperDir = mkdtempSync(join(rootTmp, 'r3-tamper-write-'));
+    const s1 = new Store(tamperDir, { auditHmacKey: hmacKey });
+    for (let i = 0; i < 3; i++) {
+      s1.appendAuditEvent({
+        id: `tw-${i}`,
+        timestamp: `2026-12-30T01:0${i}:00.000Z`,
+        actor: 'alice',
+        role: 'admin',
+        action: 'connector.update',
+        targetType: 'connector',
+        targetId: `c-${i}`,
+        outcome: 'succeeded',
+        detail: `ev ${i}`,
+      });
+    }
+    s1.appendAuditEvent({
+      id: 'tw-den-1',
+      timestamp: '2026-12-30T01:05:00.000Z',
+      actor: 'unauthenticated',
+      role: 'none',
+      action: 'auth.proxy.secret_failed',
+      targetType: 'http',
+      targetId: '/api/topology',
+      outcome: 'denied',
+      detail: 'bad secret',
+    });
+    assert.equal(s1.auditIntegrityStatus().valid, true);
+    assert.equal(s1.auditIntegrityStatus().denialsValid, true);
+
+    const rawDb1 = new DatabaseSync(join(tamperDir, 'platform-visualizer.db'));
+    try {
+      rawDb1.prepare("DELETE FROM audit_log WHERE id = 'tw-2'").run();
+      rawDb1.exec('DELETE FROM audit_denials');
+    } finally {
+      rawDb1.close();
+    }
+    // Subsequent operational AND denial writes must NOT re-sign the tampered state!
+    s1.appendAuditEvent({
+      id: 'tw-after-1',
+      timestamp: '2026-12-30T01:06:00.000Z',
+      actor: 'bob',
+      role: 'admin',
+      action: 'connector.update',
+      targetType: 'connector',
+      targetId: 'c-after',
+      outcome: 'succeeded',
+      detail: 'subsequent write',
+    });
+    s1.appendAuditEvent({
+      id: 'tw-den-after',
+      timestamp: '2026-12-30T01:07:00.000Z',
+      actor: 'unauthenticated',
+      role: 'none',
+      action: 'auth.password.failed',
+      targetType: 'http',
+      targetId: '/api/topology',
+      outcome: 'denied',
+      detail: 'bad password',
+    });
+    assert.equal(s1.auditIntegrityStatus().valid, false);
+    assert.equal(s1.auditIntegrityStatus().denialsValid, false);
+    s1.close();
+
+    // 2. Cross-restart full wipe of audit_log + audit_denials + audit_meta on initialized v9 DB MUST fail closed (Carbon R3-02)
+    const wipeDir = mkdtempSync(join(rootTmp, 'r3-wipe-restart-'));
+    const s2 = new Store(wipeDir, { auditHmacKey: hmacKey });
+    s2.create({
+      type: 'dummy',
+      name: 'Kept',
+      enabled: true,
+      intervalMinutes: 15,
+      config: { url: 'https://kept.example', apiToken: '' },
+    });
+    s2.appendAuditEvent({
+      id: 'w-1',
+      timestamp: '2026-12-30T02:00:00.000Z',
+      actor: 'alice',
+      role: 'admin',
+      action: 'connector.create',
+      targetType: 'connector',
+      targetId: 'c-1',
+      outcome: 'succeeded',
+      detail: 'created',
+    });
+    s2.close();
+    const rawDb2 = new DatabaseSync(join(wipeDir, 'platform-visualizer.db'));
+    try {
+      rawDb2.exec('DELETE FROM audit_log; DELETE FROM audit_denials; DELETE FROM audit_meta;');
+    } finally {
+      rawDb2.close();
+    }
+    const s2Reopened = new Store(wipeDir, { auditHmacKey: hmacKey });
+    assert.equal(s2Reopened.verifyAuditLogChain().valid, false);
+    assert.equal(s2Reopened.verifyAuditLogChain().brokenAtId, 'checkpoint');
+    s2Reopened.close();
+
+    // 3. Populated legacy schema v8 DB without chain_checkpoint upgrades cleanly if rows are valid, and fails if tampered (Astra P1-01)
+    const upgradeDir = mkdtempSync(join(rootTmp, 'r3-v8-upgrade-'));
+    const s3 = new Store(upgradeDir, { auditHmacKey: hmacKey });
+    s3.appendAuditEvent({
+      id: 'v8-1',
+      timestamp: '2026-12-30T03:00:00.000Z',
+      actor: 'alice',
+      role: 'admin',
+      action: 'connector.create',
+      targetType: 'connector',
+      targetId: 'c-1',
+      outcome: 'succeeded',
+      detail: 'legacy v8 row',
+    });
+    s3.close();
+    const rawDb3 = new DatabaseSync(join(upgradeDir, 'platform-visualizer.db'));
+    try {
+      rawDb3.exec("DELETE FROM audit_meta WHERE key IN ('chain_checkpoint', 'chain_checkpoint_hmac'); PRAGMA user_version = 8;");
+    } finally {
+      rawDb3.close();
+    }
+    const s3Upgraded = new Store(upgradeDir, { auditHmacKey: hmacKey });
+    assert.equal(s3Upgraded.auditIntegrityStatus().valid, true);
+    assert.equal(s3Upgraded.auditIntegrityStatus().checked, 1);
+    s3Upgraded.close();
+  });
+
+  test('PV_REQUIRE_MANAGED_SECRETS=true rejects inline push tokens on creation and hashed inline push tokens at startup reconciliation', async () => {
+    const dir = mkdtempSync(join(rootTmp, 'r3-managed-push-'));
+    const store = new Store(dir);
+    const platform = new Platform(store, new Map([[push.type, push]]));
+
+    await withEnv({ PV_REQUIRE_MANAGED_SECRETS: 'true', PV_ENCRYPTION_KEY: undefined }, () => {
+      assert.throws(
+        () =>
+          platform.create({
+            type: 'push',
+            name: 'InlinePush',
+            enabled: true,
+            intervalMinutes: 15,
+            config: { token: 'inline-secret-push-token-0123456789' },
+          }),
+        /PV_REQUIRE_MANAGED_SECRETS=true/,
+      );
+    });
+
+    // Existing hashed push token from an earlier non-managed DB must fail closed when managed_only is enabled
+    const created = platform.create({
+      type: 'push',
+      name: 'HashedPush',
+      enabled: true,
+      intervalMinutes: 15,
+      config: { token: 'inline-secret-push-token-0123456789' },
+    });
+    assert.ok(created.id);
+    await withEnv({ PV_REQUIRE_MANAGED_SECRETS: 'true' }, () => {
+      assert.throws(() => platform.reconcileSecretsForPolicy(), /PV_REQUIRE_MANAGED_SECRETS=true/);
+    });
+
+    await platform.stop();
+    store.close();
+  });
+
+  test('GDPR erasure rekeys identifying IAM identity IDs across grants/memberOf, omits erased email so distinct users never merge, and scrubs advisor affectedIdentities', () => {
+    const dir = mkdtempSync(join(rootTmp, 'r3-erasure-iam-'));
+    const store = new Store(dir);
+    const gcpId = store.create({ type: 'gcp', name: 'GCP', enabled: true, intervalMinutes: 15, config: {} });
+    const k8sId = store.create({ type: 'kubernetes', name: 'K8s', enabled: true, intervalMinutes: 15, config: {} });
+
+    store.recordSuccess(
+      gcpId,
+      {
+        entities: [{ id: 'proj-1', kind: 'cluster', name: 'prod-gcp', status: 'up' }],
+        links: [],
+        access: {
+          identities: [
+            { id: 'user:anna@corp.example', kind: 'user', name: 'Anna', email: 'anna@corp.example', memberOf: ['group:eng'] },
+            { id: 'user:bob@corp.example', kind: 'user', name: 'Bob', email: 'bob@corp.example', memberOf: ['group:eng'] },
+            { id: 'group:eng', kind: 'group', name: 'Engineering' },
+          ],
+          scopes: [],
+          grants: [
+            { identity: 'user:anna@corp.example', on: ['proj-1'], role: 'roles/owner', level: 'admin' },
+            { identity: 'user:bob@corp.example', on: ['proj-1'], role: 'roles/viewer', level: 'read' },
+          ],
+        },
+      },
+      [],
+    );
+    store.recordSuccess(
+      k8sId,
+      {
+        entities: [{ id: 'cluster', kind: 'cluster', name: 'prod-k8s', status: 'up' }],
+        links: [],
+        access: {
+          identities: [{ id: 'User:carol@corp.example', kind: 'user', name: 'Carol', email: 'carol@corp.example' }],
+          scopes: [],
+          grants: [{ identity: 'User:carol@corp.example', on: ['cluster'], role: 'cluster-admin', level: 'admin' }],
+        },
+      },
+      [],
+    );
+    store.saveAdvisorReport({
+      id: 'rep-1',
+      generatedAt: '2026-12-30T00:00:00.000Z',
+      provider: 'openai',
+      model: 'gpt-4.1',
+      detectedPlatforms: ['GCP'],
+      frameworks: ['zero_trust'],
+      pillars: ['iam'],
+      executiveSummary: 'Review owner grant for anna@corp.example.',
+      recommendations: [
+        {
+          id: 'rec-1',
+          pillar: 'iam',
+          severity: 'high',
+          effort: 'low',
+          title: 'Reduce owner access',
+          summary: 'Remove anna@corp.example from roles/owner',
+          rationale: 'Least privilege',
+          framework: 'zero_trust',
+          affectedEntities: ['proj-1'],
+          affectedIdentities: ['email:anna@corp.example'],
+          steps: ['Revoke roles/owner for anna@corp.example'],
+        },
+      ],
+      contextStats: { entities: 2, links: 0, identities: 4, grants: 3, accessFindings: 1, singlePointsOfFailure: 0 },
+    });
+
+    store.eraseIdentityData('anna@corp.example');
+    store.eraseIdentityData('bob@corp.example');
+    store.eraseIdentityData('carol@corp.example');
+
+    const resolved = resolveSources(store.snapshots());
+    const accessJson = JSON.stringify(resolved.access);
+    assert.doesNotMatch(accessJson, /anna@corp\.example|bob@corp\.example|carol@corp\.example/i);
+    assert.doesNotMatch(accessJson, /email:\[erased\]/i);
+    const people = resolved.access.identities.filter((i) => i.kind === 'user');
+    assert.equal(people.length, 3, 'all three distinct erased users must remain separate identities');
+    assert.equal(resolved.access.grants.length, 3, 'all grants must remain wired to their rekeyed opaque identity IDs');
+
+    const reportAfter = store.getLatestAdvisorReport()!;
+    assert.doesNotMatch(JSON.stringify(reportAfter), /anna@corp\.example/i);
+    store.close();
+  });
+
+  test('healthcheck.ts enforces mTLS clientAuth EKU (rejects serverAuth-only cert, succeeds with dedicated clientAuth cert)', async () => {
+    const certDir = mkdtempSync(join(rootTmp, 'r3-mtls-hc-'));
+    // Generate CA, serverAuth-only server cert, and clientAuth-only client cert
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', join(certDir, 'ca.key'), '-out', join(certDir, 'ca.crt'), '-subj', '/CN=pv-test-ca', '-days', '1'], { stdio: 'ignore' });
+    writeFileSync(join(certDir, 'srv.ext'), 'subjectAltName=DNS:platform-visualizer,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n');
+    writeFileSync(join(certDir, 'cli.ext'), 'extendedKeyUsage=clientAuth\n');
+    execFileSync('openssl', ['req', '-newkey', 'rsa:2048', '-nodes', '-keyout', join(certDir, 'srv.key'), '-out', join(certDir, 'srv.csr'), '-subj', '/CN=platform-visualizer'], { stdio: 'ignore' });
+    execFileSync('openssl', ['x509', '-req', '-in', join(certDir, 'srv.csr'), '-CA', join(certDir, 'ca.crt'), '-CAkey', join(certDir, 'ca.key'), '-CAcreateserial', '-out', join(certDir, 'srv.crt'), '-days', '1', '-extfile', join(certDir, 'srv.ext')], { stdio: 'ignore' });
+    execFileSync('openssl', ['req', '-newkey', 'rsa:2048', '-nodes', '-keyout', join(certDir, 'cli.key'), '-out', join(certDir, 'cli.csr'), '-subj', '/CN=pv-healthcheck'], { stdio: 'ignore' });
+    execFileSync('openssl', ['x509', '-req', '-in', join(certDir, 'cli.csr'), '-CA', join(certDir, 'ca.crt'), '-CAkey', join(certDir, 'ca.key'), '-CAcreateserial', '-out', join(certDir, 'cli.crt'), '-days', '1', '-extfile', join(certDir, 'cli.ext')], { stdio: 'ignore' });
+
+    const server = https.createServer(
+      {
+        cert: readFileSync(join(certDir, 'srv.crt')),
+        key: readFileSync(join(certDir, 'srv.key')),
+        ca: readFileSync(join(certDir, 'ca.crt')),
+        requestCert: true,
+        rejectUnauthorized: true,
+        minVersion: 'TLSv1.2',
+      },
+      (_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"ok":true}');
+      },
+    );
+    await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+    const port = String((server.address() as { port: number }).port);
+    const script = resolve(import.meta.dirname, '../src/server/healthcheck.ts');
+    const runHealthcheck = (env: Record<string, string | undefined>) =>
+      new Promise<number>((resolveExit) => {
+        execFile(process.execPath, [script], { env }, (err) => {
+          resolveExit(err ? Number((err as { code?: number }).code ?? 1) : 0);
+        });
+      });
+    try {
+      // Server-only cert presented as client cert MUST fail
+      const failCode = await runHealthcheck({
+        PATH: process.env.PATH,
+        PORT: port,
+        TLS_CERT_FILE: join(certDir, 'srv.crt'),
+        TLS_KEY_FILE: join(certDir, 'srv.key'),
+        TLS_CA_FILE: join(certDir, 'ca.crt'),
+        TLS_REQUIRE_CLIENT_CERT: 'true',
+        TLS_HEALTHCHECK_SERVERNAME: 'platform-visualizer',
+      });
+      assert.notEqual(failCode, 0);
+      // Dedicated clientAuth cert MUST succeed (exit 0)
+      const okCode = await runHealthcheck({
+        PATH: process.env.PATH,
+        PORT: port,
+        TLS_CERT_FILE: join(certDir, 'srv.crt'),
+        TLS_KEY_FILE: join(certDir, 'srv.key'),
+        TLS_CA_FILE: join(certDir, 'ca.crt'),
+        TLS_REQUIRE_CLIENT_CERT: 'true',
+        TLS_HEALTHCHECK_CERT_FILE: join(certDir, 'cli.crt'),
+        TLS_HEALTHCHECK_KEY_FILE: join(certDir, 'cli.key'),
+        TLS_HEALTHCHECK_SERVERNAME: 'platform-visualizer',
+      });
+      assert.equal(okCode, 0);
+    } finally {
+      server.close();
     }
   });
 });

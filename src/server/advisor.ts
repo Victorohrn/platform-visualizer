@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHmac, hkdfSync, randomBytes } from 'node:crypto';
 import { SEVERITIES } from '../shared/access.ts';
 import {
   AI_PROVIDERS,
@@ -30,11 +30,13 @@ import type { Store } from './store.ts';
 const EPHEMERAL_PSEUDONYM_KEY = randomBytes(32);
 
 function pseudonymKey(): Buffer {
+  let master: Buffer;
   try {
-    return loadEncryptionKeys()?.primary ?? loadAuditHmacKey() ?? EPHEMERAL_PSEUDONYM_KEY;
+    master = loadEncryptionKeys()?.primary ?? loadAuditHmacKey() ?? EPHEMERAL_PSEUDONYM_KEY;
   } catch {
-    return EPHEMERAL_PSEUDONYM_KEY;
+    master = EPHEMERAL_PSEUDONYM_KEY;
   }
+  return Buffer.from(hkdfSync('sha256', master, 'pv-ai-pseudonym-salt:v1', 'pv-ai-pseudonym-hmac:v1', 32));
 }
 
 function shouldPseudonymizeAiPii(env: NodeJS.ProcessEnv = process.env): boolean {

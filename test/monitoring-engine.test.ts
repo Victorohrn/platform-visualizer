@@ -5015,7 +5015,7 @@ test('Round 8 / Astra P1-4: v6 -> v7 SQLite migration scrubs historical unredact
     const verifyDb = new DatabaseSync(join(v6Dir, 'platform-visualizer.db'));
     try {
       const ver = verifyDb.prepare('PRAGMA user_version').get() as { user_version: number };
-      assert.equal(ver.user_version, 8, 'database must migrate to latest schema version 8');
+      assert.equal(ver.user_version, 9, 'database must migrate to latest schema version 9');
       const row = verifyDb.prepare('SELECT incident FROM incidents WHERE id = ?').get('inc-v6-secret') as {
         incident: string;
       };

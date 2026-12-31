@@ -138,7 +138,7 @@ const MAX_AUDIT_DENIAL_ROWS = 2_000;
 const MAX_COALESCED_TARGETS = 50;
 const DEFAULT_DENIAL_COALESCE_WINDOW_MS = 60_000;
 const MAX_REMEDIATION_LEDGER_ROWS = 5_000;
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 
 export interface StoreOptions {
   auditStdout?: (line: string) => void;
@@ -385,23 +385,63 @@ export class Store {
         updated_at TEXT NOT NULL
       ) STRICT;
     `);
+    const initialUserVersion = Number(
+      (this.db.prepare('PRAGMA user_version').get() as Row | undefined)?.user_version ?? 0,
+    );
+    const wasEmptyBeforeMigration = !this.hasAnyPersistedRows();
     this.migrateSchema();
-    this.initializeEmptyAuditCheckpoint();
+    this.initializeOrMigrateAuditCheckpoint(initialUserVersion, wasEmptyBeforeMigration);
     this.hardenDbFiles();
   }
 
-  private initializeEmptyAuditCheckpoint(): void {
+  private hasAnyPersistedRows(): boolean {
+    const tables = [
+      'connectors',
+      'advisor_config',
+      'advisor_reports',
+      'monitoring_config',
+      'playbooks',
+      'incidents',
+      'entity_states',
+      'entity_changes',
+      'audit_log',
+      'audit_denials',
+      'remediation_ledger',
+      'failure_streaks',
+    ];
+    for (const table of tables) {
+      const row = this.db.prepare(`SELECT 1 AS present FROM ${table} LIMIT 1`).get() as Row | undefined;
+      if (row) return true;
+    }
+    try {
+      const seqRow = this.db.prepare('SELECT 1 AS present FROM sqlite_sequence LIMIT 1').get() as Row | undefined;
+      if (seqRow) return true;
+    } catch {
+      // sqlite_sequence does not exist on a fresh database before AUTOINCREMENT inserts.
+    }
+    return false;
+  }
+
+  private initializeOrMigrateAuditCheckpoint(initialUserVersion: number, wasEmptyBeforeMigration: boolean): void {
     if (!this.auditHmacKeys) return;
-    const existing = this.getAuditMetaValue('chain_checkpoint_hmac');
-    if (existing) return;
-    const auditCount = Number(
-      (this.db.prepare('SELECT COUNT(*) AS count FROM audit_log').get() as Row | undefined)?.count ?? 0,
-    );
-    const denialCount = Number(
-      (this.db.prepare('SELECT COUNT(*) AS count FROM audit_denials').get() as Row | undefined)?.count ?? 0,
-    );
-    if (auditCount === 0 && denialCount === 0 && this.getAuditChainAnchor() === 'genesis') {
+    if (this.getAuditMetaValue('chain_checkpoint_hmac')) return;
+
+    // Brand-new database: establish the initial signed empty checkpoint.
+    if (initialUserVersion === 0 && wasEmptyBeforeMigration && this.getAuditChainAnchor() === 'genesis') {
       this.updateAuditCheckpointInTransaction();
+      return;
+    }
+
+    // One-time upgrade from legacy pre-v9 database (schema v1..v8) that predates signed checkpoints:
+    // verify all existing audit_log and audit_denials rows cryptographically first; only sign the
+    // initial v9 checkpoint if every existing row is valid. On schema >= 9 (or a non-empty v0 DB),
+    // a missing checkpoint indicates audit_meta tampering and MUST fail closed.
+    if (initialUserVersion > 0 && initialUserVersion < 9) {
+      const rowsCheck = this.verifyAuditLogRowsOnly();
+      const denialsCheck = this.verifyAuditDenialRowsOnly();
+      if (rowsCheck.valid && denialsCheck.valid) {
+        this.updateAuditCheckpointInTransaction();
+      }
     }
   }
 
@@ -591,7 +631,7 @@ export class Store {
             next[key] = value;
             continue;
           }
-          if (isEnvReference(value) || isHashedPushToken(value)) {
+          if (isEnvReference(value)) {
             next[key] = value;
             continue;
           }
@@ -601,12 +641,20 @@ export class Store {
                 `Connector "${id}" stores an inline push token, which violates PV_REQUIRE_MANAGED_SECRETS=true. Migrate it to an env:PV_* reference before starting.`,
               );
             }
+            if (isHashedPushToken(value)) {
+              next[key] = value;
+              continue;
+            }
             const plaintext = isEncryptedSecret(value)
               ? decryptSecret(value, this.encryptionKeys, `connectors:${id}:${key}`).plaintext
               : value;
             next[key] = hashPushTokenFn(plaintext);
             pushTokensHashed += 1;
             changed = true;
+            continue;
+          }
+          if (isHashedPushToken(value)) {
+            next[key] = value;
             continue;
           }
           if (policy === 'managed_only') {
@@ -1457,6 +1505,34 @@ export class Store {
     }
   }
 
+  private isPreWriteCheckpointIntact(): boolean {
+    if (!this.auditHmacKeys) return true;
+    const ck = this.verifyAuditCheckpointSignature();
+    if (!ck.valid || !ck.parsed) return false;
+    const live = this.computeAuditCheckpointState();
+    return (
+      ck.parsed.anchor === live.anchor &&
+      ck.parsed.auditCount === live.auditCount &&
+      ck.parsed.lastSeq === live.lastSeq &&
+      ck.parsed.lastHash === live.lastHash &&
+      ck.parsed.denialCount === live.denialCount &&
+      ck.parsed.denialDigest === live.denialDigest
+    );
+  }
+
+  private finalizeCheckpointAfterWrite(wasIntactBeforeWrite: boolean): void {
+    if (wasIntactBeforeWrite) {
+      this.updateAuditCheckpointInTransaction();
+      return;
+    }
+    console.error(
+      JSON.stringify({
+        type: 'security_alert',
+        alert: 'audit_checkpoint_tamper_detected_on_write',
+      }),
+    );
+  }
+
   private verifyEntryHashAgainstRing(
     prevHash: string,
     event: Parameters<typeof computeAuditEntryHash>[1],
@@ -1520,6 +1596,7 @@ export class Store {
   }
 
   private insertAuditLogInTransaction(validated: AuditEvent, maxRows = MAX_AUDIT_LOG_ROWS): AuditEvent {
+    const checkpointIntactBeforeWrite = this.isPreWriteCheckpointIntact();
     const sanitizedEvent: AuditEvent = {
       ...validated,
       detail: redactText(validated.detail),
@@ -1589,7 +1666,7 @@ export class Store {
         }
       }
     }
-    this.updateAuditCheckpointInTransaction();
+    this.finalizeCheckpointAfterWrite(checkpointIntactBeforeWrite);
     return { ...sanitizedEvent, prevHash, entryHash };
   }
 
@@ -1614,6 +1691,7 @@ export class Store {
 
       this.db.exec('BEGIN IMMEDIATE');
       try {
+        const checkpointIntactBeforeWrite = this.isPreWriteCheckpointIntact();
         const existing = this.db
           .prepare(
             'SELECT seq, id, timestamp, first_timestamp, client_ip, target_type, target_id, count, metadata FROM audit_denials WHERE actor = ? AND action = ? ORDER BY timestamp DESC, seq DESC LIMIT 1',
@@ -1740,14 +1818,26 @@ export class Store {
         if (maxDenialRows >= 0) {
           const countRow = this.db.prepare('SELECT COUNT(*) AS count FROM audit_denials').get() as Row | undefined;
           if (Number(countRow?.count ?? 0) > maxDenialRows) {
-            this.db
-              .prepare(
-                'DELETE FROM audit_denials WHERE seq IN (SELECT seq FROM audit_denials ORDER BY timestamp DESC, seq DESC LIMIT -1 OFFSET ?)',
-              )
-              .run(maxDenialRows);
+            const deletedDenials = Number(
+              this.db
+                .prepare(
+                  'DELETE FROM audit_denials WHERE seq IN (SELECT seq FROM audit_denials ORDER BY timestamp DESC, seq DESC LIMIT -1 OFFSET ?)',
+                )
+                .run(maxDenialRows).changes,
+            );
+            if (deletedDenials > 0) {
+              console.error(
+                JSON.stringify({
+                  type: 'security_alert',
+                  alert: 'audit_denials_row_cap_pruned',
+                  deletedCount: deletedDenials,
+                  maxDenialRows,
+                }),
+              );
+            }
           }
         }
-        this.updateAuditCheckpointInTransaction();
+        this.finalizeCheckpointAfterWrite(checkpointIntactBeforeWrite);
         this.db.exec('COMMIT');
       } catch (error) {
         this.db.exec('ROLLBACK');
@@ -1770,7 +1860,12 @@ export class Store {
     this.emitAuditStdout(emittedEvent);
   }
 
-  verifyAuditLogChain(): AuditChainVerification {
+  private verifyAuditLogRowsOnly(): AuditChainVerification & {
+    rowCount: number;
+    lastSeq: number;
+    lastHash: string;
+    expectedAnchor: string;
+  } {
     const rows = this.db
       .prepare(
         'SELECT seq, id, timestamp, actor, role, auth_mode, client_ip, request_id, user_agent, action, target_type, target_id, outcome, detail, metadata, prev_hash, entry_hash FROM audit_log ORDER BY seq ASC',
@@ -1789,23 +1884,23 @@ export class Store {
 
       if (entryHash === null || entryHash === undefined || String(entryHash).length === 0) {
         if (this.auditHmacKeys || previousEntryHash !== undefined) {
-          return { valid: false, checked, brokenAtId: id };
+          return { valid: false, checked, brokenAtId: id, rowCount: rows.length, lastSeq, lastHash: previousEntryHash ?? '', expectedAnchor };
         }
         continue;
       }
 
       checked += 1;
       if (row.prev_hash === null || row.prev_hash === undefined) {
-        return { valid: false, checked, brokenAtId: id };
+        return { valid: false, checked, brokenAtId: id, rowCount: rows.length, lastSeq, lastHash: previousEntryHash ?? '', expectedAnchor };
       }
 
       const prevHash = String(row.prev_hash);
       if (previousEntryHash === undefined) {
         if (prevHash !== expectedAnchor) {
-          return { valid: false, checked, brokenAtId: id };
+          return { valid: false, checked, brokenAtId: id, rowCount: rows.length, lastSeq, lastHash: '', expectedAnchor };
         }
       } else if (prevHash !== previousEntryHash) {
-        return { valid: false, checked, brokenAtId: id };
+        return { valid: false, checked, brokenAtId: id, rowCount: rows.length, lastSeq, lastHash: previousEntryHash, expectedAnchor };
       }
 
       let metadata: Record<string, unknown> | undefined;
@@ -1813,11 +1908,11 @@ export class Store {
         try {
           const decoded: unknown = JSON.parse(String(row.metadata));
           if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
-            return { valid: false, checked, brokenAtId: id };
+            return { valid: false, checked, brokenAtId: id, rowCount: rows.length, lastSeq, lastHash: previousEntryHash ?? '', expectedAnchor };
           }
           metadata = decoded as Record<string, unknown>;
         } catch {
-          return { valid: false, checked, brokenAtId: id };
+          return { valid: false, checked, brokenAtId: id, rowCount: rows.length, lastSeq, lastHash: previousEntryHash ?? '', expectedAnchor };
         }
       }
 
@@ -1843,56 +1938,43 @@ export class Store {
       );
 
       if (!hashValid) {
-        return { valid: false, checked, brokenAtId: id };
+        return { valid: false, checked, brokenAtId: id, rowCount: rows.length, lastSeq, lastHash: previousEntryHash ?? '', expectedAnchor };
       }
 
       previousEntryHash = String(entryHash);
     }
 
-    if (this.auditHmacKeys) {
-      const checkpoint = this.verifyAuditCheckpointSignature();
-      if (!checkpoint.valid || !checkpoint.parsed) {
-        return { valid: false, checked, brokenAtId: 'checkpoint' };
-      }
-      const actualLastHash = previousEntryHash ?? '';
-      if (
-        checkpoint.parsed.anchor !== expectedAnchor ||
-        checkpoint.parsed.auditCount !== rows.length ||
-        checkpoint.parsed.lastSeq !== lastSeq ||
-        checkpoint.parsed.lastHash !== actualLastHash
-      ) {
-        return { valid: false, checked, brokenAtId: 'checkpoint' };
-      }
-    }
-
-    return { valid: true, checked };
+    return {
+      valid: true,
+      checked,
+      rowCount: rows.length,
+      lastSeq,
+      lastHash: previousEntryHash ?? '',
+      expectedAnchor,
+    };
   }
 
-  auditIntegrityStatus(): AuditIntegrityStatus {
-    const chain = this.verifyAuditLogChain();
+  private verifyAuditDenialRowsOnly(): { valid: boolean; checked: number } {
     const denialRows = this.db
       .prepare(
         'SELECT seq, id, timestamp, actor, role, auth_mode, client_ip, request_id, user_agent, action, target_type, target_id, detail, metadata, entry_hash FROM audit_denials ORDER BY seq ASC',
       )
       .all() as Row[];
-    let denialsChecked = 0;
-    let denialsValid = true;
+    let checked = 0;
     for (const row of denialRows) {
       if (row.entry_hash === null || row.entry_hash === undefined || String(row.entry_hash).length === 0) {
         if (this.auditHmacKeys) {
-          denialsValid = false;
-          break;
+          return { valid: false, checked };
         }
         continue;
       }
-      denialsChecked += 1;
+      checked += 1;
       let metadata: Record<string, unknown> | undefined;
       if (row.metadata !== null && row.metadata !== undefined) {
         try {
           metadata = parseOptionalMetadata(row.metadata);
         } catch {
-          denialsValid = false;
-          break;
+          return { valid: false, checked };
         }
       }
       const hashValid = this.verifyEntryHashAgainstRing(
@@ -1916,10 +1998,44 @@ export class Store {
         String(row.entry_hash),
       );
       if (!hashValid) {
-        denialsValid = false;
-        break;
+        return { valid: false, checked };
       }
     }
+    return { valid: true, checked };
+  }
+
+  verifyAuditLogChain(): AuditChainVerification {
+    const rowResult = this.verifyAuditLogRowsOnly();
+    if (!rowResult.valid) {
+      return {
+        valid: false,
+        checked: rowResult.checked,
+        ...(rowResult.brokenAtId !== undefined ? { brokenAtId: rowResult.brokenAtId } : {}),
+      };
+    }
+
+    if (this.auditHmacKeys) {
+      const checkpoint = this.verifyAuditCheckpointSignature();
+      if (!checkpoint.valid || !checkpoint.parsed) {
+        return { valid: false, checked: rowResult.checked, brokenAtId: 'checkpoint' };
+      }
+      if (
+        checkpoint.parsed.anchor !== rowResult.expectedAnchor ||
+        checkpoint.parsed.auditCount !== rowResult.rowCount ||
+        checkpoint.parsed.lastSeq !== rowResult.lastSeq ||
+        checkpoint.parsed.lastHash !== rowResult.lastHash
+      ) {
+        return { valid: false, checked: rowResult.checked, brokenAtId: 'checkpoint' };
+      }
+    }
+
+    return { valid: true, checked: rowResult.checked };
+  }
+
+  auditIntegrityStatus(): AuditIntegrityStatus {
+    const chain = this.verifyAuditLogChain();
+    const denialCheck = this.verifyAuditDenialRowsOnly();
+    let denialsValid = denialCheck.valid;
     if (denialsValid && this.auditHmacKeys) {
       const checkpoint = this.verifyAuditCheckpointSignature();
       const liveDenials = this.computeDenialsDigest();
@@ -1936,7 +2052,7 @@ export class Store {
       ...chain,
       keyed: Boolean(this.auditHmacKeys),
       anchor: this.getAuditChainAnchor(),
-      denialsChecked,
+      denialsChecked: denialCheck.checked,
       denialsValid,
       checkedAt: new Date().toISOString(),
     };
@@ -1976,6 +2092,7 @@ export class Store {
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const checkpointIntactBeforeWrite = this.isPreWriteCheckpointIntact();
       advisorReportsDeleted = Number(
         this.db.prepare('DELETE FROM advisor_reports WHERE generated_at < ?').run(advisorCutoff).changes,
       );
@@ -1991,11 +2108,11 @@ export class Store {
       );
 
       const lastPrunedAudit = this.db
-        .prepare('SELECT entry_hash FROM audit_log WHERE timestamp < ? ORDER BY seq DESC LIMIT 1')
+        .prepare('SELECT seq, entry_hash FROM audit_log WHERE timestamp < ? ORDER BY seq DESC LIMIT 1')
         .get(auditCutoff) as Row | undefined;
       if (lastPrunedAudit) {
         auditDeleted = Number(
-          this.db.prepare('DELETE FROM audit_log WHERE timestamp < ?').run(auditCutoff).changes,
+          this.db.prepare('DELETE FROM audit_log WHERE seq <= ?').run(Number(lastPrunedAudit.seq)).changes,
         );
         if (typeof lastPrunedAudit.entry_hash === 'string' && lastPrunedAudit.entry_hash.length > 0) {
           this.setAuditChainAnchor(lastPrunedAudit.entry_hash);
@@ -2005,7 +2122,7 @@ export class Store {
         this.db.prepare('DELETE FROM audit_denials WHERE timestamp < ?').run(auditCutoff).changes,
       );
       if (auditDeleted > 0 || denialsDeleted > 0) {
-        this.updateAuditCheckpointInTransaction();
+        this.finalizeCheckpointAfterWrite(checkpointIntactBeforeWrite);
       }
       this.db.exec('COMMIT');
     } catch (error) {
@@ -2113,12 +2230,40 @@ export class Store {
           let access = snapshot.access;
           if (access) {
             let accessChanged = false;
+            const idMap = new Map<string, string>();
+            const existingIds = new Set(access.identities.map((ident) => ident.id));
+            for (const ident of access.identities) {
+              if (scrubText(ident.id) !== ident.id) {
+                let candidate = `erased:${createHash('sha256').update(`${id}:${ident.id}`).digest('hex').slice(0, 12)}`;
+                let suffix = 2;
+                while (existingIds.has(candidate) || [...idMap.values()].includes(candidate)) {
+                  candidate = `erased:${createHash('sha256').update(`${id}:${ident.id}:${suffix++}`).digest('hex').slice(0, 12)}`;
+                }
+                idMap.set(ident.id, candidate);
+                existingIds.add(candidate);
+                accessChanged = true;
+              }
+            }
             const identities = access.identities.map((ident) => {
+              const nextId = idMap.get(ident.id) ?? ident.id;
               const name = scrubText(ident.name);
-              const email = scrubOptText(ident.email);
-              if (name === ident.name && email === ident.email) return ident;
+              const emailMatched = ident.email !== undefined && scrubText(ident.email) !== ident.email;
+              const nextEmail = emailMatched ? undefined : ident.email;
+              const nextMemberOf = ident.memberOf?.map((group) => idMap.get(group) ?? group);
+              const memberOfChanged =
+                nextMemberOf !== undefined && nextMemberOf.some((group, idx) => group !== ident.memberOf![idx]);
+              if (nextId === ident.id && name === ident.name && !emailMatched && !memberOfChanged) {
+                return ident;
+              }
               accessChanged = true;
-              return { ...ident, name, ...(email !== undefined ? { email } : {}) };
+              const { email: _omitted, ...rest } = ident;
+              return {
+                ...rest,
+                id: nextId,
+                name,
+                ...(nextEmail !== undefined ? { email: nextEmail } : {}),
+                ...(nextMemberOf !== undefined ? { memberOf: nextMemberOf } : {}),
+              };
             });
             const scopes = access.scopes.map((scope) => {
               const name = scrubText(scope.name);
@@ -2127,11 +2272,17 @@ export class Store {
               return { ...scope, name };
             });
             const grants = access.grants.map((grant) => {
+              const nextIdentity = idMap.get(grant.identity) ?? grant.identity;
               const role = scrubText(grant.role);
               const limits = scrubOptText(grant.limits);
-              if (role === grant.role && limits === grant.limits) return grant;
+              if (nextIdentity === grant.identity && role === grant.role && limits === grant.limits) return grant;
               accessChanged = true;
-              return { ...grant, role, ...(limits !== undefined ? { limits } : {}) };
+              return {
+                ...grant,
+                identity: nextIdentity,
+                role,
+                ...(limits !== undefined ? { limits } : {}),
+              };
             });
             if (accessChanged) {
               snapChanged = true;
@@ -2174,19 +2325,22 @@ export class Store {
           const rationale = scrubText(rec.rationale);
           const steps = rec.steps.map((s) => scrubText(s));
           const affectedEntities = rec.affectedEntities.map((a) => scrubText(a));
+          const affectedIdentities = rec.affectedIdentities.map((a) => scrubText(a));
           const stepsChanged = steps.some((s, i) => s !== rec.steps[i]);
           const affectedChanged = affectedEntities.some((a, i) => a !== rec.affectedEntities[i]);
+          const identitiesChanged = affectedIdentities.some((a, i) => a !== rec.affectedIdentities[i]);
           if (
             title === rec.title &&
             recSummary === rec.summary &&
             rationale === rec.rationale &&
             !stepsChanged &&
-            !affectedChanged
+            !affectedChanged &&
+            !identitiesChanged
           ) {
             return rec;
           }
           changed = true;
-          return { ...rec, title, summary: recSummary, rationale, steps, affectedEntities };
+          return { ...rec, title, summary: recSummary, rationale, steps, affectedEntities, affectedIdentities };
         });
         if (changed) {
           const validated = advisorReportSchema.parse({

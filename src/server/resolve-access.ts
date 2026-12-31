@@ -15,14 +15,22 @@ export function resolveAccess(sources: Source[], placeOf: (connectorId: string, 
     reporting.push(connectorId);
     const untrusted = connectorType !== undefined && UNTRUSTED_ACCESS_CONNECTORS.has(connectorType);
     const place = (id: string) => placeOf(connectorId, id);
-    const accountsWith = Map.groupBy(access.identities, ({ email }) => email?.toLowerCase());
+    const usableEmail = (email?: string): string | undefined => {
+      const normalized = email?.trim().toLowerCase();
+      if (!normalized || normalized.includes('[erased]')) return undefined;
+      return normalized;
+    };
+    const accountsWith = Map.groupBy(access.identities, ({ email }) => usableEmail(email));
     const identityIds = new Map(
-      access.identities.map(({ id, email }) => [
-        id,
-        !untrusted && email && accountsWith.get(email.toLowerCase())!.length === 1
-          ? `email:${email.toLowerCase()}`
-          : `${connectorId}:${id}`,
-      ]),
+      access.identities.map(({ id, email }) => {
+        const key = usableEmail(email);
+        return [
+          id,
+          !untrusted && key && accountsWith.get(key)!.length === 1
+            ? `email:${key}`
+            : `${connectorId}:${id}`,
+        ];
+      }),
     );
 
     for (const { id, kind, name, email, guest = false, memberOf = [] } of access.identities) {
