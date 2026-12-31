@@ -86,7 +86,8 @@ services:
     ports:
       - "127.0.0.1:4180:8080"
     environment:
-      NGINX_ENVSUBST_FILTER: "^AUTH_PROXY_SHARED_SECRET$"
+      NGINX_ENVSUBST_FILTER: "^(AUTH_PROXY_SHARED_SECRET|AUTH_PROXY_TRUSTED_CIDR)$"
+      AUTH_PROXY_TRUSTED_CIDR: ${AUTH_PROXY_TRUSTED_CIDR:-127.0.0.1/32}
       AUTH_PROXY_SHARED_SECRET: ${AUTH_PROXY_SHARED_SECRET:?Set AUTH_PROXY_SHARED_SECRET}
     volumes:
       - ./auth-proxy.conf.template:/etc/nginx/templates/default.conf.template:ro

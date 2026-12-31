@@ -17,6 +17,7 @@ import { messageOf, snapshotSchema, type Config, type ConnectorDefinition, type 
 import {
   assertAllowedEnvSecretRef,
   hashPushToken,
+  isEncryptedSecret,
   isEnvReference,
   isHashedPushToken,
   redactUrlCredentials,
@@ -504,7 +505,16 @@ export class Platform {
       ? {}
       : Object.fromEntries(Object.entries(current.config).filter(([key]) => secrets.has(key)));
     const secretsDropped = endpointChanged && Object.keys(current.config).some((key) => secrets.has(key) && current.config[key] !== '');
-    const checked = changes.config ? this.checkConfig(current.type, { ...kept, ...changes.config }) : current.config;
+    const preservedHashedPushToken =
+      !endpointChanged &&
+      current.type === 'push' &&
+      changes.config !== undefined &&
+      changes.config.token === undefined &&
+      typeof kept.token === 'string' &&
+      isHashedPushToken(kept.token);
+    const checked = changes.config
+      ? this.checkConfig(current.type, { ...kept, ...changes.config }, { allowPreservedPushHash: preservedHashedPushToken })
+      : current.config;
     const config = changes.config ? prepareStoredConnectorConfig(current.type, checked) : current.config;
     try {
       this.store.update(id, {
@@ -542,7 +552,7 @@ export class Platform {
     return true;
   }
 
-  private checkConfig(type: string, config: Config): Config {
+  private checkConfig(type: string, config: Config, options?: { allowPreservedPushHash?: boolean }): Config {
     const definition = this.types.get(type);
     if (!definition) throw new InputError(`There is no connector type "${type}"`);
     const checked: Config = {};
@@ -552,6 +562,14 @@ export class Platform {
       if (typeof value !== (field.type === 'boolean' ? 'boolean' : 'string')) throw new InputError(`"${field.label}" has the wrong type`);
       if (field.required && String(value).trim() === '') throw new InputError(`"${field.label}" is required`);
       if (field.options && value !== '' && !field.options.some((o) => o.value === value)) throw new InputError(`"${field.label}" is not one of its options`);
+      if (typeof value === 'string' && field.type === 'secret' && value !== '') {
+        if (isEncryptedSecret(value)) {
+          throw new InputError(`"${field.label}" cannot accept raw encrypted storage envelopes (enc:v1:).`);
+        }
+        if (isHashedPushToken(value) && !(type === 'push' && field.key === 'token' && options?.allowPreservedPushHash)) {
+          throw new InputError(`"${field.label}" cannot accept raw hashed token envelopes (scrypt:v1:).`);
+        }
+      }
       if (typeof value === 'string' && ENV_REF_PATTERN.test(value.trim())) {
         if (field.type !== 'secret') {
           throw new InputError(`Environment variable references (env:*) are only permitted in secret fields, not "${field.label}".`);

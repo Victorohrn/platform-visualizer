@@ -21,7 +21,7 @@ import {
   type PlatformContext,
   type PlatformDetection,
 } from '../shared/advisor.ts';
-import { AiError, generateAiJson, prepareAiConfig, usesDefaultProviderOrigin, type AiPrompts } from './ai.ts';
+import { AiError, generateAiJson, prepareAiConfig, resolveAiKey, type AiPrompts } from './ai.ts';
 import { isEnterpriseMode, loadAuditHmacKey, loadEncryptionKeys } from './crypto.ts';
 import { redactRecord, redactText } from './monitoring/redact.ts';
 import type { Platform } from './platform.ts';
@@ -141,9 +141,34 @@ export class Advisor {
 
   getConfig(): AdvisorConfigInfo {
     const config = this.store.getAdvisorConfig();
-    const meta = AI_PROVIDERS[config?.provider ?? 'openai'];
-    const envKeyAllowed = !config || usesDefaultProviderOrigin(config.baseUrl, meta.defaultBaseUrl);
-    return sanitizeAdvisorConfig(config, envKeyAllowed && Boolean(process.env[meta.envKey]?.trim()));
+    const effective = config ?? {
+      provider: 'openai' as const,
+      model: AI_PROVIDERS.openai.defaultModel,
+      baseUrl: '',
+      deployment: '',
+      apiVersion: '',
+      apiKey: '',
+    };
+    let keyResolvable = false;
+    try {
+      keyResolvable = resolveAiKey(effective).length > 0;
+    } catch {
+      keyResolvable = false;
+    }
+    const sanitized = sanitizeAdvisorConfig(config, keyResolvable);
+    if (!config) return sanitized;
+    const meta = AI_PROVIDERS[config.provider];
+    const hasBaseUrl = config.baseUrl.trim().length > 0 || meta.defaultBaseUrl.length > 0;
+    const hasDeployment = config.deployment.trim().length > 0;
+    return {
+      ...sanitized,
+      apiKeySet: keyResolvable,
+      configured:
+        config.model.trim().length > 0 &&
+        (!meta.needsApiKey || keyResolvable) &&
+        (!meta.needsBaseUrl || hasBaseUrl) &&
+        (!meta.needsDeployment || hasDeployment),
+    };
   }
 
   saveConfigWithDiff(input: AdvisorConfigInput): {
@@ -165,7 +190,11 @@ export class Advisor {
     if (!existing || existing.deployment !== deployment) changedFields.push('deployment');
     if (!existing || existing.apiVersion !== apiVersion) changedFields.push('apiVersion');
     if (input.apiKey !== undefined) changedFields.push('apiKey');
-    this.store.saveAdvisorConfig({ provider, model, baseUrl, deployment, apiVersion, apiKey });
+    try {
+      this.store.saveAdvisorConfig({ provider, model, baseUrl, deployment, apiVersion, apiKey });
+    } catch (error) {
+      throw new AdvisorError(error instanceof Error ? error.message : String(error));
+    }
     return {
       config: this.getConfig(),
       changedFields,

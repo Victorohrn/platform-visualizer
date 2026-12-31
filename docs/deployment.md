@@ -102,25 +102,35 @@ Put your TLS-terminating reverse proxy in front of `127.0.0.1:4180`. For local H
 
 The base manifests in `deploy/k8s/base/` deploy into the `platform-visualizer` namespace (configured in `deploy/k8s/base/kustomization.yaml`) with a ServiceAccount, PersistentVolumeClaim, single-replica Deployment, ClusterIP Service, dedicated in-namespace reverse auth proxy (`deploy/k8s/base/auth-proxy.yaml`), and NetworkPolicy (`deploy/k8s/base/networkpolicy.yaml`).
 
-1. Build, scan, sign, and push the container image to your registry (or pull a signed GitHub Release digest verified with `cosign verify`).
+1. Verify the signed release image digest, keyless Sigstore Cosign signature, SLSA build provenance, and per-architecture SPDX SBOM attestations before deploying:
+   ```sh
+   DIGEST="sha256:<verified-release-digest>"
+   cosign verify \
+     --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
+     --certificate-identity-regexp="^https://github\.com/Victorohrn/platform-visualizer/\.github/workflows/release\.yml@refs/tags/v" \
+     "ghcr.io/victorohrn/platform-visualizer@${DIGEST}"
+   gh attestation verify "oci://ghcr.io/victorohrn/platform-visualizer@${DIGEST}" --owner Victorohrn
+   ```
 2. Copy or customize one of the production Kustomize overlays:
    - `deploy/k8s/overlays/production/` (when your cluster enforces east-west service-mesh mTLS via Istio, Linkerd, or Cilium), or
    - `deploy/k8s/overlays/production-mtls/` (native TLS + mutual TLS between `auth-proxy` and `platform-visualizer` with certificate verification, `fsGroup: 101` for nginx secret mounts, and dedicated `clientAuth` healthcheck credentials).
-   Replace `REPLACE_WITH_VERIFIED_RELEASE_DIGEST` in `kustomization.yaml` with the verified `sha256:...` digest, set your real Ingress controller selector and API/IdP CIDRs in `networkpolicy-patch.yaml`, and set your encrypted `storageClassName` in `pvc-encrypted-patch.yaml`.
+   Replace the full `digest:` scalar `REPLACE_WITH_VERIFIED_RELEASE_DIGEST` in `deploy/k8s/overlays/production/kustomization.yaml` with your verified `sha256:<64-hex>` digest, set `AUTH_PROXY_TRUSTED_CIDR` in `auth-proxy-realip-patch.yaml` to your cluster Ingress controller pod CIDR, set your real Ingress controller selector and API/IdP CIDRs in `networkpolicy-patch.yaml`, and set your encrypted `storageClassName` in `pvc-encrypted-patch.yaml`.
 3. Apply `deploy/k8s/base/namespace.yaml` (enforces `pod-security.kubernetes.io/enforce: restricted`) and create the required Secrets in `platform-visualizer` before applying the overlay:
    - `platform-visualizer-proxy-secret` with key `shared-secret` (`openssl rand -hex 32`, validated at proxy pod startup by an initContainer to match `^[A-Za-z0-9._~+-]{32,}$`).
    - `platform-visualizer-crypto` with keys `encryption-key` (`openssl rand -hex 32` for AES-256-GCM at-rest encryption), `audit-hmac-key` (`openssl rand -hex 32` for HMAC-SHA256 audit chaining), and optional rotation keys `encryption-key-previous` and `audit-hmac-key-previous`.
    - `platform-visualizer-oauth2-proxy` with keys `oidc-issuer-url`, `client-id`, `client-secret`, `cookie-secret`, `redirect-url`, and `email-domains`.
    - For `production-mtls`: `platform-visualizer-tls` (`serverAuth` cert + `ca.crt`), `platform-visualizer-healthcheck-client-tls` (`clientAuth` cert/key for probes), and `platform-visualizer-auth-proxy-client-tls` (`clientAuth` cert/key + `ca.crt` for nginx upstream mTLS).
-4. Validate rendered manifests (failing immediately on render error or placeholder digest) and apply your chosen overlay only when validation succeeds:
+4. Validate rendered manifests (failing immediately on render error, missing/malformed `@sha256:<64-hex>` digest, or untouched placeholder) and apply your chosen overlay only when validation succeeds:
 
 ```sh
 rendered="$(kubectl kustomize deploy/k8s/overlays/production)" \
   && ! printf '%s' "$rendered" | grep -q 'REPLACE_WITH_VERIFIED_RELEASE_DIGEST' \
+  && printf '%s' "$rendered" | grep -Eq 'image: ghcr\.io/victorohrn/platform-visualizer@sha256:[0-9a-f]{64}$' \
   && kubectl apply -k deploy/k8s/overlays/production
 # Or for clusters without a service mesh:
 # rendered="$(kubectl kustomize deploy/k8s/overlays/production-mtls)" \
 #   && ! printf '%s' "$rendered" | grep -q 'REPLACE_WITH_VERIFIED_RELEASE_DIGEST' \
+#   && printf '%s' "$rendered" | grep -Eq 'image: ghcr\.io/victorohrn/platform-visualizer@sha256:[0-9a-f]{64}$' \
 #   && kubectl apply -k deploy/k8s/overlays/production-mtls
 ```
 
@@ -144,7 +154,8 @@ Both discovery and remediation Kubernetes credentials must include `get` permiss
 
 - **`oauth2-proxy`** listening strictly on loopback (`127.0.0.1:4180`) with `--reverse-proxy=true`, `--set-xauthrequest=true`, `--pass-user-headers=true`, and `--upstream=static://202`. It sets `OAUTH2_PROXY_SCOPE` to `openid email profile` by default (scopes are IdP-specific: add `groups` only for IdPs that require and support it, because Entra ID and Google reject an unknown `groups` scope). It sets `OAUTH2_PROXY_COOKIE_EXPIRE="15m"` and `OAUTH2_PROXY_COOKIE_REFRESH="0"` to enforce mandatory reauthentication every 15 minutes so IdP group and role revocations take effect deterministically regardless of whether an OIDC IdP returns a fresh ID token on refresh. `X-Auth-Request-User` carries the IdP subject or username emitted by `oauth2-proxy`.
 - **`nginx`** listening on port `8080` with `client_max_body_size 20m`, running `auth_request /oauth2/auth` against `127.0.0.1:4180`, propagating `Set-Cookie` from `auth_request` back to clients (`auth_request_set $auth_cookie $upstream_http_set_cookie` and `add_header Set-Cookie $auth_cookie`), unconditionally overwriting `X-Auth-Request-User` and `X-Auth-Request-Groups` from the auth subrequest (stripping any client-supplied values), injecting `X-Auth-Proxy-Secret` from `platform-visualizer-proxy-secret`, and proxying to `http://platform-visualizer:4680` (or `https://platform-visualizer:4680` with client-cert mTLS in `overlays/production-mtls`).
-- **Bearer-only push ingestion**: `nginx` exposes a narrow `PUT`-only location (`^/api/push/[A-Za-z0-9_-]+$`) that validates the raw `$request_uri` against `^/api/push/[A-Za-z0-9_-]+(\?.*)?$` (returning `400` on mismatch to prevent decoded-vs-raw path confusion), denies all non-`PUT` methods (`limit_except PUT { deny all; }`), enforces a per-source-IP `limit_req_zone` (`pv_push`, `30r/m`, burst `10`, returning `429`) before forwarding to the backend, bypasses `auth_request`, forwards the connector's `Authorization: Bearer` header to `PUT /api/push/:id`, and explicitly clears `X-Auth-Request-User`, `X-Auth-Request-Groups`, and `X-Auth-Proxy-Secret`. Previously verified push tokens also bypass shared-IP lockout checks via constant-time digest verification so unauthenticated floods behind a proxy cannot DoS legitimate push agents. When running behind an Ingress controller, configure nginx `set_real_ip_from` (restricted to your Ingress pod CIDR) and `real_ip_header X-Forwarded-For` so `$binary_remote_addr` and push rate limiting isolate real client IPs.
+- **Legacy pre-v9 database migration (`PV_MIGRATE_AUDIT_CHECKPOINT`)**: Leave unset during normal operation. Set `PV_MIGRATE_AUDIT_CHECKPOINT=true` strictly for a one-time authorized upgrade of a populated pre-v9 SQLite database that predates signed checkpoints (see [docs/compliance.md](compliance.md)), and remove it immediately afterwards (leaving it set on an initialized v9 database emits a `security_alert`).
+- **Bearer-only push ingestion**: `nginx` exposes a narrow `PUT`-only location (`^/api/push/[A-Za-z0-9_-]+$`) that validates the raw `$request_uri` against `^/api/push/[A-Za-z0-9_-]+(\?.*)?$` (returning `400` on mismatch to prevent decoded-vs-raw path confusion), denies all non-`PUT` methods (`limit_except PUT { deny all; }`), enforces a per-client-IP `limit_req_zone` (`pv_push`, `30r/m`, burst `10`, returning `429`) before forwarding to the backend, bypasses `auth_request`, forwards the connector's `Authorization: Bearer` header to `PUT /api/push/:id`, and explicitly clears `X-Auth-Request-User`, `X-Auth-Request-Groups`, and `X-Auth-Proxy-Secret`. All three nginx templates (`deploy/k8s/base/auth-proxy.yaml`, `deploy/k8s/overlays/production-mtls/mtls-auth-proxy-patch.yaml`, and `deploy/docker/auth-proxy.conf.template`) wire `set_real_ip_from ${AUTH_PROXY_TRUSTED_CIDR}; real_ip_header X-Forwarded-For; real_ip_recursive on;` (defaulting safely to `127.0.0.1/32` so untrusted peers cannot spoof `X-Forwarded-For`). **When running behind an Ingress controller or L7 reverse proxy, you MUST set `AUTH_PROXY_TRUSTED_CIDR`** (in `deploy/k8s/overlays/production/auth-proxy-realip-patch.yaml` or Compose env) to your Ingress/proxy CIDR so `$binary_remote_addr` isolates per-client push buckets and audit `clientIp` — otherwise all callers behind that proxy share one nginx rate-limit bucket (and tune `rate=30r/m` if large push fleets share a single NAT IP). Previously verified push tokens also bypass the app-level shared-IP lockout check via constant-time digest verification.
 
 `deploy/k8s/base/networkpolicy.yaml` restricts ingress on TCP port `4680` **only** to pods labeled `app.kubernetes.io/name: platform-visualizer-auth-proxy` in the same namespace. **Never admit a shared ingress controller directly to `platform-visualizer:4680`** (unless it is a dedicated controller configured with `--disable-svc-external-name` and restricted Ingress creation): in a multi-tenant cluster, another namespace could create an `ExternalName` Service or Ingress targeting `platform-visualizer:4680` without `auth-url`, letting the shared controller reach port `4680` and bypass authentication.
 

@@ -1,0 +1,16 @@
+# Configure the CIDR of your trusted cluster Ingress controller / L7 proxy pods so
+# nginx ngx_http_realip_module extracts the real client IP from X-Forwarded-For for
+# per-client push rate limiting ($binary_remote_addr) and audit clientIp attribution.
+# Replace 127.0.0.1/32 with your actual Ingress controller pod CIDR before deploying.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: platform-visualizer-auth-proxy
+spec:
+  template:
+    spec:
+      containers:
+        - name: nginx
+          env:
+            - name: AUTH_PROXY_TRUSTED_CIDR
+              value: "127.0.0.1/32"

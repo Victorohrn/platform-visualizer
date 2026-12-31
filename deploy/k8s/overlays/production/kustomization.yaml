@@ -16,9 +16,10 @@ resources:
 images:
   - name: ghcr.io/victorohrn/platform-visualizer
     newName: ghcr.io/victorohrn/platform-visualizer
-    # Replace with the Cosign-verified sha256 digest of your release before applying.
-    digest: sha256:REPLACE_WITH_VERIFIED_RELEASE_DIGEST
+    # Replace the full scalar below with the Cosign-verified sha256:... digest of your release.
+    digest: REPLACE_WITH_VERIFIED_RELEASE_DIGEST
 
 patches:
+  - path: auth-proxy-realip-patch.yaml
   - path: networkpolicy-patch.yaml
   - path: pvc-encrypted-patch.yaml
