@@ -95,6 +95,27 @@ const SHUTDOWN_DRAIN_MS = 10_000;
 export const MASS_OUTAGE_RECENCY_MS = 24 * 60 * 60_000;
 const RECOVERY_VERIFY_TIMEOUT_MS = 2_000;
 const RECOVERY_VERIFY_POLL_MS = 500;
+const RECOVERY_VERIFY_CONCURRENCY = 8;
+
+async function runWithConcurrencyLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const currentIndex = nextIndex++;
+        results[currentIndex] = await worker(items[currentIndex]!);
+      }
+    }),
+  );
+  return results;
+}
 
 interface StoredSnapshotEntry {
   connectorId: string;
@@ -322,6 +343,8 @@ export class MonitorEngine {
   private activeGlobalRuns = 0;
   private abort = new AbortController();
   private stopped = false;
+  private recoveryCacheKey: string | undefined;
+  private recoveryResolutionCache: SnapshotResolutionCache | undefined;
 
   constructor(store: Store, host: MonitorEngineHost, options: MonitorEngineOptions = {}) {
     this.store = store;
@@ -331,6 +354,34 @@ export class MonitorEngine {
     this.k8sClientFactory = options.k8sClientFactory ?? defaultK8sClientFactory;
     this.nowFn = options.now ?? (() => new Date());
     this.verifyOptions = options.verifyOptions;
+  }
+
+  private computeResolutionCacheKey(connectors: readonly StoredConnector[]): string {
+    const connectorStamps = connectors
+      .map(
+        (c) =>
+          `${c.id}|${c.enabled ? '1' : '0'}|${c.lastSuccessAt ?? ''}|${c.lastAttemptAt ?? ''}|${c.lastError ?? ''}`,
+      )
+      .join(',');
+    return `${this.store.snapshotVersion()}::${connectorStamps}`;
+  }
+
+  private getFreshResolutionCache(connectors: readonly StoredConnector[]): SnapshotResolutionCache {
+    const key = this.computeResolutionCacheKey(connectors);
+    if (this.recoveryCacheKey === key && this.recoveryResolutionCache) {
+      return this.recoveryResolutionCache;
+    }
+    const snapshots = this.store.snapshots();
+    const snapshotByConnectorId = new Map<string, StoredSnapshotEntry>(
+      snapshots.map((entry) => [entry.connectorId, entry]),
+    );
+    const cache: SnapshotResolutionCache = {
+      snapshotByConnectorId,
+      entityMembers: resolveSources([...snapshots]).entityMembers,
+    };
+    this.recoveryCacheKey = key;
+    this.recoveryResolutionCache = cache;
+    return cache;
   }
 
   start(): void {
@@ -1004,13 +1055,20 @@ export class MonitorEngine {
     const snapshotByConnectorId = new Map<string, StoredSnapshotEntry>(
       snapshots.map((entry) => [entry.connectorId, entry]),
     );
+    const scanResolutionCacheKey = this.computeResolutionCacheKey(connectors);
     let cachedResolution: SnapshotResolutionCache | undefined;
     const getResolutionCache = (): SnapshotResolutionCache => {
       if (!cachedResolution) {
-        cachedResolution = {
-          snapshotByConnectorId,
-          entityMembers: resolveSources([...snapshots]).entityMembers,
-        };
+        if (this.recoveryCacheKey === scanResolutionCacheKey && this.recoveryResolutionCache) {
+          cachedResolution = this.recoveryResolutionCache;
+        } else {
+          cachedResolution = {
+            snapshotByConnectorId,
+            entityMembers: resolveSources([...snapshots]).entityMembers,
+          };
+          this.recoveryCacheKey = scanResolutionCacheKey;
+          this.recoveryResolutionCache = cachedResolution;
+        }
       }
       return cachedResolution;
     };
@@ -1706,12 +1764,13 @@ export class MonitorEngine {
 
     const verifiedResolved: Incident[] = [];
     if (remediatedVerifyQueue.length > 0) {
-      const results = await Promise.all(
-        remediatedVerifyQueue.map((item) =>
+      const results = await runWithConcurrencyLimit(
+        remediatedVerifyQueue,
+        RECOVERY_VERIFY_CONCURRENCY,
+        (item) =>
           this.runSerialized(item.targetKey, () =>
             this.verifyUnverifiedIncidentRecovery(item.incident.id, item.entityName),
           ),
-        ),
       );
       for (const resolvedInc of results) {
         if (resolvedInc) {
@@ -2550,6 +2609,7 @@ export class MonitorEngine {
         return undefined;
       }
 
+      const postVerifyCache = this.getFreshResolutionCache(liveConnectors);
       const expectedTargetKey = latestIncident.canonicalTargetKey ?? `entity:${latestIncident.entityId}`;
       if (
         !entityMatchesCanonicalTargetKey(
@@ -2558,6 +2618,7 @@ export class MonitorEngine {
           liveTopology,
           liveConnectors,
           this.store,
+          postVerifyCache,
         )
       ) {
         return undefined;
@@ -2582,10 +2643,11 @@ export class MonitorEngine {
           return undefined;
         }
 
-        const planSnapshot = this.store.snapshot(target.connectorId);
-        if (!planSnapshot) {
+        const planSnapEntry = postVerifyCache.snapshotByConnectorId.get(target.connectorId);
+        if (!planSnapEntry || planSnapEntry.stale) {
           return undefined;
         }
+        const planSnapshot = planSnapEntry.snapshot;
         if (target.clusterUidUnverifiedAtOpen) {
           if (
             !target.verifiedClusterUid ||
@@ -2614,12 +2676,7 @@ export class MonitorEngine {
               target.resourceName,
               target.verifiedNodeUid ?? target.resourceUid,
               target.pinnedNodeIdentityKeys,
-              {
-                snapshotByConnectorId: new Map([
-                  [target.connectorId, { connectorId: target.connectorId, snapshot: planSnapshot }],
-                ]),
-                entityMembers: new Map(),
-              },
+              postVerifyCache,
             )
           ) {
             return undefined;
@@ -2656,7 +2713,7 @@ export class MonitorEngine {
           : liveEntity;
         if (!sourceEntity) return undefined;
 
-        if (!sourceRoutesToPlanTarget(sourceEntity, target, liveTopology, this.store)) {
+        if (!sourceRoutesToPlanTarget(sourceEntity, target, liveTopology, this.store, postVerifyCache)) {
           return undefined;
         }
         if (
@@ -2671,6 +2728,7 @@ export class MonitorEngine {
               target.resourceUid,
               target.sourceEntityId ?? liveEntity.id,
               target.targetEntityId ?? liveEntity.id,
+              postVerifyCache,
             ))
         ) {
           return undefined;

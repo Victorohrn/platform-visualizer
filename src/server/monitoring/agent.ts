@@ -587,12 +587,13 @@ export function sourceRoutesToPlanTarget(
   },
   topology: Topology,
   store?: Store,
+  cache?: SnapshotResolutionCache,
 ): boolean {
   if (plan.resourceKind === 'Node') {
     if (sourceEntity.kind !== 'server') return false;
     if (plan.targetEntityId && sourceEntity.id !== plan.targetEntityId) return false;
-    if (store && plan.connectorId && store.snapshot(plan.connectorId)) {
-      return extractSnapshotNodeName(store, plan.connectorId, sourceEntity.id) === plan.resourceName;
+    if (store && plan.connectorId && getSnapshotForConnector(store, plan.connectorId, cache)) {
+      return extractSnapshotNodeName(store, plan.connectorId, sourceEntity.id, cache) === plan.resourceName;
     }
     return sourceEntity.name === plan.resourceName;
   }
@@ -619,8 +620,9 @@ export function snapshotWorkloadUidMatches(
   resourceUid: string,
   sourceEntityId?: string,
   targetEntityId?: string,
+  cache?: SnapshotResolutionCache,
 ): boolean {
-  const snapshot = store.snapshot(connectorId);
+  const snapshot = getSnapshotForConnector(store, connectorId, cache);
   if (!snapshot) return true;
 
   const allSnapshotWorkloads = snapshot.entities.filter((e) => e.kind === 'workload');
@@ -645,7 +647,7 @@ export function snapshotWorkloadUidMatches(
       directRawId?.startsWith('workload:') ||
       targetEntityId.startsWith('workload:')
     ) {
-      const resolvedMembers = resolveSources(store.snapshots()).entityMembers.get(targetEntityId);
+      const resolvedMembers = getResolvedEntityMembers(store, targetEntityId, cache);
       if (resolvedMembers !== undefined) {
         const uidMembers = [
           ...new Set(

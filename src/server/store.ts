@@ -161,6 +161,7 @@ type Row = Record<string, string | number | null>;
 export class Store {
   private readonly db: DatabaseSync;
   private readonly auditStdout?: (line: string) => void;
+  private snapshotRev = 0;
 
   constructor(dataDirectory: string, options: StoreOptions = {}) {
     this.auditStdout = options.auditStdout;
@@ -403,11 +404,16 @@ export class Store {
     return row && fromRow(row);
   }
 
+  snapshotVersion(): number {
+    return this.snapshotRev;
+  }
+
   create(settings: ConnectorSettings): string {
     const id = crypto.randomUUID().slice(0, 8);
     this.db
       .prepare('INSERT INTO connectors (id, type, name, enabled, interval_minutes, config) VALUES (?, ?, ?, ?, ?, ?)')
       .run(id, settings.type, settings.name, Number(settings.enabled), settings.intervalMinutes, JSON.stringify(settings.config));
+    this.snapshotRev += 1;
     return id;
   }
 
@@ -415,10 +421,12 @@ export class Store {
     this.db
       .prepare('UPDATE connectors SET name = ?, enabled = ?, interval_minutes = ?, config = ? WHERE id = ?')
       .run(settings.name, Number(settings.enabled), settings.intervalMinutes, JSON.stringify(settings.config), id);
+    this.snapshotRev += 1;
   }
 
   delete(id: string) {
     this.db.prepare('DELETE FROM connectors WHERE id = ?').run(id);
+    this.snapshotRev += 1;
   }
 
   recordSuccess(id: string, snapshot: Snapshot, warnings: string[]) {
@@ -426,10 +434,12 @@ export class Store {
     this.db
       .prepare('UPDATE connectors SET snapshot = ?, warnings = ?, last_attempt_at = ?, last_success_at = ?, last_error = NULL WHERE id = ?')
       .run(JSON.stringify(snapshot), JSON.stringify(warnings), now, now, id);
+    this.snapshotRev += 1;
   }
 
   recordFailure(id: string, error: string) {
     this.db.prepare('UPDATE connectors SET last_error = ?, last_attempt_at = ? WHERE id = ?').run(error, new Date().toISOString(), id);
+    this.snapshotRev += 1;
   }
 
   snapshots(): { connectorId: string; snapshot: Snapshot; stale: boolean }[] {

@@ -8,6 +8,7 @@ import { createApp } from '../src/server/app.ts';
 import { kubernetes } from '../src/server/connectors/kubernetes.ts';
 import type { ConnectorDefinition, Snapshot } from '../src/server/connectors/contract.ts';
 import {
+  computeCanonicalTargetKey,
   computeConnectorConfigHash,
   computePlaybookFingerprint,
   extractSnapshotNodeName,
@@ -13025,4 +13026,290 @@ test('Round 21 / Fable R20 P1-1: clusterUidUnverifiedAtOpen blocks mutations wit
 
   const openedNext = store.listActiveIncidents().find((i) => i.id !== inc.id && i.entityId === wlEntity.id);
   assert.ok(openedNext, 'subsequent outage after safe recovery must open a new incident');
+});
+
+test('Round 21 / Astra R20 P1-3: mass recovery of 150 investigated Nodes + 2,000 workloads uses shared versioned resolution cache, bounded concurrency <= 8, and invalidates mid-recovery on snapshotVersion change', async (t) => {
+  const NODE_COUNT = 150;
+  const WORKLOAD_COUNT = 2000;
+
+  const buildMassSnapshot = (
+    nodeStatus: (index: number) => 'up' | 'down',
+  ): Snapshot => {
+    const entities: Snapshot['entities'] = [
+      {
+        id: 'cluster',
+        kind: 'cluster',
+        name: 'prod-k8s',
+        status: 'up',
+        keys: ['k8s-cluster:cluster-uid-test'],
+        attributes: { 'API server': 'https://k8s.prod:6443' },
+      },
+    ];
+    const links: Snapshot['links'] = [];
+    for (let i = 0; i < NODE_COUNT; i++) {
+      const nodeName = `worker-${i}`;
+      entities.push({
+        id: `node:${nodeName}`,
+        kind: 'server',
+        name: nodeName,
+        status: nodeStatus(i),
+        keys: [`k8s-node-uid:node-uid-${nodeName}`, `machine-id:machine-${nodeName}`],
+        attributes: { Role: 'worker' },
+      });
+      links.push({ from: `node:${nodeName}`, to: 'cluster', relation: 'part_of' });
+    }
+    for (let i = 0; i < WORKLOAD_COUNT; i++) {
+      const wlName = `svc-${i}`;
+      entities.push({
+        id: `workload:wl-uid-${i}`,
+        kind: 'workload',
+        name: wlName,
+        group: 'prod',
+        status: 'up',
+        attributes: { Type: 'Deployment', 'Pods ready': '2 of 2' },
+      });
+      links.push({ from: `workload:wl-uid-${i}`, to: 'cluster', relation: 'part_of' });
+    }
+    return { entities, links };
+  };
+
+  // Seed initial outage snapshot with autoResolveOnRecovery disabled while we populate incidents.
+  enableRemediation({ autoResolveOnRecovery: false, enabled: false });
+  const initialDownSnap = buildMassSnapshot(() => 'down');
+  platform.receive(connectorId, initialDownSnap);
+  await platform.waitForMonitoringIdle();
+
+  const initialTopology = platform.topology();
+  const initialConnectors = store.list();
+  const k8sConn = initialConnectors.find((c) => c.id === connectorId)!;
+  const connConfigHash = computeConnectorConfigHash(k8sConn);
+  const incidentTimeIso = new Date(Date.parse(k8sConn.lastSuccessAt!) - 60_000).toISOString();
+
+  const seedInvestigatedNodeIncident = (index: number, idPrefix = 'inc-mass-node'): string => {
+    const nodeName = `worker-${index}`;
+    const entity = initialTopology.entities.find(
+      (e) => e.kind === 'server' && e.name === nodeName,
+    )!;
+    assert.ok(entity, `expected server entity for ${nodeName}`);
+    const canonicalTargetKey = computeCanonicalTargetKey(
+      entity,
+      initialTopology,
+      initialConnectors,
+      store,
+    );
+    const id = `${idPrefix}-${index}`;
+    store.saveIncident({
+      id,
+      version: 1,
+      entityId: entity.id,
+      canonicalTargetKey,
+      inspectedTarget: {
+        entityId: entity.id,
+        sourceEntityId: entity.id,
+        connectorId,
+        connectorConfigHash: connConfigHash,
+        clusterUid: 'cluster-uid-test',
+        resourceKind: 'Node',
+        resourceName: nodeName,
+        resourceUid: `node-uid-${nodeName}`,
+        pinnedNodeIdentityKeys: [`machine-id:machine-${nodeName}`],
+        pinnedRawIds: [`node:${nodeName}`],
+      },
+      correlatedEntityIds: [],
+      entityName: nodeName,
+      entityKind: 'server',
+      connectorId,
+      connectorType: 'kubernetes',
+      playbookId: 'builtin-k8s-node-diagnostics',
+      playbookName: 'Kubernetes Node Diagnostics',
+      mode: 'autonomous',
+      status: 'investigated',
+      severity: 'high',
+      triggerReason: `${nodeName} NotReady`,
+      attemptCount: 0,
+      openedAt: incidentTimeIso,
+      updatedAt: incidentTimeIso,
+      evidenceCapturedAt: incidentTimeIso,
+      restored: false,
+      timeline: [],
+      plannedRemediations: [],
+    });
+    return id;
+  };
+
+  for (let i = 0; i < NODE_COUNT; i++) {
+    seedInvestigatedNodeIncident(i);
+  }
+
+  // Push fresh recovery snapshot (all 150 Nodes 'up') while autoResolveOnRecovery is still false,
+  // then re-enable autoResolveOnRecovery right before benchmarking platform.scanMonitoring().
+  const allUpSnap = buildMassSnapshot(() => 'up');
+  platform.receive(connectorId, allUpSnap);
+  await platform.waitForMonitoringIdle();
+  clockMs = Date.parse(store.get(connectorId)!.lastSuccessAt!) + 30_000;
+  enableRemediation({ autoResolveOnRecovery: true, enabled: false });
+
+  let inFlightInspections = 0;
+  let maxConcurrentInspections = 0;
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async getClusterIdentity() {
+      return { clusterUid: 'cluster-uid-test', clusterKey: 'k8s-cluster:cluster-uid-test' };
+    },
+    async inspectNode(nodeName) {
+      inFlightInspections += 1;
+      if (inFlightInspections > maxConcurrentInspections) {
+        maxConcurrentInspections = inFlightInspections;
+      }
+      try {
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
+        return {
+          name: nodeName,
+          clusterUid: 'cluster-uid-test',
+          uid: `node-uid-${nodeName}`,
+          machineId: `machine-${nodeName}`,
+          resourceVersion: '20',
+          ready: true,
+          unschedulable: false,
+          isControlPlane: false,
+          conditions: [{ type: 'Ready', status: 'True' }],
+          failingConditions: [],
+          taints: [],
+          capacity: {},
+          allocatable: {},
+          pods: [],
+          summary: `Node ${nodeName}: Ready`,
+        };
+      } finally {
+        inFlightInspections -= 1;
+      }
+    },
+  };
+
+  let snapshotCalls = 0;
+  let snapshotsCalls = 0;
+  const origSnapshot = store.snapshot.bind(store);
+  const origSnapshots = store.snapshots.bind(store);
+  store.snapshot = ((id: string) => {
+    snapshotCalls += 1;
+    return origSnapshot(id);
+  }) as typeof store.snapshot;
+  store.snapshots = (() => {
+    snapshotsCalls += 1;
+    return origSnapshots();
+  }) as typeof store.snapshots;
+
+  let recoveryScan: ScanResponse;
+  let elapsedMs = 0;
+  try {
+    const startMs = performance.now();
+    recoveryScan = await platform.scanMonitoring();
+    elapsedMs = performance.now() - startMs;
+  } finally {
+    store.snapshot = origSnapshot;
+    store.snapshots = origSnapshots;
+  }
+
+  t.diagnostic(
+    `R21 P1-3 benchmark: resolved=${recoveryScan.incidentsResolved}, elapsedMs=${elapsedMs.toFixed(1)}, snapshotCalls=${snapshotCalls}, snapshotsCalls=${snapshotsCalls}, maxConcurrentInspections=${maxConcurrentInspections}`,
+  );
+  assert.equal(recoveryScan.incidentsResolved, NODE_COUNT, 'all 150 investigated Nodes must resolve');
+  assert.ok(
+    maxConcurrentInspections >= 2 && maxConcurrentInspections <= 8,
+    `expected bounded concurrency in [2, 8], got ${maxConcurrentInspections}`,
+  );
+  assert.ok(
+    snapshotCalls <= 5,
+    `expected store.snapshot() calls <= 5 (was 1,050), got ${snapshotCalls}`,
+  );
+  assert.ok(
+    snapshotsCalls <= 5,
+    `expected store.snapshots() calls <= 5 (was 301), got ${snapshotsCalls}`,
+  );
+  assert.ok(
+    elapsedMs < 2000,
+    `expected mass recovery elapsedMs < 2000ms (was 4,700ms), got ${elapsedMs.toFixed(1)}ms`,
+  );
+
+  // Cache invalidation check: when a fresh snapshot arrives mid-recovery changing a Node back to
+  // 'down', getFreshResolutionCache must see the new snapshotVersion() and refuse to resolve it.
+  enableRemediation({ autoResolveOnRecovery: false, enabled: false });
+  const inc0 = seedInvestigatedNodeIncident(0, 'inc-inv-cache');
+  const inc1 = seedInvestigatedNodeIncident(1, 'inc-inv-cache');
+  const inc2 = seedInvestigatedNodeIncident(2, 'inc-inv-cache');
+  platform.receive(connectorId, allUpSnap);
+  await platform.waitForMonitoringIdle();
+  clockMs = Date.parse(store.get(connectorId)!.lastSuccessAt!) + 30_000;
+  enableRemediation({ autoResolveOnRecovery: true, enabled: false });
+
+  const versionBefore = store.snapshotVersion();
+  let injectedWorker0Down = false;
+  let injectedWorker1Down = false;
+  k8sOps = {
+    ...baseOps,
+    async getClusterIdentity() {
+      return { clusterUid: 'cluster-uid-test', clusterKey: 'k8s-cluster:cluster-uid-test' };
+    },
+    async inspectNode(nodeName) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 1));
+      if (nodeName === 'worker-0' && !injectedWorker0Down) {
+        injectedWorker0Down = true;
+        // Record directly in store without clearing Platform's topology cache so liveEntity.status
+        // remains 'up' and post-verify MUST rely on getFreshResolutionCache invalidating via snapshotVersion().
+        store.recordSuccess(
+          connectorId,
+          buildMassSnapshot((i) => (i === 0 ? 'down' : 'up')),
+          [],
+        );
+      } else if (nodeName === 'worker-1' && !injectedWorker1Down) {
+        injectedWorker1Down = true;
+        platform.receive(
+          connectorId,
+          buildMassSnapshot((i) => (i === 0 || i === 1 ? 'down' : 'up')),
+        );
+      }
+      return {
+        name: nodeName,
+        clusterUid: 'cluster-uid-test',
+        uid: `node-uid-${nodeName}`,
+        machineId: `machine-${nodeName}`,
+        resourceVersion: '21',
+        ready: true,
+        unschedulable: false,
+        isControlPlane: false,
+        conditions: [{ type: 'Ready', status: 'True' }],
+        failingConditions: [],
+        taints: [],
+        capacity: {},
+        allocatable: {},
+        pods: [],
+        summary: `Node ${nodeName}: Ready`,
+      };
+    },
+  };
+
+  const midRecoveryScan = await platform.scanMonitoring();
+  await platform.waitForMonitoringIdle();
+
+  assert.ok(
+    store.snapshotVersion() > versionBefore,
+    'snapshotVersion() must advance when mid-recovery snapshot arrives',
+  );
+  assert.equal(
+    store.getIncident(inc0)?.status,
+    'investigated',
+    'worker-0 flipped back to down mid-recovery must NOT resolve via stale cache',
+  );
+  assert.equal(
+    store.getIncident(inc1)?.status,
+    'investigated',
+    'worker-1 flipped back to down mid-recovery via platform.receive must NOT resolve',
+  );
+  assert.equal(
+    store.getIncident(inc2)?.status,
+    'resolved',
+    'worker-2 remaining healthy must still resolve',
+  );
+  assert.equal(midRecoveryScan.incidentsResolved, 1);
 });
