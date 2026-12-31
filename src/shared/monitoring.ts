@@ -576,6 +576,7 @@ export const executionPlanSchema = z.object({
   resourceKind: z.enum(['Deployment', 'StatefulSet', 'DaemonSet', 'Node']),
   resourceName: z.string().min(1),
   resourceUid: z.string().min(1),
+  targetEntityId: z.string().min(1).optional(),
   sourceEntityId: z.string().min(1).optional(),
   expectedGeneration: z.number().int().nonnegative().optional(),
   expectedResourceVersion: z.string().min(1),

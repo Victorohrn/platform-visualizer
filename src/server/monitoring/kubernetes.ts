@@ -319,6 +319,8 @@ export interface VerifyHealthResult {
   desiredReplicas: number;
   summary: string;
   failingReasons: string[];
+  resourceUid?: string;
+  clusterUid?: string;
 }
 
 export interface KubernetesOperations {
@@ -2709,8 +2711,10 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         }
         lastInspected = inspected;
 
-        if (options.expectedUid && inspected.uid && inspected.uid !== options.expectedUid) {
-          uidMismatchReason = `workload UID changed (expected ${options.expectedUid}, found ${inspected.uid})`;
+        if (options.expectedUid && (!inspected.uid || inspected.uid !== options.expectedUid)) {
+          uidMismatchReason = inspected.uid
+            ? `workload UID changed (expected ${options.expectedUid}, found ${inspected.uid})`
+            : `workload UID unreadable (expected ${options.expectedUid})`;
           break;
         }
 
@@ -2786,6 +2790,8 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
             desiredReplicas: inspected.desiredReplicas,
             summary: `${workloadKind} ${namespace}/${name} verified healthy (${inspected.readyReplicas}/${inspected.desiredReplicas} ready, ${inspected.updatedReplicas}/${inspected.desiredReplicas} updated)`,
             failingReasons: [],
+            ...(inspected.uid ? { resourceUid: inspected.uid } : {}),
+            ...(inspected.clusterUid ? { clusterUid: inspected.clusterUid } : {}),
           };
         }
 
@@ -2875,6 +2881,8 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         desiredReplicas: inspected.desiredReplicas,
         summary: `${workloadKind} ${namespace}/${name} did not reach healthy rollout state within ${Math.round(timeoutMs / 1000)}s (${inspected.readyReplicas}/${inspected.desiredReplicas} ready, ${inspected.updatedReplicas}/${inspected.desiredReplicas} updated${reasonSuffix})`,
         failingReasons: reasons,
+        ...(inspected.uid ? { resourceUid: inspected.uid } : {}),
+        ...(inspected.clusterUid ? { clusterUid: inspected.clusterUid } : {}),
       };
     },
   };

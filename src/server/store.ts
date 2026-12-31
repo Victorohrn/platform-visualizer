@@ -302,17 +302,37 @@ export class Store {
     if (!colNames.has('reconciled_budget_key')) {
       this.db.exec('ALTER TABLE incidents ADD COLUMN reconciled_budget_key TEXT;');
     }
+    const MIGRATION_BATCH_SIZE = 100;
     if (!colNames.has('has_protected_remediation')) {
-      this.db.exec('ALTER TABLE incidents ADD COLUMN has_protected_remediation INTEGER NOT NULL DEFAULT 0;');
-      const existing = this.db.prepare('SELECT id, incident FROM incidents').all() as Row[];
-      const updateProtected = this.db.prepare(
-        'UPDATE incidents SET has_protected_remediation = 1 WHERE id = ?',
-      );
-      for (const row of existing) {
-        const parsed = parseJsonRow(incidentSchema, row.incident, `incidents:migrate:${String(row.id)}`);
-        if (parsed && hasProtectedRemediation(parsed) === 1) {
-          updateProtected.run(String(row.id));
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.exec('ALTER TABLE incidents ADD COLUMN has_protected_remediation INTEGER NOT NULL DEFAULT 0;');
+        const selectBatch = this.db.prepare(
+          'SELECT rowid, id, incident FROM incidents WHERE rowid > ? ORDER BY rowid ASC LIMIT ?',
+        );
+        const updateProtected = this.db.prepare(
+          'UPDATE incidents SET has_protected_remediation = 1 WHERE id = ?',
+        );
+        let lastRowId = 0;
+        while (true) {
+          const batch = selectBatch.all(lastRowId, MIGRATION_BATCH_SIZE) as Row[];
+          for (const row of batch) {
+            lastRowId = Number(row.rowid);
+            const parsed = parseJsonRow(incidentSchema, row.incident, `incidents:migrate:${String(row.id)}`);
+            if (parsed && hasProtectedRemediation(parsed) === 1) {
+              updateProtected.run(String(row.id));
+            }
+          }
+          if (batch.length < MIGRATION_BATCH_SIZE) break;
         }
+        this.db.exec('COMMIT');
+      } catch (error) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // Already rolled back.
+        }
+        throw error;
       }
     }
     const auditColumns = this.db.prepare('PRAGMA table_info(audit_log)').all() as Row[];
@@ -341,15 +361,23 @@ export class Store {
     if (currentVersion < 7) {
       this.db.exec('BEGIN IMMEDIATE');
       try {
-        const existing = this.db.prepare('SELECT id, incident FROM incidents').all() as Row[];
+        const selectBatch = this.db.prepare(
+          'SELECT rowid, id, incident FROM incidents WHERE rowid > ? ORDER BY rowid ASC LIMIT ?',
+        );
         const updateIncident = this.db.prepare('UPDATE incidents SET incident = ? WHERE id = ?');
-        for (const row of existing) {
-          const parsed = parseJsonRow(incidentSchema, row.incident, `incidents:migrate-v7:${String(row.id)}`);
-          if (!parsed) continue;
-          const scrubbed = redactIncidentTextFields(parsed);
-          if (scrubbed !== parsed) {
-            updateIncident.run(JSON.stringify(scrubbed), String(row.id));
+        let lastRowId = 0;
+        while (true) {
+          const batch = selectBatch.all(lastRowId, MIGRATION_BATCH_SIZE) as Row[];
+          for (const row of batch) {
+            lastRowId = Number(row.rowid);
+            const parsed = parseJsonRow(incidentSchema, row.incident, `incidents:migrate-v7:${String(row.id)}`);
+            if (!parsed) continue;
+            const scrubbed = redactIncidentTextFields(parsed);
+            if (scrubbed !== parsed) {
+              updateIncident.run(JSON.stringify(scrubbed), String(row.id));
+            }
           }
+          if (batch.length < MIGRATION_BATCH_SIZE) break;
         }
         this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
         this.db.exec('COMMIT');
@@ -407,6 +435,13 @@ export class Store {
   snapshots(): { connectorId: string; snapshot: Snapshot; stale: boolean }[] {
     const rows = this.db.prepare('SELECT id, snapshot, last_error FROM connectors WHERE enabled = 1 AND snapshot IS NOT NULL ORDER BY position').all() as Row[];
     return rows.map((row) => ({ connectorId: String(row.id), snapshot: JSON.parse(String(row.snapshot)) as Snapshot, stale: row.last_error !== null }));
+  }
+
+  snapshot(id: string): Snapshot | undefined {
+    const row = this.db
+      .prepare('SELECT snapshot FROM connectors WHERE id = ? AND snapshot IS NOT NULL')
+      .get(id) as Row | undefined;
+    return row ? (JSON.parse(String(row.snapshot)) as Snapshot) : undefined;
   }
 
   snapshotSize(id: string): { entities: number; links: number } {

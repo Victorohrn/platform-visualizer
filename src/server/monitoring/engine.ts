@@ -44,6 +44,7 @@ import {
   assessIncidentSeverity,
   computeCanonicalTargetKey,
   computeClusterKey,
+  computeConnectorConfigHash,
   defaultK8sClientFactory,
   resolveK8sTarget,
   resumePlaybookAgent,
@@ -1979,23 +1980,26 @@ export class MonitorEngine {
 
       for (const targetRem of targetRemediations) {
         const plan = targetRem.executionPlan;
-        if (!plan) return undefined;
+        if (!plan || !plan.clusterUid || !plan.resourceUid || !plan.connectorConfigHash) {
+          return undefined;
+        }
 
         const connector = this.host
           .connectors()
           .find((c) => c.id === plan.connectorId && c.type === 'kubernetes' && c.enabled);
-        if (!connector) {
+        if (!connector || computeConnectorConfigHash(connector) !== plan.connectorConfigHash) {
           return undefined;
         }
 
         const resolvedConfig = this.host.resolveConnectorConfig(connector);
         const k8s = await this.k8sClientFactory(connector, resolvedConfig, verifySignal, 'read');
 
-        if (plan.clusterUid && k8s.getClusterIdentity) {
-          const identity = await k8s.getClusterIdentity(verifySignal);
-          if (identity.clusterUid && identity.clusterUid !== plan.clusterUid) {
-            return undefined;
-          }
+        if (!k8s.getClusterIdentity) {
+          return undefined;
+        }
+        const identity = await k8s.getClusterIdentity(verifySignal, { forceFresh: true });
+        if (!identity?.clusterUid || identity.clusterUid !== plan.clusterUid) {
+          return undefined;
         }
 
         let verifiedHealthy = false;
@@ -2003,10 +2007,10 @@ export class MonitorEngine {
 
         if (plan.resourceKind === 'Node') {
           const liveNode = await k8s.inspectNode(plan.resourceName, verifySignal);
-          if (liveNode.uid && liveNode.uid !== plan.resourceUid) {
+          if (!liveNode.uid || liveNode.uid !== plan.resourceUid) {
             return undefined;
           }
-          if (plan.clusterUid && liveNode.clusterUid && liveNode.clusterUid !== plan.clusterUid) {
+          if (!liveNode.clusterUid || liveNode.clusterUid !== plan.clusterUid) {
             return undefined;
           }
           verifiedHealthy =
@@ -2031,7 +2035,16 @@ export class MonitorEngine {
               signal: verifySignal,
             },
           );
-          verifiedHealthy = verification.healthy === true;
+          if (
+            verification.healthy !== true ||
+            !verification.resourceUid ||
+            verification.resourceUid !== plan.resourceUid ||
+            !verification.clusterUid ||
+            verification.clusterUid !== plan.clusterUid
+          ) {
+            return undefined;
+          }
+          verifiedHealthy = true;
           summary = verification.summary;
         }
 
@@ -2101,23 +2114,59 @@ export class MonitorEngine {
 
       for (const targetRem of targetRemediations) {
         const plan = targetRem.executionPlan;
-        if (!plan) return undefined;
-        if (plan.sourceEntityId) {
-          const sourceEntity = liveTopology.entities.find((e) => e.id === plan.sourceEntityId);
-          if (!sourceEntity) return undefined;
-          const resolvedNow = resolveK8sTarget(sourceEntity, liveTopology);
-          if (plan.resourceKind === 'Node') {
-            if (!resolvedNow || resolvedNow.targetKind !== 'node' || resolvedNow.nodeName !== plan.resourceName) {
-              return undefined;
-            }
-          } else if (
+        if (!plan || !plan.clusterUid || !plan.resourceUid || !plan.connectorConfigHash) {
+          return undefined;
+        }
+
+        const liveConnector = liveConnectorById.get(plan.connectorId);
+        if (
+          !liveConnector ||
+          liveConnector.type !== 'kubernetes' ||
+          !liveConnector.enabled ||
+          computeConnectorConfigHash(liveConnector) !== plan.connectorConfigHash
+        ) {
+          return undefined;
+        }
+
+        const sourceEntity = plan.sourceEntityId
+          ? liveTopology.entities.find((e) => e.id === plan.sourceEntityId)
+          : liveEntity;
+        if (!sourceEntity) return undefined;
+
+        const resolvedNow = resolveK8sTarget(sourceEntity, liveTopology);
+        if (plan.resourceKind === 'Node') {
+          if (
+            !resolvedNow ||
+            resolvedNow.targetKind !== 'node' ||
+            resolvedNow.nodeName !== plan.resourceName ||
+            (plan.targetEntityId && resolvedNow.entity.id !== plan.targetEntityId)
+          ) {
+            return undefined;
+          }
+        } else {
+          if (
             !resolvedNow ||
             resolvedNow.targetKind !== 'workload' ||
             resolvedNow.namespace !== plan.namespace ||
             resolvedNow.workloadKind !== plan.resourceKind ||
-            resolvedNow.name !== plan.resourceName
+            resolvedNow.name !== plan.resourceName ||
+            (plan.targetEntityId && resolvedNow.entity.id !== plan.targetEntityId)
           ) {
             return undefined;
+          }
+          const connectorSnapshot = this.store.snapshot(plan.connectorId);
+          if (connectorSnapshot) {
+            const matchingWorkloads = connectorSnapshot.entities.filter(
+              (e) =>
+                e.kind === 'workload' &&
+                e.name === plan.resourceName &&
+                (e.group || 'default') === plan.namespace,
+            );
+            const hasUidKeyedWorkload = matchingWorkloads.some((e) => e.id.startsWith('workload:'));
+            const expectedRawId = `workload:${plan.resourceUid}`;
+            if (hasUidKeyedWorkload && !matchingWorkloads.some((e) => e.id === expectedRawId)) {
+              return undefined;
+            }
           }
         }
       }

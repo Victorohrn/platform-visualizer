@@ -1963,3 +1963,83 @@ test('Round 8 / Astra P1-4: schema v6 -> v7 migration scrubs secrets across inci
     rmSync(v6Dir, { recursive: true, force: true });
   }
 });
+
+test('Round 9 / Astra R8 P1-3: v6 -> v7 migration paginates >250 incidents via bounded rowid batches and scrubs secrets in first, middle, and last batches', () => {
+  const batchDir = mkdtempSync(join(tmpdir(), 'pv-mon-v7-batch-'));
+  try {
+    const initStore = new Store(batchDir);
+    initStore.close();
+
+    const totalIncidents = 255;
+    const rawDb = new DatabaseSync(join(batchDir, 'platform-visualizer.db'));
+    try {
+      const insert = rawDb.prepare(
+        'INSERT INTO incidents (id, entity_id, status, opened_at, updated_at, version, has_protected_remediation, incident) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      );
+      rawDb.exec('BEGIN IMMEDIATE');
+      for (let i = 1; i <= totalIncidents; i++) {
+        const id = `inc-batch-${String(i).padStart(4, '0')}`;
+        const secret = `batch-secret-${i}`;
+        const inc = makeIncident({
+          id,
+          status: 'investigated',
+          triggerReason: `Crash DB_PASSWORD=${secret}`,
+          plannedRemediations: [
+            {
+              stepId: 's1',
+              action: 'k8s_rollback_deployment',
+              title: 'Rollback',
+              target: 'prod/api',
+              rationale: `Secret API_TOKEN=${secret}`,
+              status: 'skipped',
+              result: `Skipped: DB_PASSWORD=${secret}`,
+            },
+          ],
+        });
+        insert.run(id, inc.entityId, inc.status, inc.openedAt, inc.updatedAt, inc.version, 0, JSON.stringify(inc));
+      }
+      rawDb.exec('PRAGMA user_version = 6;');
+      rawDb.exec('COMMIT');
+    } finally {
+      rawDb.close();
+    }
+
+    const migrated = new Store(batchDir);
+    try {
+      const checkDb = new DatabaseSync(join(batchDir, 'platform-visualizer.db'));
+      try {
+        const ver = checkDb.prepare('PRAGMA user_version').get() as { user_version: number };
+        assert.equal(ver.user_version, 7, 'schema must migrate to version 7');
+        const count = checkDb.prepare('SELECT COUNT(*) AS n FROM incidents').get() as { n: number };
+        assert.equal(count.n, totalIncidents);
+        const leaked = checkDb
+          .prepare("SELECT COUNT(*) AS n FROM incidents WHERE incident LIKE '%batch-secret-%'")
+          .get() as { n: number };
+        assert.equal(leaked.n, 0, 'zero raw secrets may remain across all 255 incidents');
+      } finally {
+        checkDb.close();
+      }
+
+      // Spot-check first batch (#1), middle batch (#135), and final batch (#255)
+      for (const idx of [1, 100, 101, 135, 200, 201, 255]) {
+        const id = `inc-batch-${String(idx).padStart(4, '0')}`;
+        const inc = migrated.getIncident(id)!;
+        assert.equal(inc.triggerReason, 'Crash DB_PASSWORD=[REDACTED]', `incident ${id} triggerReason must be redacted`);
+        assert.equal(
+          inc.plannedRemediations[0]!.rationale,
+          'Secret API_TOKEN=[REDACTED]',
+          `incident ${id} rationale must be redacted`,
+        );
+        assert.equal(
+          inc.plannedRemediations[0]!.result,
+          'Skipped: DB_PASSWORD=[REDACTED]',
+          `incident ${id} result must be redacted`,
+        );
+      }
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    rmSync(batchDir, { recursive: true, force: true });
+  }
+});

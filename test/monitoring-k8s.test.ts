@@ -4353,3 +4353,66 @@ test('Round 8 / Fable P2-4: scan() sweeps expired awaiting_approval incidents to
 
   await platform.stop();
 });
+
+test('Round 9 / Astra R8 P1-2: verifyWorkloadHealth returns resourceUid and clusterUid and fails closed when expectedUid is set but workload uid is missing', async () => {
+  const state = createBadImageRolloutState();
+  state.kubeSystemUid = 'uid-verify-meta-1';
+  state.deployment.metadata.uid = 'dep-uid-meta-1';
+  state.deployment.metadata.generation = 2;
+  state.deployment.spec.replicas = 1;
+  state.deployment.status = {
+    observedGeneration: 2,
+    replicas: 1,
+    updatedReplicas: 1,
+    readyReplicas: 1,
+    availableReplicas: 1,
+    unavailableReplicas: 0,
+  };
+  state.replicaSets[0]!.metadata.ownerReferences = [
+    { kind: 'Deployment', name: 'checkout', uid: 'dep-uid-meta-1', controller: true },
+  ];
+  state.pods = [
+    {
+      metadata: {
+        name: 'checkout-def222-p1',
+        namespace: 'prod',
+        uid: 'pod-1',
+        labels: { app: 'checkout' },
+        ownerReferences: [{ kind: 'ReplicaSet', name: 'checkout-def222', uid: 'rs-2', controller: true }],
+      },
+      spec: { nodeName: 'worker-1', containers: [{ name: 'app', image: 'checkout:v1.5.0' }] },
+      status: {
+        phase: 'Running',
+        containerStatuses: [{ name: 'app', image: 'checkout:v1.5.0', ready: true, restartCount: 0, state: { running: {} } }],
+      },
+    },
+  ];
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig-verify-meta.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  const healthy = await client.verifyWorkloadHealth('prod', 'checkout', 'Deployment', {
+    timeoutMs: 200,
+    pollIntervalMs: 20,
+    expectedUid: 'dep-uid-meta-1',
+    expectedGeneration: 2,
+  });
+  assert.equal(healthy.healthy, true);
+  assert.equal(healthy.resourceUid, 'dep-uid-meta-1');
+  assert.equal(healthy.clusterUid, 'uid-verify-meta-1');
+
+  // Missing metadata.uid with expectedUid MUST fail closed!
+  state.deployment.metadata.uid = '';
+  const missingUid = await client.verifyWorkloadHealth('prod', 'checkout', 'Deployment', {
+    timeoutMs: 200,
+    pollIntervalMs: 20,
+    expectedUid: 'dep-uid-meta-1',
+    expectedGeneration: 2,
+  });
+  assert.equal(missingUid.healthy, false, 'missing metadata.uid must fail closed when expectedUid is provided');
+  assert.ok(missingUid.failingReasons.some((r) => r.includes('workload UID unreadable')));
+});

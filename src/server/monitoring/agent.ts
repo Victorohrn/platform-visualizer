@@ -894,6 +894,7 @@ function buildExecutionPlan(
       resourceKind: k8sTarget.workloadKind,
       resourceName: k8sTarget.name,
       resourceUid: workload.uid,
+      targetEntityId: k8sTarget.entity.id,
       ...(k8sTarget.routedFrom ? { sourceEntityId: k8sTarget.routedFrom.id } : {}),
       ...(workload.generation !== undefined ? { expectedGeneration: workload.generation } : {}),
       expectedResourceVersion: workload.resourceVersion,
@@ -930,6 +931,7 @@ function buildExecutionPlan(
     resourceKind: 'Node',
     resourceName: k8sTarget.nodeName,
     resourceUid: node.uid,
+    targetEntityId: k8sTarget.entity.id,
     expectedResourceVersion: node.resourceVersion,
     restoredImages: [],
     diffSummary: [],
@@ -3254,6 +3256,82 @@ async function executePlannedRemediation(
   }
 }
 
+function latestEntityObservationMs(
+  entity: Entity | undefined,
+  connectors: readonly StoredConnector[],
+): number {
+  if (!entity) return Number.NaN;
+  const byId = new Map(connectors.map((c) => [c.id, c]));
+  let latestMs = Number.NaN;
+  for (const sourceId of entity.sources) {
+    const ts = byId.get(sourceId)?.lastSuccessAt;
+    if (!ts) continue;
+    const parsedMs = Date.parse(ts);
+    if (Number.isFinite(parsedMs) && (!Number.isFinite(latestMs) || parsedMs > latestMs)) {
+      latestMs = parsedMs;
+    }
+  }
+  return latestMs;
+}
+
+function getExecutedPlanContradiction(
+  incident: Incident,
+  executedPlan: ExecutionPlan | undefined,
+  liveTopology: Topology,
+  liveEntity: Entity | undefined,
+  latestObsMs: number,
+  baselineObsMs: number,
+): string | undefined {
+  if (!liveEntity) {
+    return `Entity ${incident.entityId} is no longer present in live topology after post-remediation verification.`;
+  }
+  if (
+    (liveEntity.status === 'down' || liveEntity.status === 'unknown') &&
+    Number.isFinite(latestObsMs) &&
+    latestObsMs > baselineObsMs
+  ) {
+    return `Newer connector observation reported ${incident.entityName} as ${liveEntity.status} after verification completed.`;
+  }
+  if (executedPlan?.sourceEntityId) {
+    const sourceEntity = liveTopology.entities.find((e) => e.id === executedPlan.sourceEntityId);
+    if (!sourceEntity) {
+      return `Originating routing entity ${executedPlan.sourceEntityId} was removed after remediation verification.`;
+    }
+    const resolvedNow = resolveK8sTarget(sourceEntity, liveTopology);
+    const routingMatches =
+      executedPlan.resourceKind === 'Node'
+        ? Boolean(
+            resolvedNow &&
+              resolvedNow.targetKind === 'node' &&
+              resolvedNow.nodeName === executedPlan.resourceName &&
+              (!executedPlan.targetEntityId || resolvedNow.entity.id === executedPlan.targetEntityId),
+          )
+        : Boolean(
+            resolvedNow &&
+              resolvedNow.targetKind === 'workload' &&
+              resolvedNow.namespace === executedPlan.namespace &&
+              resolvedNow.workloadKind === executedPlan.resourceKind &&
+              resolvedNow.name === executedPlan.resourceName &&
+              (!executedPlan.targetEntityId || resolvedNow.entity.id === executedPlan.targetEntityId),
+          );
+    if (!routingMatches) {
+      return `Routing for ${sourceEntity.kind} ${sourceEntity.name} drifted away from ${executedPlan.namespace ? `${executedPlan.namespace}/` : ''}${executedPlan.resourceName} after verification.`;
+    }
+  }
+  return undefined;
+}
+
+function applyContradictionToRca(incident: Incident, contradictionDetail: string): void {
+  if (!incident.rca) return;
+  const cleaned = incident.rca.summary
+    .replace(/\s*Service health was verified restored\.?/gi, '')
+    .trim();
+  incident.rca.summary = redactText(
+    `${cleaned ? `${cleaned} ` : ''}Recovery contradicted: ${contradictionDetail}`,
+  );
+  incident.rca.impact.durationSeconds = undefined;
+}
+
 async function maybeAttachRca(
   incident: Incident,
   playbook: Playbook,
@@ -4029,6 +4107,15 @@ async function executeRemediationsAndConclude(
   }
 
   let verifiedUnhealthy = false;
+  let verificationCompletedAtMs = deps.now().getTime();
+  let obsAtVerificationMs = Number.NaN;
+  const captureVerificationBaseline = (): void => {
+    verificationCompletedAtMs = deps.now().getTime();
+    const snapTopology = deps.topology();
+    const snapConnectors = deps.connectors();
+    const snapEntity = snapTopology.entities.find((e) => e.id === incident.entityId);
+    obsAtVerificationMs = latestEntityObservationMs(snapEntity, snapConnectors);
+  };
   const verifyStep = playbook.steps.find((s) => s.action === 'k8s_verify_health');
   if (anyExecuted && executedWorkloadPlan && executedWorkloadPlan.resourceKind !== 'Node' && executedWorkloadPlan.namespace) {
     transitionIncident(incident, 'verifying', deps.now().toISOString());
@@ -4085,10 +4172,7 @@ async function executeRemediationsAndConclude(
     } else {
       verifiedUnhealthy = true;
     }
-
-    if (incident.connectorId && deps.triggerSync) {
-      deps.triggerSync(incident.connectorId);
-    }
+    captureVerificationBaseline();
   } else if (anyExecuted && executedNodePlan && executedNodeAction) {
     let nodeVerifiedRestored = false;
     const readK8s = await getK8sClient(incident, state, deps, k8sCache, executedNodePlan.connectorId, 'read');
@@ -4111,19 +4195,17 @@ async function executeRemediationsAndConclude(
       incident.restored = false;
       verifiedUnhealthy = true;
     }
-    if (incident.connectorId && deps.triggerSync) {
-      deps.triggerSync(incident.connectorId);
-    }
+    captureVerificationBaseline();
+  } else {
+    captureVerificationBaseline();
   }
 
-  const finalNow = deps.now().toISOString();
-  const liveEntity = deps.topology().entities.find((e) => e.id === incident.entityId);
-  const entityAlreadyUp = liveEntity?.status === 'up';
   const workloadAlreadyHealthy = Boolean(
     state.workloadInspection && isWorkloadCurrentlyHealthy(state.workloadInspection),
   );
 
   if (anyUncertain || verifiedUnhealthy) {
+    const finalNow = deps.now().toISOString();
     transitionIncident(incident, 'remediated_unverified', finalNow);
     appendTimeline(incident, finalNow, {
       phase: 'resolution',
@@ -4137,36 +4219,120 @@ async function executeRemediationsAndConclude(
             ? `Node ${incident.entityName} was uncordoned, but post-uncordon verification did not confirm Ready=True and unschedulable=false; operator verification is required.`
             : `${incident.entityName} did not reach healthy rollout completion; operator verification required.`,
     });
+    await maybeAttachRca(incident, playbook, state, deps);
+    persistIncident(incident, deps);
   } else if (anyFailed) {
+    const finalNow = deps.now().toISOString();
     transitionIncident(incident, 'failed', finalNow);
-  } else if (incident.restored || entityAlreadyUp || workloadAlreadyHealthy) {
-    transitionIncident(incident, 'resolved', finalNow);
-    appendTimeline(incident, finalNow, {
-      phase: 'resolution',
-      status: incident.restored ? 'ok' : 'info',
-      title: incident.restored
-        ? 'Incident resolved and service restored'
-        : 'Entity healthy; investigation completed',
-      detail: incident.restored
-        ? `${incident.entityName} passed post-remediation health verification.`
-        : `Completed playbook "${playbook.name}".`,
-    });
+    await maybeAttachRca(incident, playbook, state, deps);
+    persistIncident(incident, deps);
   } else {
-    // Outage is STILL ongoing (diagnostic-only, dry-run, mass-outage-suppressed, or no safe remediation):
-    // mark as active 'investigated' (NEVER 'resolved'!).
-    incident.restored = false;
-    incident.resolvedAt = undefined;
-    transitionIncident(incident, 'investigated', finalNow);
-    appendTimeline(incident, finalNow, {
-      phase: 'resolution',
-      status: 'info',
-      title: 'Investigation completed (outage ongoing)',
-      detail: `Completed playbook "${playbook.name}" without restoring ${incident.entityName}; incident remains active until recovered or manually resolved.`,
-    });
+    await maybeAttachRca(incident, playbook, state, deps);
+
+    // Final synchronous recheck with ZERO await between recheck and persistIncident.
+    const finalNow = deps.now().toISOString();
+    const liveTopology = deps.topology();
+    const liveConnectors = deps.connectors();
+    const liveEntity = liveTopology.entities.find((e) => e.id === incident.entityId);
+    const latestObsMs = latestEntityObservationMs(liveEntity, liveConnectors);
+    const baselineObsMs = Math.max(
+      verificationCompletedAtMs,
+      Number.isFinite(obsAtVerificationMs) ? obsAtVerificationMs : 0,
+    );
+
+    if (anyExecuted) {
+      const executedPlan = executedWorkloadPlan ?? executedNodePlan;
+      const contradictionDetail = getExecutedPlanContradiction(
+        incident,
+        executedPlan,
+        liveTopology,
+        liveEntity,
+        latestObsMs,
+        baselineObsMs,
+      );
+      if (contradictionDetail) {
+        incident.restored = false;
+        incident.recoveredAt = undefined;
+        incident.resolvedAt = undefined;
+        transitionIncident(incident, 'remediated_unverified', finalNow);
+        appendTimeline(incident, finalNow, {
+          phase: 'resolution',
+          status: 'warning',
+          title: 'Recovery contradicted by newer topology evidence',
+          detail: contradictionDetail,
+        });
+        applyContradictionToRca(incident, contradictionDetail);
+      } else if (incident.restored || liveEntity?.status === 'up' || workloadAlreadyHealthy) {
+        transitionIncident(incident, 'resolved', finalNow);
+        appendTimeline(incident, finalNow, {
+          phase: 'resolution',
+          status: incident.restored ? 'ok' : 'info',
+          title: incident.restored
+            ? 'Incident resolved and service restored'
+            : 'Entity healthy; investigation completed',
+          detail: incident.restored
+            ? `${incident.entityName} passed post-remediation health verification.`
+            : `Completed playbook "${playbook.name}".`,
+        });
+      } else {
+        incident.restored = false;
+        incident.resolvedAt = undefined;
+        transitionIncident(incident, 'investigated', finalNow);
+        appendTimeline(incident, finalNow, {
+          phase: 'resolution',
+          status: 'info',
+          title: 'Investigation completed (outage ongoing)',
+          detail: `Completed playbook "${playbook.name}" without restoring ${incident.entityName}; incident remains active until recovered or manually resolved.`,
+        });
+      }
+    } else {
+      const liveEntityUp = liveEntity?.status === 'up';
+      const newerOutageEvidence =
+        !liveEntity ||
+        ((liveEntity.status === 'down' || liveEntity.status === 'unknown') &&
+          Number.isFinite(latestObsMs) &&
+          latestObsMs > baselineObsMs);
+      if (!newerOutageEvidence && (liveEntityUp || workloadAlreadyHealthy)) {
+        transitionIncident(incident, 'resolved', finalNow);
+        appendTimeline(incident, finalNow, {
+          phase: 'resolution',
+          status: 'info',
+          title: 'Entity healthy; investigation completed',
+          detail: `Completed playbook "${playbook.name}".`,
+        });
+      } else {
+        // Outage is STILL ongoing (diagnostic-only, dry-run, mass-outage-suppressed, newer outage evidence, or no safe remediation):
+        // mark as active 'investigated' (NEVER 'resolved'!).
+        incident.restored = false;
+        incident.recoveredAt = undefined;
+        incident.resolvedAt = undefined;
+        if (newerOutageEvidence) {
+          applyContradictionToRca(
+            incident,
+            liveEntity
+              ? `Newer connector observation reported ${incident.entityName} as ${liveEntity.status} during investigation.`
+              : `Entity ${incident.entityId} is no longer present in live topology.`,
+          );
+        }
+        transitionIncident(incident, 'investigated', finalNow);
+        appendTimeline(incident, finalNow, {
+          phase: 'resolution',
+          status: newerOutageEvidence ? 'warning' : 'info',
+          title: newerOutageEvidence
+            ? 'Recovery contradicted by newer topology evidence'
+            : 'Investigation completed (outage ongoing)',
+          detail: newerOutageEvidence
+            ? `Newer topology evidence reported ${incident.entityName} unhealthy during investigation; incident remains active.`
+            : `Completed playbook "${playbook.name}" without restoring ${incident.entityName}; incident remains active until recovered or manually resolved.`,
+        });
+      }
+    }
+    persistIncident(incident, deps);
   }
 
-  await maybeAttachRca(incident, playbook, state, deps);
-  persistIncident(incident, deps);
+  if (anyExecuted && incident.connectorId && deps.triggerSync) {
+    deps.triggerSync(incident.connectorId);
+  }
   return incident;
 }
 
