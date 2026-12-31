@@ -6,9 +6,12 @@ import { isEnterpriseMode } from './crypto.ts';
 const METADATA_BLOCKLIST = new BlockList();
 METADATA_BLOCKLIST.addSubnet('169.254.0.0', 16, 'ipv4');
 METADATA_BLOCKLIST.addAddress('100.100.100.200', 'ipv4');
+METADATA_BLOCKLIST.addAddress('168.63.129.16', 'ipv4');
+METADATA_BLOCKLIST.addAddress('192.0.0.192', 'ipv4');
 METADATA_BLOCKLIST.addSubnet('0.0.0.0', 8, 'ipv4');
 METADATA_BLOCKLIST.addSubnet('fe80::', 10, 'ipv6');
 METADATA_BLOCKLIST.addAddress('fd00:ec2::254', 'ipv6');
+METADATA_BLOCKLIST.addAddress('fd20:ce::254', 'ipv6');
 METADATA_BLOCKLIST.addAddress('::', 'ipv6');
 
 const LOOPBACK_BLOCKLIST = new BlockList();

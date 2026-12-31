@@ -8,18 +8,19 @@ import type {
   PlatformDetection,
 } from '../shared/advisor.ts';
 import type { ConnectorInfo, ConnectorSuggestion, ConnectorTypeInfo, Topology } from '../shared/model.ts';
-import type {
-  ApproveRemediationInput,
-  AuditEvent,
-  EntityChange,
-  Incident,
-  MonitoringConfig,
-  MonitoringConfigInput,
-  MonitoringRole,
-  Playbook,
-  PlaybookInput,
-  ScanResponse,
-  TriggerTroubleshootingInput,
+import {
+  hasMonitoringRole,
+  type ApproveRemediationInput,
+  type AuditEvent,
+  type EntityChange,
+  type Incident,
+  type MonitoringConfig,
+  type MonitoringConfigInput,
+  type MonitoringRole,
+  type Playbook,
+  type PlaybookInput,
+  type ScanResponse,
+  type TriggerTroubleshootingInput,
 } from '../shared/monitoring.ts';
 
 export class ApiError extends Error {
@@ -67,6 +68,35 @@ export interface MonitoringActor {
   role: MonitoringRole;
   roles?: readonly MonitoringRole[];
   authMode: 'loopback' | 'password' | 'proxy' | 'token' | 'system';
+}
+
+export function monitoringActorHasRole(actor: MonitoringActor | undefined, required: MonitoringRole): boolean {
+  if (!actor) return false;
+  if (actor.roles && actor.roles.length > 0) {
+    return actor.roles.some((role) => hasMonitoringRole(role, required));
+  }
+  return hasMonitoringRole(actor.role, required);
+}
+
+export async function loadMonitoringSupportingData(
+  client: Pick<typeof api.monitoring, 'getActor' | 'getPlaybooks' | 'getConfig' | 'getChanges' | 'listAudit'> = api.monitoring,
+): Promise<{
+  actor: MonitoringActor;
+  playbooks: Playbook[];
+  config: MonitoringConfig;
+  changes: EntityChange[];
+  auditEvents: AuditEvent[];
+  canReadAudit: boolean;
+}> {
+  const actor = await client.getActor();
+  const canReadAudit = monitoringActorHasRole(actor, 'auditor');
+  const [playbooks, config, changes, auditEvents] = await Promise.all([
+    client.getPlaybooks(),
+    client.getConfig(),
+    client.getChanges({ limit: 100 }),
+    canReadAudit ? client.listAudit(100) : Promise.resolve<AuditEvent[]>([]),
+  ]);
+  return { actor, playbooks, config, changes, auditEvents, canReadAudit };
 }
 
 export const api = {

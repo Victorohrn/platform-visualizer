@@ -7,6 +7,7 @@ import {
   assertSafeHostname,
   createSafeLookup,
   isInsecureTlsAllowed,
+  isLocalHostAccessAllowed,
 } from './egress.ts';
 import { redactText } from './monitoring/redact.ts';
 import { parseJson } from './parse.ts';
@@ -18,6 +19,8 @@ export interface RequestOptions {
   signal?: AbortSignal;
   socketPath?: string;
   maxBytes?: number;
+  allowLoopback?: boolean;
+  allowPlainHttp?: boolean;
   tls?: { ca?: string; cert?: string; key?: string; insecure?: boolean };
 }
 
@@ -42,7 +45,14 @@ const DEFAULT_MAX_CHILD_OUTPUT_BYTES = 10 * 1024 * 1024;
 /** `fetch` cannot use unix sockets or per-request certificates, and connectors need both. */
 export async function request(url: string | URL, options: RequestOptions = {}): Promise<Reply> {
   const target = new URL(url);
-  assertSafeEgressUrl(target, { socketPath: options.socketPath });
+  const enterprise = isEnterpriseMode();
+  const allowLoopback = enterprise ? false : options.allowLoopback;
+  const allowPlainHttp = enterprise ? false : options.allowPlainHttp;
+  assertSafeEgressUrl(target, {
+    socketPath: options.socketPath,
+    allowLoopback,
+    allowPlainHttp,
+  });
   if (options.tls?.insecure && !isInsecureTlsAllowed()) {
     throw new Error(
       `Insecure TLS (disabled certificate verification) for "${target.host}" is blocked by default. Supply a CA certificate or set PV_ALLOW_INSECURE_TLS=true only in non-enterprise environments.`,
@@ -65,7 +75,7 @@ export async function request(url: string | URL, options: RequestOptions = {}): 
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   const where = `${target.host || options.socketPath}${target.pathname}`;
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
-  const safeLookup = options.socketPath ? undefined : createSafeLookup();
+  const safeLookup = options.socketPath ? undefined : createSafeLookup({ allowLoopback });
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -169,14 +179,19 @@ const SAFE_CHILD_ENV_ALLOWLIST = [
   'http_proxy',
   'https_proxy',
   'no_proxy',
-  'SSH_AUTH_SOCK',
-  'KUBECONFIG',
 ];
+
+const LOCAL_HOST_CHILD_ENV_ALLOWLIST = ['SSH_AUTH_SOCK', 'KUBECONFIG'];
 
 function buildChildEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
   const base: NodeJS.ProcessEnv = {};
   for (const key of SAFE_CHILD_ENV_ALLOWLIST) {
     if (process.env[key] !== undefined) base[key] = process.env[key];
+  }
+  if (isLocalHostAccessAllowed()) {
+    for (const key of LOCAL_HOST_CHILD_ENV_ALLOWLIST) {
+      if (process.env[key] !== undefined) base[key] = process.env[key];
+    }
   }
   return extra ? { ...base, ...extra } : base;
 }

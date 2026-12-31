@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import * as http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, describe, test } from 'node:test';
-import { assertSafeAiUrl } from '../src/server/ai.ts';
+import { assertSafeAiUrl, resolveAiKey } from '../src/server/ai.ts';
 import { createApp } from '../src/server/app.ts';
 import { parseAuthConfig } from '../src/server/auth.ts';
 import { aws } from '../src/server/connectors/aws.ts';
@@ -14,13 +15,16 @@ import { docker } from '../src/server/connectors/docker.ts';
 import { gcp } from '../src/server/connectors/gcp.ts';
 import { loadConnectors } from '../src/server/connectors/index.ts';
 import { push } from '../src/server/connectors/inventory.ts';
+import { kubernetes } from '../src/server/connectors/kubernetes.ts';
 import { linux } from '../src/server/connectors/linux.ts';
 import { unifi } from '../src/server/connectors/unifi.ts';
 import {
   assertStartupCryptoPolicy,
   decryptSecret,
   encryptSecret,
+  hashPushToken,
   isEncryptedSecret,
+  isEnterpriseMode,
   isHashedPushToken,
   parseAes256Key,
 } from '../src/server/crypto.ts';
@@ -32,6 +36,7 @@ import { resolveSources } from '../src/server/resolve.ts';
 import { Store } from '../src/server/store.ts';
 import { BUILTIN_PLAYBOOKS, isNamespaceAllowed } from '../src/shared/monitoring.ts';
 import { wildcardMatches } from '../src/shared/wildcard.ts';
+import { loadMonitoringSupportingData } from '../src/web/api.ts';
 
 const rootTmp = mkdtempSync(join(tmpdir(), 'pv-ent-sec-'));
 after(() => rmSync(rootTmp, { recursive: true, force: true }));
@@ -460,13 +465,35 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
         assert.equal(healthRes.headers.get('x-frame-options'), 'DENY');
         assert.match(healthRes.headers.get('strict-transport-security') ?? '', /max-age=31536000/);
 
-        // 2. Auth brute-force rate limiting triggers 429 after 3 failures and audits failures
+        // 2. Auth brute-force rate limiting triggers 429 after 3 failures even if X-Forwarded-For rotates
+        const rateApp = createApp(platform, {
+          auth: { mode: 'proxy', userHeader: 'x-user', sharedSecret: PROXY_SECRET },
+          authRateLimit: { maxFailures: 3, windowMs: 60_000 },
+        });
         for (let i = 0; i < 3; i++) {
-          const failRes = await req('/api/topology', 'GET', { 'x-user': 'alice', 'x-auth-proxy-secret': 'wrong', 'x-forwarded-for': '10.1.2.3' });
+          const failRes = await rateApp.request('https://viz.corp.example/api/topology', {
+            method: 'GET',
+            headers: {
+              host: 'viz.corp.example',
+              'x-forwarded-proto': 'https',
+              'x-user': 'alice',
+              'x-auth-proxy-secret': 'wrong',
+              'x-forwarded-for': `10.1.2.${i + 1}`,
+            },
+          });
           assert.equal(failRes.status, 401);
           assert.equal(failRes.headers.get('cache-control'), 'no-store');
         }
-        const lockedRes = await req('/api/topology', 'GET', { 'x-user': 'alice', 'x-auth-proxy-secret': 'wrong', 'x-forwarded-for': '10.1.2.3' });
+        const lockedRes = await rateApp.request('https://viz.corp.example/api/topology', {
+          method: 'GET',
+          headers: {
+            host: 'viz.corp.example',
+            'x-forwarded-proto': 'https',
+            'x-user': 'alice',
+            'x-auth-proxy-secret': 'wrong',
+            'x-forwarded-for': '10.1.2.99',
+          },
+        });
         assert.equal(lockedRes.status, 429);
         assert.ok(Number(lockedRes.headers.get('retry-after')) >= 1);
 
@@ -603,7 +630,10 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
       category: 'Servers and containers',
       summary: '',
       access: '',
-      fields: [{ key: 'kubeconfig', label: 'Kubeconfig', type: 'secret' }],
+      fields: [
+        { key: 'kubeconfig', label: 'Kubeconfig', type: 'secret' },
+        { key: 'remediationKubeconfig', label: 'Remediation kubeconfig', type: 'secret' },
+      ],
       async collect() {
         return { entities: [], links: [] };
       },
@@ -827,5 +857,722 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
 
     await platform.stop();
     store.close();
+  });
+
+  test('signed audit checkpoint detects head-truncation+anchor-rewrite, tail deletion, full wipe, NULL hash injection, and denial tampering, while supporting AUDIT_HMAC_KEY_PREVIOUS rotation', () => {
+    const dir = mkdtempSync(join(rootTmp, 'audit-checkpoint-'));
+    const hmac1 = Buffer.from(HMAC_KEY);
+    const hmac2 = Buffer.from('rotated-audit-hmac-secret-key-at-least-32-bytes-99999');
+
+    const store1 = new Store(dir, { auditHmacKeys: { primary: hmac1 } });
+    for (let i = 0; i < 4; i++) {
+      store1.appendAuditEvent({
+        id: `ckpt-${i}`,
+        timestamp: `2026-12-30T00:0${i}:00.000Z`,
+        actor: 'alice',
+        role: 'admin',
+        action: 'connector.update',
+        targetType: 'connector',
+        targetId: `c-${i}`,
+        outcome: 'succeeded',
+        detail: `update ${i}`,
+      });
+    }
+    store1.appendAuditEvent({
+      id: 'den-1',
+      timestamp: '2026-12-30T00:10:00.000Z',
+      actor: 'unauthenticated',
+      role: 'none',
+      clientIp: '198.51.100.1',
+      action: 'auth.proxy.secret_failed',
+      targetType: 'http',
+      targetId: '/api/topology',
+      outcome: 'denied',
+      detail: 'bad secret',
+    });
+    assert.equal(store1.auditIntegrityStatus().valid, true);
+    assert.equal(store1.auditIntegrityStatus().denialsValid, true);
+    store1.close();
+
+    // Rotate AUDIT_HMAC_KEY using AUDIT_HMAC_KEY_PREVIOUS: old rows verify + new row signs with hmac2
+    const rotatedStore = new Store(dir, { auditHmacKeys: { primary: hmac2, previous: hmac1 } });
+    assert.equal(rotatedStore.auditIntegrityStatus().valid, true);
+    assert.equal(rotatedStore.auditIntegrityStatus().denialsValid, true);
+    rotatedStore.appendAuditEvent({
+      id: 'ckpt-4',
+      timestamp: '2026-12-30T00:11:00.000Z',
+      actor: 'alice',
+      role: 'admin',
+      action: 'connector.update',
+      targetType: 'connector',
+      targetId: 'c-4',
+      outcome: 'succeeded',
+      detail: 'post-rotation update',
+    });
+    assert.equal(rotatedStore.auditIntegrityStatus().valid, true);
+    assert.equal(rotatedStore.auditIntegrityStatus().denialsValid, true);
+
+    const rawDb = new DatabaseSync(join(dir, 'platform-visualizer.db'));
+    try {
+      const backupAudit = rawDb.prepare('SELECT * FROM audit_log ORDER BY seq ASC').all() as Record<string, unknown>[];
+      const backupMeta = rawDb.prepare('SELECT * FROM audit_meta').all() as Record<string, unknown>[];
+
+      // Attack 1: Head deletion + forging unauthenticated chain_anchor
+      const row1Hash = String(backupAudit[1]!.entry_hash);
+      rawDb.prepare("DELETE FROM audit_log WHERE id IN ('ckpt-0', 'ckpt-1')").run();
+      rawDb.prepare("UPDATE audit_meta SET value = ? WHERE key = 'chain_anchor'").run(row1Hash);
+      assert.equal(rotatedStore.verifyAuditLogChain().valid, false);
+      assert.equal(rotatedStore.verifyAuditLogChain().brokenAtId, 'checkpoint');
+
+      // Restore helper
+      const restore = () => {
+        rawDb.exec('DELETE FROM audit_log; DELETE FROM audit_meta;');
+        const insAudit = rawDb.prepare(
+          'INSERT INTO audit_log (seq, id, timestamp, actor, role, auth_mode, client_ip, request_id, user_agent, action, target_type, target_id, outcome, detail, metadata, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        );
+        for (const r of backupAudit) {
+          insAudit.run(
+            r.seq as number,
+            r.id as string,
+            r.timestamp as string,
+            r.actor as string,
+            r.role as string,
+            r.auth_mode as string | null,
+            r.client_ip as string | null,
+            r.request_id as string | null,
+            r.user_agent as string | null,
+            r.action as string,
+            r.target_type as string,
+            r.target_id as string,
+            r.outcome as string,
+            r.detail as string,
+            r.metadata as string | null,
+            r.prev_hash as string | null,
+            r.entry_hash as string | null,
+          );
+        }
+        const insMeta = rawDb.prepare('INSERT INTO audit_meta (key, value) VALUES (?, ?)');
+        for (const m of backupMeta) {
+          insMeta.run(m.key as string, m.value as string);
+        }
+      };
+
+      // Attack 2: Tail truncation
+      restore();
+      rawDb.prepare("DELETE FROM audit_log WHERE id = 'ckpt-4'").run();
+      assert.equal(rotatedStore.verifyAuditLogChain().valid, false);
+
+      // Attack 3: Full table wipe
+      restore();
+      rawDb.exec('DELETE FROM audit_log');
+      assert.equal(rotatedStore.verifyAuditLogChain().valid, false);
+
+      // Attack 4: NULL entry_hash forged row
+      restore();
+      rawDb.prepare("UPDATE audit_log SET entry_hash = NULL, detail = 'forged' WHERE id = 'ckpt-0'").run();
+      assert.equal(rotatedStore.verifyAuditLogChain().valid, false);
+      assert.equal(rotatedStore.verifyAuditLogChain().brokenAtId, 'ckpt-0');
+
+      // Attack 5: Denial row deletion
+      restore();
+      assert.equal(rotatedStore.auditIntegrityStatus().denialsValid, true);
+      rawDb.exec('DELETE FROM audit_denials');
+      assert.equal(rotatedStore.auditIntegrityStatus().denialsValid, false);
+    } finally {
+      rawDb.close();
+    }
+    rotatedStore.close();
+  });
+
+  test('startup reconcileSecretsForPolicy migrates legacy plaintext secrets and push tokens and fails closed under managed_only', async () => {
+    const dir = mkdtempSync(join(rootTmp, 'reconcile-'));
+    // Legacy unencrypted DB
+    const legacyStore = new Store(dir);
+    legacyStore.registerSecretKeys('dummy', new Set(['token']));
+    legacyStore.registerSecretKeys('push', new Set(['token']));
+    const dummyId = legacyStore.create({
+      type: 'dummy',
+      name: 'Legacy Dummy',
+      enabled: true,
+      intervalMinutes: 15,
+      config: { url: 'https://api.example.com', token: 'legacy-plaintext-secret-xyz' },
+    });
+    const pushId = legacyStore.create({
+      type: 'push',
+      name: 'Legacy Push',
+      enabled: true,
+      intervalMinutes: 15,
+      config: { token: 'legacy-plaintext-push-token-0123456789' },
+    });
+    legacyStore.saveAdvisorConfig({
+      provider: 'openai',
+      model: 'gpt-4.1',
+      baseUrl: 'https://api.openai.com/v1',
+      deployment: '',
+      apiVersion: '',
+      apiKey: 'sk-legacy-plaintext-ai-key',
+    });
+    legacyStore.close();
+
+    // Under managed_only, legacy inline secrets MUST fail closed
+    await withEnv({ PV_REQUIRE_MANAGED_SECRETS: 'true', PV_ENCRYPTION_KEY: undefined }, () => {
+      const strictStore = new Store(dir);
+      strictStore.registerSecretKeys('dummy', new Set(['token']));
+      strictStore.registerSecretKeys('push', new Set(['token']));
+      assert.throws(() => strictStore.reconcileSecretsForPolicy(hashPushToken), /PV_REQUIRE_MANAGED_SECRETS=true/);
+      strictStore.close();
+    });
+
+    // Under encrypted_required with PV_ENCRYPTION_KEY, reconciliation upgrades all legacy secrets cleanly
+    await withEnv({ PV_ENTERPRISE_MODE: 'true', PV_ENCRYPTION_KEY: KEY_1_HEX, AUDIT_HMAC_KEY: HMAC_KEY }, () => {
+      const entStore = new Store(dir);
+      entStore.registerSecretKeys('dummy', new Set(['token']));
+      entStore.registerSecretKeys('push', new Set(['token']));
+      const res = entStore.reconcileSecretsForPolicy(hashPushToken);
+      assert.equal(res.connectorsEncrypted, 1);
+      assert.equal(res.pushTokensHashed, 1);
+      assert.equal(res.advisorEncrypted, true);
+
+      const rawDb = new DatabaseSync(join(dir, 'platform-visualizer.db'));
+      try {
+        const dRow = rawDb.prepare('SELECT config FROM connectors WHERE id = ?').get(dummyId) as { config: string };
+        const pRow = rawDb.prepare('SELECT config FROM connectors WHERE id = ?').get(pushId) as { config: string };
+        const aRow = rawDb.prepare('SELECT config FROM advisor_config WHERE id = 1').get() as { config: string };
+        assert.ok(isEncryptedSecret(JSON.parse(dRow.config).token));
+        assert.ok(isHashedPushToken(JSON.parse(pRow.config).token));
+        assert.ok(isEncryptedSecret(JSON.parse(aRow.config).apiKey));
+      } finally {
+        rawDb.close();
+      }
+      assert.equal(entStore.get(dummyId)!.config.token, 'legacy-plaintext-secret-xyz');
+      entStore.close();
+    });
+  });
+
+  test('env:PV_ENCRYPTION_KEY is blocked, PV_ALLOWED_ENV_REFS binds targets, strict PV_ENTERPRISE_MODE rejects invalid booleans, and expanded metadata blocklist works', async () => {
+    assert.throws(() => isEnterpriseMode({ PV_ENTERPRISE_MODE: '1' }), /invalid/i);
+    assert.throws(() => isEnterpriseMode({ PV_ENTERPRISE_MODE: 'yes' }), /invalid/i);
+    assert.equal(isEnterpriseMode({ PV_ENTERPRISE_MODE: 'true' }), true);
+    assert.equal(isEnterpriseMode({ PV_ENTERPRISE_MODE: 'false' }), false);
+
+    assert.match(checkDisallowedIp('168.63.129.16') ?? '', /blocked/i);
+    assert.match(checkDisallowedIp('192.0.0.192') ?? '', /blocked/i);
+    assert.match(checkDisallowedIp('fd20:ce::254') ?? '', /blocked/i);
+
+    const dir = mkdtempSync(join(rootTmp, 'env-ref-'));
+    const store = new Store(dir, { encryptionKeys: { primary: parseAes256Key(KEY_1_HEX, 'test') } });
+    const platform = new Platform(store, new Map([[dummyConnector.type, dummyConnector]]));
+
+    await withEnv(
+      {
+        PV_ENTERPRISE_MODE: 'true',
+        PV_ENCRYPTION_KEY: KEY_1_HEX,
+        AUDIT_HMAC_KEY: HMAC_KEY,
+        PV_SECRET_GOOD: 'super-secret-value',
+      },
+      () => {
+        // Exfiltrating master encryption key via connector or AI MUST fail
+        assert.throws(
+          () =>
+            platform.create({
+              type: 'dummy',
+              name: 'Evil',
+              enabled: false,
+              intervalMinutes: 15,
+              config: { url: 'https://attacker.example', apiToken: 'env:PV_ENCRYPTION_KEY' },
+            }),
+          /reserved/i,
+        );
+        assert.throws(
+          () =>
+            resolveAiKey({
+              provider: 'openai',
+              model: 'gpt-4.1',
+              baseUrl: 'https://api.openai.com/v1',
+              deployment: '',
+              apiVersion: '',
+              apiKey: 'env:PV_ENCRYPTION_KEY',
+            }),
+          /reserved/i,
+        );
+        // Allowed PV_SECRET_* succeeds in enterprise mode
+        const ok = platform.create({
+          type: 'dummy',
+          name: 'Good',
+          enabled: false,
+          intervalMinutes: 15,
+          config: { url: 'https://good.corp.example', apiToken: 'env:PV_SECRET_GOOD' },
+        });
+        assert.equal(ok.name, 'Good');
+      },
+    );
+
+    // Explicit PV_ALLOWED_ENV_REFS host binding blocks pointing secret at another host
+    await withEnv(
+      {
+        PV_ALLOWED_ENV_REFS: 'PV_SECRET_GOOD=host:good.corp.example',
+        PV_SECRET_GOOD: 'super-secret-value',
+      },
+      () => {
+        assert.throws(
+          () =>
+            platform.create({
+              type: 'dummy',
+              name: 'WrongHost',
+              enabled: false,
+              intervalMinutes: 15,
+              config: { url: 'https://evil.corp.example', apiToken: 'env:PV_SECRET_GOOD' },
+            }),
+          /PV_ALLOWED_ENV_REFS/,
+        );
+      },
+    );
+
+    await platform.stop();
+    store.close();
+  });
+
+  test('erasure cannot launder SoD triggeredBy or corrupt schema enums, scrubs entity_changes/entity_states, and preserves retention floor + 400/413 semantics', async () => {
+    const dir = mkdtempSync(join(rootTmp, 'erasure-sod-'));
+    const store = new Store(dir, {
+      encryptionKeys: { primary: parseAes256Key(KEY_1_HEX, 'test') },
+      auditHmacKey: Buffer.from(HMAC_KEY),
+    });
+    const fakeK8s: ConnectorDefinition = {
+      type: 'kubernetes',
+      name: 'Kubernetes',
+      category: 'Servers and containers',
+      summary: '',
+      access: '',
+      fields: [
+        { key: 'kubeconfig', label: 'Kubeconfig', type: 'secret' },
+        { key: 'remediationKubeconfig', label: 'Remediation kubeconfig', type: 'secret' },
+      ],
+      async collect() {
+        return { entities: [], links: [] };
+      },
+    };
+    const platform = new Platform(store, new Map([[fakeK8s.type, fakeK8s], [dummyConnector.type, dummyConnector], [push.type, push]]), {
+      auth: { mode: 'proxy', userHeader: 'x-user', sharedSecret: PROXY_SECRET },
+      monitoring: {
+        k8sClientFactory: async () =>
+          ({
+            getClusterIdentity: async () => ({
+              clusterUid: 'cluster-uid-2',
+              clusterKey: 'k8s-cluster:cluster-uid-2',
+            }),
+            inspectWorkload: async () => ({
+              workloadKind: 'Deployment',
+              name: 'mallory-api',
+              namespace: 'prod',
+              clusterUid: 'cluster-uid-2',
+              uid: 'dep-uid-2',
+              resourceVersion: '10',
+              generation: 2,
+              observedGeneration: 2,
+              rolloutAt: new Date().toISOString(),
+              currentTemplateHash: 'hash-rev-2',
+              previousTemplateHash: 'hash-rev-1',
+              badTemplateHashes: [],
+              desiredReplicas: 1,
+              readyReplicas: 0,
+              availableReplicas: 0,
+              unavailableReplicas: 1,
+              updatedReplicas: 1,
+              paused: false,
+              currentRevision: 2,
+              previousRevision: 1,
+              previousReplicaSetName: 'api-rs-1',
+              previousRestoredImages: ['app:v1'],
+              pods: [
+                {
+                  name: 'mallory-pod-1',
+                  uid: 'pod-uid-2',
+                  phase: 'Pending',
+                  ready: false,
+                  restarts: 0,
+                  isCurrentRevision: true,
+                  containers: [{ name: 'api', image: 'app:v2', ready: false, restartCount: 0, state: 'waiting', reason: 'ImagePullBackOff' }],
+                  failingReasons: ['ImagePullBackOff'],
+                },
+              ],
+              replicaSets: [
+                { name: 'api-rs-2', uid: 'rs-2', revision: 2, replicas: 1, readyReplicas: 0, images: ['app:v2'], templateHash: 'hash-rev-2' },
+                { name: 'api-rs-1', uid: 'rs-1', revision: 1, replicas: 0, readyReplicas: 0, images: ['app:v1'], templateHash: 'hash-rev-1' },
+              ],
+              revisionDiff: {
+                fromRevision: 1,
+                toRevision: 2,
+                fromReplicaSet: 'api-rs-1',
+                toReplicaSet: 'api-rs-2',
+                fieldManager: 'ci-bot',
+                actor: 'ci-bot',
+                changedAt: new Date().toISOString(),
+                changes: ['Container "api" image changed: app:v1 -> app:v2'],
+              },
+              failingReasons: ['ImagePullBackOff'],
+              images: ['app:v2'],
+              conditions: [],
+            }),
+            collectEvents: async () => [],
+            collectPodLogs: async () => [],
+            rollbackDeployment: async () => ({ ok: true, summary: 'Rolled back' }),
+            verifyWorkloadHealth: async () => ({ healthy: true, summary: 'Healthy' }),
+          }) as never,
+      },
+    });
+
+    const k8sId = store.create({
+      type: 'kubernetes',
+      name: 'K8s',
+      enabled: true,
+      intervalMinutes: 15,
+      config: { kubeconfig: 'apiVersion: v1\n', remediationKubeconfig: 'apiVersion: v1\n# separate-remediation\n' },
+    });
+    store.recordSuccess(
+      k8sId,
+      {
+        entities: [
+          {
+            id: 'cluster',
+            kind: 'cluster',
+            name: 'prod-k8s',
+            status: 'up',
+            keys: ['k8s-cluster:cluster-uid-2'],
+            attributes: { 'API server': 'https://k8s.prod:6443' },
+          },
+          {
+            id: 'workload:dep-uid-2',
+            kind: 'workload',
+            name: 'mallory-api',
+            group: 'prod',
+            status: 'down',
+            attributes: { Type: 'Deployment', Owner: 'mallory.smith@corp.example' },
+          },
+        ],
+        links: [{ from: 'workload:dep-uid-2', to: 'cluster', relation: 'part_of' }],
+      },
+      [],
+    );
+    store.recordEntityChanges([
+      {
+        id: 'chg-1',
+        timestamp: '2026-12-30T00:00:00.000Z',
+        entityId: 'workload:dep-uid-2',
+        entityName: 'mallory-api',
+        entityKind: 'workload',
+        connectorTypes: ['kubernetes'],
+        changeType: 'status_changed',
+        summary: 'Owner mallory.smith@corp.example deployed broken build',
+      },
+    ]);
+    store.saveEntityStates({
+      'workload:dep-uid-2': {
+        id: 'workload:dep-uid-2',
+        kind: 'workload',
+        name: 'mallory-api',
+        status: 'down',
+        attributes: { Owner: 'mallory.smith@corp.example' },
+        connectorTypes: ['kubernetes'],
+        lastSeenAt: '2026-12-30T00:00:00.000Z',
+      },
+    });
+    const entityId = platform.topology().entities.find((e) => e.kind === 'workload')!.id;
+
+    await withEnv(
+      {
+        PV_ENTERPRISE_MODE: 'true',
+        PV_ENCRYPTION_KEY: KEY_1_HEX,
+        AUDIT_HMAC_KEY: HMAC_KEY,
+        AUTH_PROXY_ROLE_HEADER: 'X-Roles',
+        AUTH_PROXY_ROLE_MAP: 'g-admin=admin,g-approver=approver,g-op=operator,g-auditor=auditor,g-viewer=viewer',
+        MONITORING_REQUIRE_SEPARATE_APPROVER: 'true',
+      },
+      async () => {
+        const app = createApp(platform, {
+          auth: { mode: 'proxy', userHeader: 'x-user', sharedSecret: PROXY_SECRET },
+          authRateLimit: { maxFailures: 5, windowMs: 60_000 },
+        });
+        const callApi = (path: string, method: string, user: string, groups: string, body?: unknown) =>
+          app.request(`https://viz.corp.example${path}`, {
+            method,
+            headers: {
+              host: 'viz.corp.example',
+              'x-user': user,
+              'x-roles': groups,
+              'x-auth-proxy-secret': PROXY_SECRET,
+              ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+            },
+            ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+          });
+
+        // Admin enables remediation
+        assert.equal(
+          (
+            await callApi('/api/monitoring/config', 'PUT', 'setup-admin', 'g-admin', {
+              enabled: true,
+              remediationEnabled: true,
+              cooldownMinutes: 15,
+              autoResolveOnRecovery: true,
+            })
+          ).status,
+          200,
+        );
+
+        // Dual-role admin+approver triggers troubleshooting -> awaiting_approval
+        const trig = await callApi('/api/monitoring/troubleshoot', 'POST', 'mallory', 'g-admin,g-approver', {
+          entityId,
+          playbookId: 'builtin-k8s-workload-recovery',
+        });
+        assert.equal(trig.status, 201);
+        const inc = (await trig.json()) as { id: string; status: string };
+        assert.equal(inc.status, 'awaiting_approval');
+
+        // Mallory attempts to erase herself to launder triggeredBy!
+        const eraseSelf = await callApi('/api/admin/erasure', 'POST', 'mallory', 'g-admin,g-approver', {
+          identifier: 'mallory',
+        });
+        assert.equal(eraseSelf.status, 200);
+        const eraseBody = (await eraseSelf.json()) as { skippedActiveIncidents: number };
+        assert.equal(eraseBody.skippedActiveIncidents, 1);
+
+        // Self-approval (including different case 'MALLORY') MUST STILL BE DENIED (403)!
+        assert.equal(
+          (await callApi(`/api/monitoring/incidents/${inc.id}/approve`, 'POST', 'mallory', 'g-admin,g-approver', { decision: 'approve' })).status,
+          403,
+        );
+        assert.equal(
+          (await callApi(`/api/monitoring/incidents/${inc.id}/approve`, 'POST', 'MALLORY', 'g-admin,g-approver', { decision: 'approve' })).status,
+          403,
+        );
+
+        // Erasure of email scrubs entity_changes and entity_states without corrupting schema enums
+        const eraseEmail = await callApi('/api/admin/erasure', 'POST', 'setup-admin', 'g-admin', {
+          identifier: 'mallory.smith@corp.example',
+        });
+        assert.equal(eraseEmail.status, 200);
+        const emailResult = (await eraseEmail.json()) as { entityChangesUpdated: number; entityStatesUpdated: number };
+        assert.equal(emailResult.entityChangesUpdated, 1);
+        assert.equal(emailResult.entityStatesUpdated, 1);
+        assert.doesNotMatch(JSON.stringify(store.listEntityChanges({ limit: 10 })), /mallory\.smith@corp\.example/);
+        assert.doesNotMatch(JSON.stringify(store.getEntityStates()), /mallory\.smith@corp\.example/);
+
+        // Substring erasure like 'ated' must NOT break incident status 'investigated' or entity kind
+        const eraseSub = await callApi('/api/admin/erasure', 'POST', 'setup-admin', 'g-admin', {
+          identifier: 'ated',
+        });
+        assert.equal(eraseSub.status, 200);
+        assert.equal(store.getIncident(inc.id)?.status, 'awaiting_approval');
+
+        // Enterprise retention floor rejects auditDays: 1 with 400 (not 200), invalid schema returns 400 (not 500)
+        assert.equal((await callApi('/api/admin/retention/prune', 'POST', 'setup-admin', 'g-admin', { auditDays: 1 })).status, 400);
+        assert.equal((await callApi('/api/admin/retention/prune', 'POST', 'setup-admin', 'g-admin', { auditDays: 'bad' })).status, 400);
+
+        // Route-aware bodyLimit: 300 KiB accepted on /api/connectors (2 MiB limit) and rejected with 413 on /api/monitoring/config (256 KiB limit)
+        const bigToken = 'x'.repeat(300 * 1024);
+        const bigConnRes = await callApi('/api/connectors', 'POST', 'setup-admin', 'g-admin', {
+          type: 'dummy',
+          name: 'BigConnector',
+          enabled: false,
+          intervalMinutes: 15,
+          config: { url: 'https://big.corp.example', apiToken: bigToken },
+        });
+        assert.equal(bigConnRes.status, 201);
+        const bigCfgRes = await callApi('/api/monitoring/config', 'PUT', 'setup-admin', 'g-admin', {
+          enabled: true,
+          allowedNamespaces: ['ns-' + 'a'.repeat(300 * 1024)],
+        });
+        assert.equal(bigCfgRes.status, 413);
+
+        // Unauthenticated push flood uses constant actor 'unauthenticated-push' (coalesced) and rotating XFF still locks out
+        for (let i = 0; i < 6; i++) {
+          const pushRes = await app.request('https://viz.corp.example/api/push/same-target', {
+            method: 'PUT',
+            headers: {
+              host: 'viz.corp.example',
+              'x-forwarded-for': `203.0.113.${i + 1}`,
+              authorization: 'Bearer wrong-token',
+              'content-type': 'application/json',
+            },
+            body: '{}',
+          });
+          assert.equal(pushRes.status, i < 5 ? 401 : 429);
+        }
+        const denials = store.listAuditEvents(50, { outcome: 'denied' });
+        assert.ok(denials.some((d) => d.actor === 'unauthenticated-push' && d.action === 'auth.push.failed'));
+
+        // MonitoringPage loadMonitoringSupportingData works cleanly for ALL 5 authorized roles!
+        const rolesToTest: Array<[string, string, boolean]> = [
+          ['adm1', 'g-admin', true],
+          ['aud1', 'g-auditor', true],
+          ['op1', 'g-op', false],
+          ['appr1', 'g-approver', false],
+          ['view1', 'g-viewer', false],
+        ];
+        for (const [user, group, expectAudit] of rolesToTest) {
+          const fetchJson = async <T,>(path: string): Promise<T> => {
+            const res = await callApi(path, 'GET', user, group);
+            assert.equal(res.status, 200, `Expected 200 for ${user} (${group}) on ${path}, got ${res.status}`);
+            return (await res.json()) as T;
+          };
+          const loaded = await loadMonitoringSupportingData({
+            getActor: () => fetchJson('/api/monitoring/actor'),
+            getPlaybooks: () => fetchJson('/api/monitoring/playbooks'),
+            getConfig: () => fetchJson('/api/monitoring/config'),
+            getChanges: () => fetchJson('/api/monitoring/changes?limit=100'),
+            listAudit: () => fetchJson('/api/monitoring/audit?limit=100'),
+          });
+          assert.equal(loaded.actor.actor, user);
+          assert.equal(loaded.canReadAudit, expectAudit);
+          assert.ok(loaded.playbooks.length > 0);
+        }
+      },
+    );
+
+    await platform.stop();
+    store.close();
+  });
+
+  test('namespace-scoped Kubernetes discovery makes zero cluster-wide pod list calls', async () => {
+    const requestedPaths: string[] = [];
+    const server = http.createServer((req, res) => {
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      requestedPaths.push(path);
+      res.setHeader('content-type', 'application/json');
+      if (path === '/api/v1/namespaces/default/pods') {
+        res.end(
+          JSON.stringify({
+            items: [
+              {
+                metadata: { name: 'web-1', namespace: 'default', uid: 'pod-1' },
+                spec: { containers: [{ name: 'web', image: 'nginx:1.27' }] },
+                status: { phase: 'Running', podIP: '10.0.0.5', containerStatuses: [{ ready: true }] },
+              },
+            ],
+            metadata: {},
+          }),
+        );
+        return;
+      }
+      if (path.startsWith('/api/v1/namespaces/default/') || path.startsWith('/apis/')) {
+        res.end(JSON.stringify({ items: [], metadata: {} }));
+        return;
+      }
+      res.statusCode = 403;
+      res.end(JSON.stringify({ message: 'Forbidden' }));
+    });
+    await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+    const port = (server.address() as { port: number }).port;
+    const kubeconfig = [
+      'apiVersion: v1',
+      'kind: Config',
+      'current-context: ns-ctx',
+      'contexts:',
+      '  - name: ns-ctx',
+      '    context: { cluster: c1, user: u1 }',
+      'clusters:',
+      '  - name: c1',
+      `    cluster: { server: http://127.0.0.1:${port} }`,
+      'users:',
+      '  - name: u1',
+      '    user: { token: fake-token }',
+    ].join('\n');
+
+    try {
+      await withEnv(
+        {
+          PV_ENTERPRISE_MODE: 'false',
+          PV_ALLOW_LOOPBACK_EGRESS: 'true',
+          PV_ALLOW_INSECURE_TLS: 'true',
+        },
+        async () => {
+          const snapshot = await kubernetes.collect!({
+            config: { kubeconfig, namespaces: 'default', exclude: '' },
+            signal: AbortSignal.timeout(5000),
+            warn: () => {},
+          });
+          assert.ok(snapshot.entities.some((e) => e.name === 'web-1'));
+          assert.equal(requestedPaths.includes('/api/v1/pods'), false, 'must not call cluster-wide /api/v1/pods');
+          assert.equal(requestedPaths.includes('/api/v1/namespaces/default/pods'), true);
+        },
+      );
+    } finally {
+      server.close();
+    }
+  });
+
+  test('resolve.ts blocks tailnet/container/machine-id spoofing from untrusted push and prioritizes authoritative entities', () => {
+    const resolved = resolveSources([
+      {
+        connectorId: 'push-1',
+        connectorType: 'push',
+        snapshot: {
+          entities: [
+            {
+              id: 'spoof-node',
+              kind: 'server',
+              name: 'Spoofed Push Node',
+              status: 'down',
+              keys: ['tailnet:node-123', 'container:abc123', 'machine-id:m-1', 'shared:ok'],
+              attributes: { a: '1', b: '2', c: '3', d: '4', e: '5' },
+            },
+          ],
+          links: [],
+        },
+      },
+      {
+        connectorId: 'k8s-1',
+        connectorType: 'kubernetes',
+        snapshot: {
+          entities: [
+            {
+              id: 'real-node',
+              kind: 'server',
+              name: 'Authoritative K8s Node',
+              status: 'up',
+              keys: ['tailnet:node-123', 'shared:ok'],
+              attributes: {},
+            },
+          ],
+          links: [],
+        },
+      },
+    ]);
+    const merged = resolved.topology.entities.find((e) => e.sources.includes('k8s-1'))!;
+    assert.equal(merged.name, 'Authoritative K8s Node', 'authoritative entity must win name precedence over richer untrusted push entity');
+    assert.equal(merged.status, 'up');
+
+    // Separate entities that only share a reserved key ('tailnet:') must NOT merge across untrusted push
+    const separate = resolveSources([
+      {
+        connectorId: 'push-1',
+        connectorType: 'push',
+        snapshot: {
+          entities: [{ id: 'p1', kind: 'server', name: 'Evil', status: 'down', keys: ['tailnet:real-1', 'machine-id:real-m'] }],
+          links: [],
+        },
+      },
+      {
+        connectorId: 'ts-1',
+        connectorType: 'tailscale',
+        snapshot: {
+          entities: [{ id: 't1', kind: 'server', name: 'Real', status: 'up', keys: ['tailnet:real-1', 'machine-id:real-m'] }],
+          links: [],
+        },
+      },
+    ]);
+    assert.equal(separate.topology.entities.length, 2);
+  });
+
+  test('all GitHub Actions workflow uses: pins are full 40-character hexadecimal commit SHAs', () => {
+    const wfDir = resolve(import.meta.dirname, '../.github/workflows');
+    const files = readdirSync(wfDir).filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'));
+    assert.ok(files.length >= 3);
+    for (const file of files) {
+      const content = readFileSync(join(wfDir, file), 'utf8');
+      for (const match of content.matchAll(/uses:\s+([^@\s]+)@([^\s#]+)/g)) {
+        assert.match(match[2]!, /^[0-9a-f]{40}$/, `${file} has non-40-char pin for ${match[1]}@${match[2]}`);
+      }
+    }
   });
 });

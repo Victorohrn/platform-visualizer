@@ -2,6 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
+import { HTTPException } from 'hono/http-exception';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import { advisorConfigInputSchema, analyzeRequestSchema } from '../shared/advisor.ts';
@@ -57,7 +58,7 @@ const retentionPruneSchema = z
   })
   .default({});
 const erasureSchema = z.strictObject({
-  identifier: z.string().trim().min(3, 'Provide an identifier of at least 3 characters').max(256),
+  identifier: z.string().trim().min(4, 'Provide an identifier of at least 4 characters').max(256),
 });
 
 const LOOPBACK_HOST = /^(localhost|127(\.\d+){3}|\[::1\])(:\d+)?$/i;
@@ -153,16 +154,35 @@ function applySecurityHeaders(c: Context): void {
   }
 }
 
-function extractClientIp(c: Context, trustForwarded: boolean): string {
-  if (trustForwarded) {
-    const forwarded = c.req.header('x-forwarded-for')?.split(',')[0]?.trim();
-    if (forwarded) return forwarded.slice(0, 64);
-    const realIp = c.req.header('x-real-ip')?.trim();
-    if (realIp) return realIp.slice(0, 64);
-  }
+function extractSocketIp(c: Context): string {
   const incoming = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming;
   const remote = incoming?.socket?.remoteAddress;
   return remote ? remote.slice(0, 64) : 'unknown';
+}
+
+function trustedProxyHops(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.TRUSTED_PROXY_HOPS?.trim();
+  const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
+  return Number.isFinite(parsed) && parsed >= 1 && parsed <= 10 ? parsed : 1;
+}
+
+function extractClientIp(c: Context, trustForwarded: boolean): string {
+  if (trustForwarded) {
+    const realIp = c.req.header('x-real-ip')?.trim();
+    if (realIp) return realIp.slice(0, 64);
+    const rawForwarded = c.req.header('x-forwarded-for');
+    if (rawForwarded) {
+      const hops = rawForwarded
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean);
+      if (hops.length > 0) {
+        const index = Math.max(0, hops.length - trustedProxyHops());
+        return hops[index]!.slice(0, 64);
+      }
+    }
+  }
+  return extractSocketIp(c);
 }
 
 function extractUserAgent(c: Context): string | undefined {
@@ -219,23 +239,39 @@ function sanitizeIncidentForViewer(incident: Incident): Incident {
 }
 
 export function createApp(platform: Platform, { auth = { mode: 'loopback' }, webRoot, authRateLimit }: AppOptions) {
-  const app = new Hono<{ Variables: { actor: ActorContext; requestId: string; clientIp: string; userAgent?: string } }>();
+  const app = new Hono<{
+    Variables: { actor: ActorContext; requestId: string; clientIp: string; socketIp: string; userAgent?: string };
+  }>();
 
   const envMaxFailures = Number.parseInt(process.env.AUTH_RATE_LIMIT_MAX_FAILURES ?? '', 10);
   const envWindowMs = Number.parseInt(process.env.AUTH_RATE_LIMIT_WINDOW_MS ?? '', 10);
-  const limiter = new AuthRateLimiter(
-    authRateLimit?.maxFailures ?? (Number.isFinite(envMaxFailures) ? envMaxFailures : DEFAULT_AUTH_RATE_LIMIT_MAX),
-    authRateLimit?.windowMs ?? (Number.isFinite(envWindowMs) ? envWindowMs : DEFAULT_AUTH_RATE_LIMIT_WINDOW_MS),
-  );
+  const maxFailures =
+    authRateLimit?.maxFailures ?? (Number.isFinite(envMaxFailures) ? envMaxFailures : DEFAULT_AUTH_RATE_LIMIT_MAX);
+  const windowMs =
+    authRateLimit?.windowMs ?? (Number.isFinite(envWindowMs) ? envWindowMs : DEFAULT_AUTH_RATE_LIMIT_WINDOW_MS);
+  const passwordLimiter = new AuthRateLimiter(maxFailures, windowMs);
+  const proxyLimiter = new AuthRateLimiter(maxFailures, windowMs);
+  const pushLimiter = new AuthRateLimiter(maxFailures, windowMs);
 
   let activeSseClients = 0;
   const sseClientsByActor = new Map<string, number>();
 
+  const hasValidProxySecret = (c: Context): boolean => {
+    if (auth.mode !== 'proxy') return false;
+    if (auth.sharedSecret === undefined) return true;
+    const secretHeader = auth.sharedSecretHeader ?? 'x-auth-proxy-secret';
+    const provided = c.req.header(secretHeader) ?? '';
+    return Boolean(auth.sharedSecret) && same(provided, auth.sharedSecret);
+  };
+
   app.use('*', async (c, next) => {
     const requestId = c.req.header('x-request-id')?.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64) || randomUUID();
-    const clientIp = extractClientIp(c, auth.mode === 'proxy');
+    const socketIp = extractSocketIp(c);
+    const trustForwarded = auth.mode === 'proxy' && hasValidProxySecret(c);
+    const clientIp = extractClientIp(c, trustForwarded);
     const userAgent = extractUserAgent(c);
     c.set('requestId', requestId);
+    c.set('socketIp', socketIp);
     c.set('clientIp', clientIp);
     if (userAgent) c.set('userAgent', userAgent);
     c.header('x-request-id', requestId);
@@ -245,6 +281,14 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
 
   app.onError((error, c) => {
     applySecurityHeaders(c);
+    if (error instanceof HTTPException) {
+      const status = error.status;
+      const message =
+        status === 413
+          ? 'Request payload exceeds the size limit.'
+          : error.message || 'Request failed.';
+      return c.json({ error: message }, status);
+    }
     if (error instanceof InputError) return c.json({ error: error.message }, 400);
     if (error instanceof ForbiddenError) return c.json({ error: error.message }, 403);
     if (error instanceof NotFoundError) return c.json({ error: error.message }, 404);
@@ -264,7 +308,9 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
   });
 
   const unauthenticatedActor = (
-    c: Context<{ Variables: { actor: ActorContext; requestId: string; clientIp: string; userAgent?: string } }>,
+    c: Context<{
+      Variables: { actor: ActorContext; requestId: string; clientIp: string; socketIp: string; userAgent?: string };
+    }>,
     authMode: ActorContext['authMode'],
     actorName = 'unauthenticated',
   ): ActorContext => ({
@@ -279,7 +325,9 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
   });
 
   const requireRole = (
-    c: Context<{ Variables: { actor: ActorContext; requestId: string; clientIp: string; userAgent?: string } }>,
+    c: Context<{
+      Variables: { actor: ActorContext; requestId: string; clientIp: string; socketIp: string; userAgent?: string };
+    }>,
     requiredRole: MonitoringRole,
     action: string,
     targetType: string,
@@ -300,7 +348,9 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
   };
 
   const requireAnyRole = (
-    c: Context<{ Variables: { actor: ActorContext; requestId: string; clientIp: string; userAgent?: string } }>,
+    c: Context<{
+      Variables: { actor: ActorContext; requestId: string; clientIp: string; socketIp: string; userAgent?: string };
+    }>,
     allowedRoles: readonly MonitoringRole[],
     action: string,
     targetType: string,
@@ -326,11 +376,12 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
 
   app.put('/api/push/:id', bodyLimit({ maxSize: 20 * 1024 * 1024 }), async (c) => {
     const id = c.req.param('id');
-    const bucketKey = `push:${c.get('clientIp')}:${id}`;
-    const rateCheck = limiter.check(bucketKey);
+    const rateIp = auth.mode === 'proxy' && hasValidProxySecret(c) ? c.get('clientIp') : c.get('socketIp');
+    const bucketKey = `push:${rateIp}:${id}`;
+    const rateCheck = pushLimiter.check(bucketKey);
     if (rateCheck.blocked) {
       platform.recordMonitoringAccessDenied(
-        unauthenticatedActor(c, 'token', `push:${id}`),
+        unauthenticatedActor(c, 'token', 'unauthenticated-push'),
         'auth.push.rate_limited',
         'connector',
         id,
@@ -341,9 +392,9 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
     }
     const given = /^Bearer (.+)$/.exec(c.req.header('authorization') ?? '')?.[1] ?? '';
     if (!platform.verifyPushToken(id, given)) {
-      limiter.recordFailure(bucketKey);
+      pushLimiter.recordFailure(bucketKey);
       platform.recordMonitoringAccessDenied(
-        unauthenticatedActor(c, 'token', `push:${id}`),
+        unauthenticatedActor(c, 'token', 'unauthenticated-push'),
         'auth.push.failed',
         'connector',
         id,
@@ -351,7 +402,7 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
       );
       return c.json({ error: 'Unknown connector or wrong token' }, 401);
     }
-    limiter.recordSuccess(bucketKey);
+    pushLimiter.recordSuccess(bucketKey);
     const body = await readBody(c, z.unknown());
     let snapshot;
     try {
@@ -380,16 +431,22 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
     return c.json({ entities: snapshot.entities.length, links: snapshot.links.length });
   });
 
-  app.use('/api/connectors', bodyLimit({ maxSize: 2 * 1024 * 1024 }));
-  app.use('/api/connectors/*', bodyLimit({ maxSize: 2 * 1024 * 1024 }));
-  app.use('/api/*', bodyLimit({ maxSize: 256 * 1024 }));
+  const connectorBodyLimit = bodyLimit({ maxSize: 2 * 1024 * 1024 });
+  const defaultApiBodyLimit = bodyLimit({ maxSize: 256 * 1024 });
+  app.use('/api/*', async (c, next) => {
+    if (c.req.path === '/api/connectors' || c.req.path.startsWith('/api/connectors/')) {
+      return connectorBodyLimit(c, next);
+    }
+    return defaultApiBodyLimit(c, next);
+  });
 
   app.use(async (c, next) => {
     const clientIp = c.get('clientIp');
+    const socketIp = c.get('socketIp');
     switch (auth.mode) {
       case 'password': {
-        const bucketKey = `password:${clientIp}`;
-        const rateCheck = limiter.check(bucketKey);
+        const bucketKey = `password:${socketIp}`;
+        const rateCheck = passwordLimiter.check(bucketKey);
         if (rateCheck.blocked) {
           platform.recordMonitoringAccessDenied(
             unauthenticatedActor(c, 'password'),
@@ -405,7 +462,7 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
         const decoded = encoded ? Buffer.from(encoded, 'base64').toString('utf8') : '';
         const colon = decoded.indexOf(':');
         if (colon === -1 || !same(decoded.slice(colon + 1), auth.password)) {
-          limiter.recordFailure(bucketKey);
+          passwordLimiter.recordFailure(bucketKey);
           platform.recordMonitoringAccessDenied(
             unauthenticatedActor(c, 'password'),
             'auth.password.failed',
@@ -417,7 +474,7 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
             'www-authenticate': 'Basic realm="Platform Visualizer", charset="UTF-8"',
           });
         }
-        limiter.recordSuccess(bucketKey);
+        passwordLimiter.recordSuccess(bucketKey);
         break;
       }
       case 'loopback': {
@@ -434,9 +491,9 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
         break;
       }
       case 'proxy': {
-        const bucketKey = `proxy:${clientIp}`;
-        const rateCheck = limiter.check(bucketKey);
-        if (rateCheck.blocked) {
+        const secretBucketKey = `proxy-secret:${socketIp}`;
+        const secretRateCheck = proxyLimiter.check(secretBucketKey);
+        if (secretRateCheck.blocked) {
           platform.recordMonitoringAccessDenied(
             unauthenticatedActor(c, 'proxy'),
             'auth.proxy.rate_limited',
@@ -444,14 +501,12 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
             c.req.path,
             'Rate limited repeated proxy authentication failures',
           );
-          c.header('retry-after', String(rateCheck.retryAfterSeconds));
+          c.header('retry-after', String(secretRateCheck.retryAfterSeconds));
           return c.text('Too many authentication attempts. Try again later.', 429);
         }
         if (auth.sharedSecret !== undefined) {
-          const secretHeader = auth.sharedSecretHeader ?? 'x-auth-proxy-secret';
-          const provided = c.req.header(secretHeader) ?? '';
-          if (!auth.sharedSecret || !same(provided, auth.sharedSecret)) {
-            limiter.recordFailure(bucketKey);
+          if (!hasValidProxySecret(c)) {
+            proxyLimiter.recordFailure(secretBucketKey);
             platform.recordMonitoringAccessDenied(
               unauthenticatedActor(c, 'proxy'),
               'auth.proxy.secret_failed',
@@ -462,8 +517,22 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
             return c.text('Authentication required.', 401);
           }
         }
+        proxyLimiter.recordSuccess(secretBucketKey);
+        const identityBucketKey = `proxy-identity:${clientIp}`;
+        const identityRateCheck = proxyLimiter.check(identityBucketKey);
+        if (identityRateCheck.blocked) {
+          platform.recordMonitoringAccessDenied(
+            unauthenticatedActor(c, 'proxy'),
+            'auth.proxy.rate_limited',
+            'http',
+            c.req.path,
+            'Rate limited repeated proxy identity header failures',
+          );
+          c.header('retry-after', String(identityRateCheck.retryAfterSeconds));
+          return c.text('Too many authentication attempts. Try again later.', 429);
+        }
         if (!c.req.header(auth.userHeader)?.trim()) {
-          limiter.recordFailure(bucketKey);
+          proxyLimiter.recordFailure(identityBucketKey);
           platform.recordMonitoringAccessDenied(
             unauthenticatedActor(c, 'proxy'),
             'auth.proxy.identity_missing',
@@ -473,7 +542,7 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
           );
           return c.text('Authentication required.', 401);
         }
-        limiter.recordSuccess(bucketKey);
+        proxyLimiter.recordSuccess(identityBucketKey);
         break;
       }
       default: {
@@ -719,17 +788,20 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
   app.post('/api/admin/retention/prune', async (c) => {
     const actor = requireRole(c, 'admin', 'admin.retention.prune', 'retention', 'policy');
     const rawText = await c.req.text();
-    const input = rawText.trim()
-      ? retentionPruneSchema.parse(
-          (() => {
-            try {
-              return JSON.parse(rawText);
-            } catch {
-              throw new InputError('The request is not valid JSON');
-            }
-          })(),
-        )
-      : {};
+    let input: z.infer<typeof retentionPruneSchema> = {};
+    if (rawText.trim()) {
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(rawText);
+      } catch {
+        throw new InputError('The request is not valid JSON');
+      }
+      const parsed = retentionPruneSchema.safeParse(decoded);
+      if (!parsed.success) {
+        throw new InputError(parsed.error.issues[0]!.message);
+      }
+      input = parsed.data;
+    }
     const result = platform.pruneRetention(input);
     platform.auditExternalAction(
       actor,
@@ -753,7 +825,7 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
       'privacy',
       `sha256:${subjectHash}`,
       'succeeded',
-      `Erased stored identity references (snapshots=${result.snapshotsUpdated}, advisorReports=${result.advisorReportsUpdated}, incidents=${result.incidentsUpdated})`,
+      `Erased stored identity references (snapshots=${result.snapshotsUpdated}, advisorReports=${result.advisorReportsUpdated}, incidents=${result.incidentsUpdated}, entityChanges=${result.entityChangesUpdated}, entityStates=${result.entityStatesUpdated}, connectorMetadata=${result.connectorMetadataUpdated}, skippedActiveIncidents=${result.skippedActiveIncidents})`,
       result as unknown as Record<string, unknown>,
     );
     return c.json(result);

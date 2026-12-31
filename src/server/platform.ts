@@ -15,6 +15,7 @@ import { Advisor, AdvisorError } from './advisor.ts';
 import type { ActorContext, AuthConfig } from './auth.ts';
 import { messageOf, snapshotSchema, type Config, type ConnectorDefinition, type Snapshot } from './connectors/contract.ts';
 import {
+  assertAllowedEnvSecretRef,
   hashPushToken,
   isEnvReference,
   isHashedPushToken,
@@ -35,11 +36,13 @@ import { redactText } from './monitoring/redact.ts';
 import { resolveSources, type Resolved } from './resolve.ts';
 import {
   IncidentConflictError,
+  RetentionPolicyError,
   type AuditIntegrityStatus,
   type ConnectorSettings,
   type ErasureResult,
   type RetentionPruneOptions,
   type RetentionPruneResult,
+  type SecretReconciliationResult,
   type Store,
   type StoredConnector,
 } from './store.ts';
@@ -62,7 +65,16 @@ const ENDPOINT_FIELD_KEYS = new Set([
   'context',
   'remediationContext',
   'tenant',
+  'tenantId',
   'subscription',
+  'subscriptions',
+  'clientId',
+  'roleArn',
+  'regions',
+  'accessKeyId',
+  'profile',
+  'source',
+  'insecure',
   'project',
   'account',
   'tailnet',
@@ -125,7 +137,7 @@ export class Platform {
       {
         topology: () => this.topology(),
         connectors: () => this.store.list(),
-        resolveConnectorConfig: (connector) => withEnvironment(connector.config),
+        resolveConnectorConfig: (connector) => withEnvironment(connector.config, connector.type),
         triggerSync: (connectorId) => {
           if (this.stopping) return;
           void this.sync(connectorId);
@@ -297,7 +309,16 @@ export class Platform {
   }
 
   pruneRetention(options?: RetentionPruneOptions): RetentionPruneResult {
-    return this.store.pruneRetention(options);
+    try {
+      return this.store.pruneRetention(options);
+    } catch (error) {
+      if (error instanceof RetentionPolicyError) throw new InputError(error.message);
+      throw error;
+    }
+  }
+
+  reconcileSecretsForPolicy(): SecretReconciliationResult {
+    return this.store.reconcileSecretsForPolicy(hashPushToken);
   }
 
   eraseIdentityData(identifier: string): ErasureResult {
@@ -523,12 +544,13 @@ export class Platform {
     const definition = this.types.get(type);
     if (!definition) throw new InputError(`There is no connector type "${type}"`);
     const checked: Config = {};
+    const targetHost = extractTargetHost(config);
     for (const field of definition.fields) {
       const value = config[field.key] ?? (field.type === 'boolean' ? false : '');
       if (typeof value !== (field.type === 'boolean' ? 'boolean' : 'string')) throw new InputError(`"${field.label}" has the wrong type`);
       if (field.required && String(value).trim() === '') throw new InputError(`"${field.label}" is required`);
       if (field.options && value !== '' && !field.options.some((o) => o.value === value)) throw new InputError(`"${field.label}" is not one of its options`);
-      parseAllowedConnectorEnvRef(value);
+      parseAllowedConnectorEnvRef(value, { connectorType: type, targetHost });
       checked[field.key] = value;
     }
     if (type === 'push') {
@@ -573,7 +595,7 @@ export class Platform {
     try {
       if (!definition?.collect) throw new Error(`The connector type "${connector.type}" is not installed`);
       const found = await definition.collect({
-        config: withEnvironment(connector.config),
+        config: withEnvironment(connector.config, connector.type),
         signal: AbortSignal.any([cancelled, timeout]),
         warn: (message) => warnings.add(message),
       });
@@ -642,7 +664,7 @@ function prepareStoredConnectorConfig(type: string, checked: Config): Config {
 function readPushToken(config: Config): string {
   const raw = String(config.token ?? '').trim();
   if (isHashedPushToken(raw)) return raw;
-  const token = String(withEnvironment(config).token).trim();
+  const token = String(withEnvironment(config, 'push').token).trim();
   if (token.length < 16) throw new Error('The token needs at least 16 characters');
   return token;
 }
@@ -650,7 +672,25 @@ function readPushToken(config: Config): string {
 const ENV_REF_PATTERN = /^env:([A-Za-z_][A-Za-z0-9_]*)$/;
 const ALLOWED_CONNECTOR_ENV_VAR = /^PV_[A-Z0-9_]+$/;
 
-function parseAllowedConnectorEnvRef(value: unknown): string | undefined {
+function extractTargetHost(config: Config): string | undefined {
+  for (const key of ['url', 'endpoint', 'server', 'host', 'destination']) {
+    const raw = config[key];
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const trimmed = raw.trim();
+    try {
+      return new URL(trimmed).hostname.toLowerCase();
+    } catch {
+      const hostPart = trimmed.replace(/^[^@]+@/, '').split(/[/:]/)[0]?.trim();
+      if (hostPart) return hostPart.toLowerCase();
+    }
+  }
+  return undefined;
+}
+
+function parseAllowedConnectorEnvRef(
+  value: unknown,
+  context?: { connectorType?: string; targetHost?: string },
+): string | undefined {
   if (typeof value !== 'string') return undefined;
   const name = ENV_REF_PATTERN.exec(value.trim())?.[1];
   if (!name) return undefined;
@@ -659,13 +699,23 @@ function parseAllowedConnectorEnvRef(value: unknown): string | undefined {
       `Environment variable ${name} cannot be referenced by connector config. Only PV_* environment variables are allowed.`,
     );
   }
+  try {
+    assertAllowedEnvSecretRef(name, {
+      scope: 'connector',
+      connectorType: context?.connectorType,
+      targetHost: context?.targetHost,
+    });
+  } catch (error) {
+    throw new InputError(messageOf(error));
+  }
   return name;
 }
 
-function withEnvironment(config: Config): Config {
+function withEnvironment(config: Config, connectorType?: string): Config {
+  const targetHost = extractTargetHost(config);
   return Object.fromEntries(
     Object.entries(config).map(([key, value]) => {
-      const name = parseAllowedConnectorEnvRef(value);
+      const name = parseAllowedConnectorEnvRef(value, { connectorType, targetHost });
       if (!name) return [key, value];
       const fromEnvironment = process.env[name];
       if (!fromEnvironment) throw new Error(`The environment variable ${name} is not set`);

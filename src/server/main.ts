@@ -81,6 +81,22 @@ try {
 }
 
 const platform = new Platform(store, await loadConnectors(dataDirectory), { auth });
+try {
+  const reconciled = platform.reconcileSecretsForPolicy();
+  if (reconciled.connectorsEncrypted > 0 || reconciled.pushTokensHashed > 0 || reconciled.advisorEncrypted) {
+    console.log(
+      JSON.stringify({
+        type: 'security_preflight',
+        event: 'secrets_reconciled',
+        ...reconciled,
+      }),
+    );
+  }
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  store.close();
+  process.exit(1);
+}
 const app = createApp(platform, { auth, webRoot: existsSync(webRoot) ? webRoot : undefined });
 
 const scheme = tlsOptions ? 'https' : 'http';

@@ -120,6 +120,7 @@ export const kubernetes: ConnectorDefinition = {
     { key: 'path', label: 'Kubeconfig file', type: 'text', placeholder: DEFAULT_KUBECONFIG, help: 'On the machine Platform Visualizer runs on. Leave empty to use ~/.kube/config, or paste one below.' },
     { key: 'kubeconfig', label: 'Kubeconfig contents', type: 'secret', help: 'Used instead of the file when filled in.' },
     { key: 'context', label: 'Context', type: 'text', help: 'Leave empty for the current context.' },
+    { key: 'namespaces', label: 'Namespaces to include (optional)', type: 'text', help: 'Leave empty for cluster-wide discovery, or list specific namespaces to use namespace-scoped RBAC without cluster-wide list permissions.' },
     { key: 'exclude', label: 'Namespaces to leave out', type: 'text', default: 'kube-system kube-public kube-node-lease' },
     { key: 'remediationKubeconfig', label: 'Remediation kubeconfig (optional)', type: 'secret', help: 'Separate least-privilege kubeconfig used only for monitoring remediation writes. Keeps the discovery kubeconfig read-only.' },
     { key: 'remediationContext', label: 'Remediation context (optional)', type: 'text', help: 'Context inside the remediation kubeconfig.' },
@@ -160,13 +161,24 @@ export const kubernetes: ConnectorDefinition = {
       return items;
     };
 
-    const pods = await all<Pod>('/api/v1/pods');
+    const includedNamespaces = list(config, 'namespaces');
+    const allNamespaced = async <T>(apiBase: string, resource: string): Promise<T[]> => {
+      if (includedNamespaces.length === 0) {
+        return all<T>(`${apiBase}/${resource}`);
+      }
+      const perNs = await Promise.all(
+        includedNamespaces.map((ns) => all<T>(`${apiBase}/namespaces/${encodeURIComponent(ns)}/${resource}`)),
+      );
+      return perNs.flat();
+    };
+
+    const pods = await allNamespaced<Pod>('/api/v1', 'pods');
     const [nodes, services, ingresses, replicaSets, jobs, kubeSystem] = await Promise.all([
       optional(context, 'nodes', [], () => all<Node>('/api/v1/nodes')),
-      optional(context, 'services', [], () => all<Service>('/api/v1/services')),
-      optional(context, 'ingresses', [], () => all<Ingress>('/apis/networking.k8s.io/v1/ingresses')),
-      optional(context, 'replica sets', [], () => all<Resource>('/apis/apps/v1/replicasets')),
-      optional(context, 'jobs', [], () => all<Resource>('/apis/batch/v1/jobs')),
+      optional(context, 'services', [], () => allNamespaced<Service>('/api/v1', 'services')),
+      optional(context, 'ingresses', [], () => allNamespaced<Ingress>('/apis/networking.k8s.io/v1', 'ingresses')),
+      optional(context, 'replica sets', [], () => allNamespaced<Resource>('/apis/apps/v1', 'replicasets')),
+      optional(context, 'jobs', [], () => allNamespaced<Resource>('/apis/batch/v1', 'jobs')),
       optional(context, 'the cluster identity', undefined, () => requestJson<Resource>(`${connection.server}/api/v1/namespaces/kube-system`, { ...connection, signal })),
     ]);
 
@@ -293,8 +305,17 @@ export const kubernetes: ConnectorDefinition = {
     }
 
     const access = await optional(context, 'who has access', undefined, async () => {
-      const rbac = <T>(resource: string) => all<T>(`/apis/rbac.authorization.k8s.io/v1/${resource}`);
-      const [roles, clusterRoles, roleBindings, clusterRoleBindings] = await Promise.all([rbac<Role>('roles'), rbac<Role>('clusterroles'), rbac<Binding>('rolebindings'), rbac<Binding>('clusterrolebindings')]);
+      const rbacBase = '/apis/rbac.authorization.k8s.io/v1';
+      const [roles, roleBindings, clusterRoles, clusterRoleBindings] = await Promise.all([
+        allNamespaced<Role>(rbacBase, 'roles'),
+        allNamespaced<Binding>(rbacBase, 'rolebindings'),
+        includedNamespaces.length > 0
+          ? optional(context, 'cluster roles', [], () => all<Role>(`${rbacBase}/clusterroles`))
+          : all<Role>(`${rbacBase}/clusterroles`),
+        includedNamespaces.length > 0
+          ? optional(context, 'cluster role bindings', [], () => all<Binding>(`${rbacBase}/clusterrolebindings`))
+          : all<Binding>(`${rbacBase}/clusterrolebindings`),
+      ]);
       return kubernetesAccess([...roles, ...clusterRoles], [...roleBindings, ...clusterRoleBindings], entities, CLUSTER);
     });
     return { entities, links, access };

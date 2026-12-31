@@ -720,6 +720,8 @@ export const incidentSchema = z.object({
   severity: z.enum(SEVERITIES),
   triggerReason: z.string().min(1),
   triggeredBy: z.string().optional(),
+  playbookUpdatedBy: z.string().optional(),
+  configUpdatedBy: z.string().optional(),
   approvedBy: z.string().optional(),
   resolvedBy: z.string().optional(),
   attemptCount: z.number().int().nonnegative().default(0),

@@ -31,8 +31,14 @@ const RESERVED_AUTHORITATIVE_KEY_PREFIXES = [
   'azure:',
   'gcp:',
   'docker-engine:',
+  'docker-network:',
+  'container:',
+  'cloudflare-tunnel:',
   'pve-node:',
-  'tailscale:',
+  'tailnet:',
+  'machine-id:',
+  'uuid:',
+  'mac:',
 ];
 
 function isReservedAuthoritativeKey(key: string): boolean {
@@ -250,7 +256,11 @@ class Resolver {
 
   private groupMembers() {
     this.merged = Map.groupBy(this.members.values(), (member) => this.root(member.ref));
-    for (const members of this.merged.values()) members.sort((a, b) => specificityOf(b.found) - specificityOf(a.found));
+    for (const members of this.merged.values()) {
+      members.sort(
+        (a, b) => Number(a.untrusted) - Number(b.untrusted) || specificityOf(b.found) - specificityOf(a.found),
+      );
+    }
   }
 
   private kindOf(root: string): Kind {

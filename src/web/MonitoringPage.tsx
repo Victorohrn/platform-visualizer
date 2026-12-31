@@ -14,7 +14,6 @@ import {
 import type { ConnectorInfo, Entity } from '../shared/model.ts';
 import {
   DEFAULT_MONITORING_CONFIG,
-  hasMonitoringRole,
   isActiveIncidentStatus,
   type AuditEvent,
   type EntityChange,
@@ -24,7 +23,12 @@ import {
   type Playbook,
   type ScanResponse,
 } from '../shared/monitoring.ts';
-import { api, type MonitoringActor } from './api.ts';
+import {
+  api,
+  loadMonitoringSupportingData,
+  monitoringActorHasRole,
+  type MonitoringActor,
+} from './api.ts';
 import { KIND_ICONS } from './icons.tsx';
 import { IncidentCard } from './IncidentCard.tsx';
 import { AuditLogCard, MonitoringSettingsCard, TopologyChangesCard } from './MonitoringSettings.tsx';
@@ -121,18 +125,12 @@ export function MonitoringPage({ incidents: propIncidents, entities, connectors,
   }, []);
 
   const loadSupportingData = useCallback(async () => {
-    const [nextPlaybooks, nextConfig, nextChanges, nextAudit, nextActor] = await Promise.all([
-      api.monitoring.getPlaybooks(),
-      api.monitoring.getConfig(),
-      api.monitoring.getChanges({ limit: 100 }),
-      api.monitoring.listAudit(100),
-      api.monitoring.getActor(),
-    ]);
-    setPlaybooks(nextPlaybooks);
-    setConfig(nextConfig);
-    setChanges(nextChanges);
-    setAuditEvents(nextAudit);
-    setActor(nextActor);
+    const data = await loadMonitoringSupportingData();
+    setActor(data.actor);
+    setPlaybooks(data.playbooks);
+    setConfig(data.config);
+    setChanges(data.changes);
+    setAuditEvents(data.auditEvents);
   }, []);
 
   useEffect(() => {
@@ -158,18 +156,20 @@ export function MonitoringPage({ incidents: propIncidents, entities, connectors,
     setExpandOverrides((current) => (current[selectedId] === true ? current : { ...current, [selectedId]: true }));
   }, [selectedId]);
 
+  const actorRole: MonitoringRole = actor?.role ?? 'viewer';
+  const canReadAudit = monitoringActorHasRole(actor, 'auditor');
+  const canTrigger = monitoringActorHasRole(actor, 'operator');
+  const isAdmin = monitoringActorHasRole(actor, 'admin');
+
   const refreshAudit = useCallback(async () => {
+    if (!canReadAudit) return;
     try {
       const nextAudit = await api.monitoring.listAudit(100);
       setAuditEvents(nextAudit);
     } catch {
       return;
     }
-  }, []);
-
-  const actorRole: MonitoringRole = actor?.role ?? 'viewer';
-  const canTrigger = hasMonitoringRole(actorRole, 'operator');
-  const isAdmin = hasMonitoringRole(actorRole, 'admin');
+  }, [canReadAudit]);
 
   const upsertIncident = useCallback(
     (updated: Incident, announcement?: string) => {
@@ -210,11 +210,11 @@ export function MonitoringPage({ incidents: propIncidents, entities, connectors,
       const [nextIncidents, nextChanges, nextAudit] = await Promise.all([
         api.monitoring.getIncidents(),
         api.monitoring.getChanges({ limit: 100 }),
-        api.monitoring.listAudit(100),
+        canReadAudit ? api.monitoring.listAudit(100).catch(() => auditEvents) : Promise.resolve<AuditEvent[]>([]),
       ]);
       setIncidents(nextIncidents);
       setChanges(nextChanges);
-      setAuditEvents(nextAudit);
+      if (canReadAudit) setAuditEvents(nextAudit);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -325,12 +325,16 @@ export function MonitoringPage({ incidents: propIncidents, entities, connectors,
   const selectTab = (nextTab: MonitorTab) => {
     setTab(nextTab);
     if (nextTab === 'settings') {
-      void Promise.all([api.monitoring.getChanges({ limit: 100 }), api.monitoring.listAudit(100)])
-        .then(([nextChanges, nextAudit]) => {
-          setChanges(nextChanges);
-          setAuditEvents(nextAudit);
-        })
+      void api.monitoring
+        .getChanges({ limit: 100 })
+        .then((nextChanges) => setChanges(nextChanges))
         .catch(() => {});
+      if (canReadAudit) {
+        void api.monitoring
+          .listAudit(100)
+          .then((nextAudit) => setAuditEvents(nextAudit))
+          .catch(() => {});
+      }
     }
   };
 
@@ -757,13 +761,22 @@ export function MonitoringPage({ incidents: propIncidents, entities, connectors,
               void refreshAudit();
             }}
           />
-          <AuditLogCard
-            events={auditEvents}
-            onRefresh={async () => {
-              const next = await api.monitoring.listAudit(100);
-              setAuditEvents(next);
-            }}
-          />
+          {canReadAudit ? (
+            <AuditLogCard
+              events={auditEvents}
+              onRefresh={async () => {
+                const next = await api.monitoring.listAudit(100);
+                setAuditEvents(next);
+              }}
+            />
+          ) : (
+            <div className="advisor-card">
+              <h2>Audit log</h2>
+              <p className="quiet">
+                Audit log entries require the <strong>auditor</strong> or <strong>admin</strong> role.
+              </p>
+            </div>
+          )}
           <TopologyChangesCard
             changes={changes}
             entities={entities}

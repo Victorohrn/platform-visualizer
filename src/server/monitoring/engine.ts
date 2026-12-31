@@ -2122,6 +2122,10 @@ export class MonitorEngine {
       BUILTIN_PLAYBOOKS[BUILTIN_PLAYBOOKS.length - 1]!;
 
     if (input.decision === 'approve' && isSeparateApproverRequired()) {
+      const normalizedActor = actor.actor.trim().toLowerCase();
+      const sameActor = (candidate: string | undefined): boolean =>
+        Boolean(candidate && candidate.trim().toLowerCase() === normalizedActor);
+
       if (!actorCanApproveRemediation(actor)) {
         this.recordAudit(
           actor,
@@ -2135,7 +2139,21 @@ export class MonitorEngine {
           'Separate-approver policy requires an explicit "approver" role; "admin" privileges alone cannot approve remediations.',
         );
       }
-      if (existing.triggeredBy && existing.triggeredBy === actor.actor) {
+      const triggeredBy = existing.triggeredBy?.trim();
+      if (!triggeredBy || triggeredBy.toLowerCase() === '[erased]') {
+        this.recordAudit(
+          actor,
+          'monitoring.incident.approve',
+          'incident',
+          incidentId,
+          'denied',
+          `Rejected approval by ${actor.actor}: incident "${incidentId}" is missing a valid triggering actor identity.`,
+        );
+        throw new MonitoringForbiddenError(
+          'Separate-approver policy cannot approve an incident whose triggering actor identity is missing or erased.',
+        );
+      }
+      if (sameActor(triggeredBy)) {
         this.recordAudit(
           actor,
           'monitoring.incident.approve',
@@ -2148,7 +2166,7 @@ export class MonitorEngine {
           'MONITORING_REQUIRE_SEPARATE_APPROVER is enabled: the approver must differ from the operator who triggered the incident.',
         );
       }
-      if (playbook.updatedBy && playbook.updatedBy === actor.actor) {
+      if (sameActor(existing.playbookUpdatedBy) || sameActor(playbook.updatedBy)) {
         this.recordAudit(
           actor,
           'monitoring.incident.approve',
@@ -2162,17 +2180,17 @@ export class MonitorEngine {
         );
       }
       const currentConfig = this.getConfig();
-      if (existing.triggeredBy === 'system-monitor' && currentConfig.updatedBy && currentConfig.updatedBy === actor.actor) {
+      if (sameActor(existing.configUpdatedBy) || sameActor(currentConfig.updatedBy)) {
         this.recordAudit(
           actor,
           'monitoring.incident.approve',
           'incident',
           incidentId,
           'denied',
-          `Rejected approval by ${actor.actor}: approver last modified monitoring remediation configuration.`,
+          `Rejected approval by ${actor.actor}: approver authored or last modified monitoring remediation configuration.`,
         );
         throw new MonitoringForbiddenError(
-          'Separate-approver policy prohibits approving a system-triggered remediation when you last modified monitoring remediation settings.',
+          'Separate-approver policy prohibits approving a remediation when you last modified monitoring remediation settings.',
         );
       }
     }
@@ -2284,6 +2302,7 @@ export class MonitorEngine {
       resolutionCache,
     );
 
+    const currentConfig = this.getConfig();
     return {
       id: `inc-${crypto.randomUUID()}`,
       version: 1,
@@ -2302,6 +2321,8 @@ export class MonitorEngine {
       severity: assessIncidentSeverity(entity, topology),
       triggerReason,
       triggeredBy: extras.triggeredBy,
+      ...(playbook.updatedBy ? { playbookUpdatedBy: playbook.updatedBy } : {}),
+      ...(currentConfig.updatedBy ? { configUpdatedBy: currentConfig.updatedBy } : {}),
       attemptCount: 0,
       openedAt: now,
       updatedAt: now,

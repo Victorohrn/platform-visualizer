@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { SEVERITIES } from '../shared/access.ts';
 import {
   AI_PROVIDERS,
@@ -22,10 +22,20 @@ import {
   type PlatformDetection,
 } from '../shared/advisor.ts';
 import { AiError, generateAiJson, prepareAiConfig, usesDefaultProviderOrigin, type AiPrompts } from './ai.ts';
-import { isEnterpriseMode } from './crypto.ts';
+import { isEnterpriseMode, loadAuditHmacKey, loadEncryptionKeys } from './crypto.ts';
 import { redactRecord, redactText } from './monitoring/redact.ts';
 import type { Platform } from './platform.ts';
 import type { Store } from './store.ts';
+
+const EPHEMERAL_PSEUDONYM_KEY = randomBytes(32);
+
+function pseudonymKey(): Buffer {
+  try {
+    return loadEncryptionKeys()?.primary ?? loadAuditHmacKey() ?? EPHEMERAL_PSEUDONYM_KEY;
+  } catch {
+    return EPHEMERAL_PSEUDONYM_KEY;
+  }
+}
 
 function shouldPseudonymizeAiPii(env: NodeJS.ProcessEnv = process.env): boolean {
   if (isEnterpriseMode(env)) return true;
@@ -36,9 +46,14 @@ function pseudonymizePlatformContext(context: PlatformContext): {
   sanitized: PlatformContext;
   identityMap: Map<string, string>;
 } {
+  const key = pseudonymKey();
   const identityMap = new Map<string, string>();
   const aliasFor = (id: string, kind: string): string => {
-    const digest = createHash('sha256').update(id).digest('hex').slice(0, 10);
+    const digest = createHmac('sha256', key)
+      .update('pv-ai-pseudonym:v1:')
+      .update(id)
+      .digest('hex')
+      .slice(0, 10);
     const alias = `${kind}-${digest}`;
     identityMap.set(alias, id);
     return alias;

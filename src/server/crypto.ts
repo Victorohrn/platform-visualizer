@@ -17,8 +17,31 @@ export interface EncryptionKeyRing {
   previous?: Buffer;
 }
 
+export interface AuditHmacKeyRing {
+  primary: Buffer;
+  previous?: Buffer;
+}
+
+const RESERVED_INTERNAL_ENV_PREFIXES = [
+  'PV_ENCRYPTION_KEY',
+  'PV_ENTERPRISE_MODE',
+  'PV_REQUIRE_',
+  'PV_ALLOW_',
+  'PV_DISALLOW_',
+  'PV_ALLOWED_',
+  'PV_REDACT_',
+  'PV_TRUSTED_',
+];
+
 export function isEnterpriseMode(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.PV_ENTERPRISE_MODE?.trim().toLowerCase() === 'true';
+  const raw = env.PV_ENTERPRISE_MODE?.trim();
+  if (!raw) return false;
+  const normalized = raw.toLowerCase();
+  if (normalized === 'true') return true;
+  if (normalized === 'false') return false;
+  throw new Error(
+    `PV_ENTERPRISE_MODE="${raw}" is invalid. Use "true" or "false" (never silently downgraded).`,
+  );
 }
 
 export function secretStoragePolicy(env: NodeJS.ProcessEnv = process.env): SecretStoragePolicy {
@@ -76,18 +99,34 @@ export function loadEncryptionKeys(env: NodeJS.ProcessEnv = process.env): Encryp
   return { primary, ...(previous ? { previous } : {}) };
 }
 
-export function loadAuditHmacKey(env: NodeJS.ProcessEnv = process.env): Buffer | undefined {
-  const raw = readSecretFromEnvOrFile(env, 'AUDIT_HMAC_KEY', 'AUDIT_HMAC_KEY_FILE');
-  if (!raw) return undefined;
+function parseHmacKey(raw: string, sourceName: string): Buffer {
   if (raw.length < 32) {
-    throw new Error('AUDIT_HMAC_KEY must be at least 32 characters (for example: openssl rand -hex 32).');
+    throw new Error(`${sourceName} must be at least 32 characters (for example: openssl rand -hex 32).`);
   }
   return Buffer.from(raw, 'utf8');
 }
 
+export function loadAuditHmacKeys(env: NodeJS.ProcessEnv = process.env): AuditHmacKeyRing | undefined {
+  const rawPrimary = readSecretFromEnvOrFile(env, 'AUDIT_HMAC_KEY', 'AUDIT_HMAC_KEY_FILE');
+  const rawPrevious = readSecretFromEnvOrFile(env, 'AUDIT_HMAC_KEY_PREVIOUS', 'AUDIT_HMAC_KEY_PREVIOUS_FILE');
+  if (!rawPrimary) {
+    if (rawPrevious) {
+      throw new Error('AUDIT_HMAC_KEY_PREVIOUS requires AUDIT_HMAC_KEY (or AUDIT_HMAC_KEY_FILE) to be set.');
+    }
+    return undefined;
+  }
+  const primary = parseHmacKey(rawPrimary, 'AUDIT_HMAC_KEY');
+  const previous = rawPrevious ? parseHmacKey(rawPrevious, 'AUDIT_HMAC_KEY_PREVIOUS') : undefined;
+  return { primary, ...(previous ? { previous } : {}) };
+}
+
+export function loadAuditHmacKey(env: NodeJS.ProcessEnv = process.env): Buffer | undefined {
+  return loadAuditHmacKeys(env)?.primary;
+}
+
 export function assertStartupCryptoPolicy(env: NodeJS.ProcessEnv = process.env): void {
   const keys = loadEncryptionKeys(env);
-  const hmacKey = loadAuditHmacKey(env);
+  const hmacKeys = loadAuditHmacKeys(env);
   if (isEnterpriseMode(env)) {
     const policy = secretStoragePolicy(env);
     if (policy !== 'managed_only' && !keys) {
@@ -95,11 +134,69 @@ export function assertStartupCryptoPolicy(env: NodeJS.ProcessEnv = process.env):
         'PV_ENTERPRISE_MODE=true requires PV_ENCRYPTION_KEY (or PV_ENCRYPTION_KEY_FILE) for encryption at rest, or PV_REQUIRE_MANAGED_SECRETS=true.',
       );
     }
-    if (!hmacKey) {
+    if (!hmacKeys) {
       throw new Error(
         'PV_ENTERPRISE_MODE=true requires AUDIT_HMAC_KEY (or AUDIT_HMAC_KEY_FILE) for tamper-evident HMAC audit chaining.',
       );
     }
+  }
+}
+
+export function assertAllowedEnvSecretRef(
+  name: string,
+  context: { scope: 'connector' | 'ai'; connectorType?: string; targetHost?: string },
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  if (RESERVED_INTERNAL_ENV_PREFIXES.some((prefix) => name === prefix || name.startsWith(prefix))) {
+    throw new Error(
+      `Environment variable ${name} is reserved for Platform Visualizer internals and cannot be referenced in ${context.scope} configuration.`,
+    );
+  }
+
+  const rawAllowlist = env.PV_ALLOWED_ENV_REFS?.trim();
+  if (rawAllowlist) {
+    const rules = rawAllowlist
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    let matched = false;
+    for (const rule of rules) {
+      const eq = rule.indexOf('=');
+      if (eq === -1) {
+        if (rule === name) {
+          matched = true;
+          break;
+        }
+        continue;
+      }
+      const varName = rule.slice(0, eq).trim();
+      const binding = rule.slice(eq + 1).trim();
+      if (varName !== name) continue;
+      if (binding.startsWith('type:') && context.connectorType && binding.slice(5).toLowerCase() === context.connectorType.toLowerCase()) {
+        matched = true;
+        break;
+      }
+      if (binding.startsWith('host:') && context.targetHost && binding.slice(5).toLowerCase() === context.targetHost.toLowerCase()) {
+        matched = true;
+        break;
+      }
+      if (binding === 'ai' && context.scope === 'ai') {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      throw new Error(
+        `Environment variable ${name} is not permitted for this ${context.scope} target by PV_ALLOWED_ENV_REFS.`,
+      );
+    }
+    return;
+  }
+
+  if (isEnterpriseMode(env) && !/^PV_(SECRET|CONNECTOR|AI)_[A-Z0-9_]+$/.test(name)) {
+    throw new Error(
+      `In PV_ENTERPRISE_MODE=true, env: references must use PV_SECRET_*, PV_CONNECTOR_*, or PV_AI_* variables (or be explicitly bound via PV_ALLOWED_ENV_REFS).`,
+    );
   }
 }
 

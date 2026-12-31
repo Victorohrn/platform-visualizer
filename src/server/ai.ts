@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { AI_PROVIDERS, type AiProviderId, type StoredAdvisorConfig } from '../shared/advisor.ts';
-import { isEnterpriseMode } from './crypto.ts';
+import { assertAllowedEnvSecretRef, isEnterpriseMode } from './crypto.ts';
 import { assertSafeHostname } from './egress.ts';
+import { HttpError, request } from './io.ts';
 
 export class AiError extends Error {}
 
@@ -108,11 +109,27 @@ function isAllowedAiEnvVar(name: string, config: StoredAdvisorConfig): boolean {
 export function resolveAiKey(config: StoredAdvisorConfig): string {
   const name = /^env:([A-Za-z_][A-Za-z0-9_]*)$/.exec(config.apiKey.trim())?.[1];
   if (name) {
+    const meta = AI_PROVIDERS[config.provider];
+    const effectiveBase = (config.baseUrl || meta.defaultBaseUrl).trim();
+    let targetHost: string | undefined;
+    try {
+      if (effectiveBase) targetHost = new URL(effectiveBase).hostname.toLowerCase();
+    } catch {
+      targetHost = undefined;
+    }
     if (!isAllowedAiEnvVar(name, config)) {
-      const meta = AI_PROVIDERS[config.provider];
       throw new AiError(
         `Environment variable ${name} cannot be referenced by AI provider config. Use a PV_* variable or ${meta.envKey} with the default provider origin.`,
       );
+    }
+    const isDefaultProviderVar =
+      name === meta.envKey && usesDefaultProviderOrigin(config.baseUrl, meta.defaultBaseUrl);
+    if (!isDefaultProviderVar || Boolean(process.env.PV_ALLOWED_ENV_REFS?.trim())) {
+      try {
+        assertAllowedEnvSecretRef(name, { scope: 'ai', targetHost });
+      } catch (error) {
+        throw new AiError(error instanceof Error ? error.message : String(error));
+      }
     }
     const value = process.env[name]?.trim();
     if (!value) throw new AiError(`The environment variable ${name} is not set`);
@@ -265,26 +282,62 @@ export async function generateAiJson<T>(
   // Provider errors can echo secrets, including the full Gemini request URL.
   const { url, headers, body } = adapter.request(config, prompts);
   assertSafeAiUrl(url);
-  let response: Response;
-  try {
-    response = await fetchImpl(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...headers },
-      body: JSON.stringify(body),
-      signal,
-      redirect: 'error',
-    });
-  } catch {
-    if (callerSignal?.aborted) throw new AiError(`${label} request was cancelled.`);
-    if (timeoutSignal.aborted) throw new AiError(`${label} timed out after ${timeoutSeconds} seconds. Try again later.`);
-    throw new AiError(`Could not reach ${label}. Check the base URL and network connection.`);
+  let rawBody: string;
+  if (fetchImpl === fetch) {
+    const parsedUrl = new URL(url);
+    const enterprise = isEnterpriseMode();
+    const isLoopback = LOOPBACK_AI_HOSTS.has(parsedUrl.hostname.toLowerCase());
+    try {
+      const reply = await request(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body,
+        signal,
+        maxBytes: MAX_AI_RESPONSE_BYTES,
+        allowLoopback: !enterprise && isLoopback,
+        allowPlainHttp: !enterprise && (isLoopback || process.env.ALLOW_INSECURE_AI_HTTP === 'true'),
+      });
+      rawBody = reply.body.toString('utf8');
+    } catch (error) {
+      if (callerSignal?.aborted) throw new AiError(`${label} request was cancelled.`);
+      if (timeoutSignal.aborted) throw new AiError(`${label} timed out after ${timeoutSeconds} seconds. Try again later.`);
+      if (error instanceof HttpError) {
+        throw new AiError(`${label} returned HTTP ${error.status}. ${httpAdvice(error.status)}`);
+      }
+      if (error instanceof Error && /byte limit/i.test(error.message)) {
+        throw new AiError(`AI provider response exceeded the ${MAX_AI_RESPONSE_BYTES} byte size limit.`);
+      }
+      throw new AiError(`Could not reach ${label}. Check the base URL and network connection.`);
+    }
+  } else {
+    let response: Response;
+    try {
+      response = await fetchImpl(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+        signal,
+        redirect: 'error',
+      });
+    } catch {
+      if (callerSignal?.aborted) throw new AiError(`${label} request was cancelled.`);
+      if (timeoutSignal.aborted) throw new AiError(`${label} timed out after ${timeoutSeconds} seconds. Try again later.`);
+      throw new AiError(`Could not reach ${label}. Check the base URL and network connection.`);
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new AiError(`${label} returned HTTP ${response.status}. ${httpAdvice(response.status)}`);
+    }
+    try {
+      rawBody = await readBoundedText(response, MAX_AI_RESPONSE_BYTES);
+    } catch (error) {
+      if (error instanceof AiError) throw error;
+      if (callerSignal?.aborted) throw new AiError(`${label} request was cancelled.`);
+      if (timeoutSignal.aborted) throw new AiError(`${label} timed out after ${timeoutSeconds} seconds. Try again later.`);
+      throw new AiError(`${label} returned an invalid JSON report. Retry with a narrower focus or a model that supports JSON output.`);
+    }
   }
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
-    throw new AiError(`${label} returned HTTP ${response.status}. ${httpAdvice(response.status)}`);
-  }
   try {
-    const rawBody = await readBoundedText(response, MAX_AI_RESPONSE_BYTES);
     const text = adapter.extract(JSON.parse(rawBody)).trim();
     const json = text.startsWith('{') ? text : /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(text)?.[1] ?? text;
     return schema.parse(JSON.parse(json));

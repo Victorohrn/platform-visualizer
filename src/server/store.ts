@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,6 +9,7 @@ import {
   auditEventSchema,
   entityChangeSchema,
   incidentSchema,
+  isActiveIncidentStatus,
   monitoringConfigSchema,
   observedEntityStatesSchema,
   playbookSchema,
@@ -22,7 +23,7 @@ import {
   type Playbook,
   type RemediationLedgerEntry,
 } from '../shared/monitoring.ts';
-import type { Config, Snapshot } from './connectors/contract.ts';
+import { snapshotSchema, type Config, type Snapshot } from './connectors/contract.ts';
 import {
   decryptSecret,
   encryptSecret,
@@ -30,9 +31,10 @@ import {
   isEnterpriseMode,
   isEnvReference,
   isHashedPushToken,
-  loadAuditHmacKey,
+  loadAuditHmacKeys,
   loadEncryptionKeys,
   secretStoragePolicy,
+  type AuditHmacKeyRing,
   type EncryptionKeyRing,
 } from './crypto.ts';
 import { isSensitiveKey, redactRecord, redactText } from './monitoring/redact.ts';
@@ -41,6 +43,13 @@ export class IncidentConflictError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'IncidentConflictError';
+  }
+}
+
+export class RetentionPolicyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RetentionPolicyError';
   }
 }
 
@@ -135,6 +144,7 @@ export interface StoreOptions {
   auditStdout?: (line: string) => void;
   encryptionKeys?: EncryptionKeyRing;
   auditHmacKey?: Buffer;
+  auditHmacKeys?: AuditHmacKeyRing;
   secretKeysByType?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
@@ -176,6 +186,16 @@ export interface ErasureResult {
   snapshotsUpdated: number;
   advisorReportsUpdated: number;
   incidentsUpdated: number;
+  entityChangesUpdated: number;
+  entityStatesUpdated: number;
+  connectorMetadataUpdated: number;
+  skippedActiveIncidents: number;
+}
+
+export interface SecretReconciliationResult {
+  connectorsEncrypted: number;
+  pushTokensHashed: number;
+  advisorEncrypted: boolean;
 }
 
 export function hasProtectedRemediation(incident: Pick<Incident, 'plannedRemediations'>): 0 | 1 {
@@ -208,14 +228,20 @@ export class Store {
   private readonly dbFile: string;
   private readonly auditStdout?: (line: string) => void;
   private readonly encryptionKeys?: EncryptionKeyRing;
-  private readonly auditHmacKey?: Buffer;
+  private readonly auditHmacKeys?: AuditHmacKeyRing;
   private readonly secretKeysByType = new Map<string, ReadonlySet<string>>();
   private snapshotRev = 0;
+
+  private get auditHmacKey(): Buffer | undefined {
+    return this.auditHmacKeys?.primary;
+  }
 
   constructor(dataDirectory: string, options: StoreOptions = {}) {
     this.auditStdout = options.auditStdout;
     this.encryptionKeys = options.encryptionKeys ?? loadEncryptionKeys();
-    this.auditHmacKey = options.auditHmacKey ?? loadAuditHmacKey();
+    this.auditHmacKeys =
+      options.auditHmacKeys ??
+      (options.auditHmacKey ? { primary: options.auditHmacKey } : loadAuditHmacKeys());
     if (options.secretKeysByType) {
       for (const [type, keys] of options.secretKeysByType) {
         this.secretKeysByType.set(type, keys);
@@ -231,6 +257,7 @@ export class Store {
     this.db = new DatabaseSync(this.dbFile);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA secure_delete = ON;
       PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS connectors (
         position INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -359,7 +386,23 @@ export class Store {
       ) STRICT;
     `);
     this.migrateSchema();
+    this.initializeEmptyAuditCheckpoint();
     this.hardenDbFiles();
+  }
+
+  private initializeEmptyAuditCheckpoint(): void {
+    if (!this.auditHmacKeys) return;
+    const existing = this.getAuditMetaValue('chain_checkpoint_hmac');
+    if (existing) return;
+    const auditCount = Number(
+      (this.db.prepare('SELECT COUNT(*) AS count FROM audit_log').get() as Row | undefined)?.count ?? 0,
+    );
+    const denialCount = Number(
+      (this.db.prepare('SELECT COUNT(*) AS count FROM audit_denials').get() as Row | undefined)?.count ?? 0,
+    );
+    if (auditCount === 0 && denialCount === 0 && this.getAuditChainAnchor() === 'genesis') {
+      this.updateAuditCheckpointInTransaction();
+    }
   }
 
   private hardenDbFiles(): void {
@@ -524,6 +567,125 @@ export class Store {
     }
     this.hardenDbFiles();
     return { connectorsUpdated, advisorUpdated };
+  }
+
+  reconcileSecretsForPolicy(hashPushTokenFn: (plaintext: string) => string): SecretReconciliationResult {
+    const policy = secretStoragePolicy();
+    let connectorsEncrypted = 0;
+    let pushTokensHashed = 0;
+    let advisorEncrypted = false;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const rows = this.db.prepare('SELECT id, type, config FROM connectors ORDER BY position').all() as Row[];
+      const updateConn = this.db.prepare('UPDATE connectors SET config = ? WHERE id = ?');
+      for (const row of rows) {
+        const id = String(row.id);
+        const type = String(row.type);
+        const rawConfig = JSON.parse(String(row.config)) as Config;
+        let changed = false;
+        const next: Config = {};
+
+        for (const [key, value] of Object.entries(rawConfig)) {
+          if (typeof value !== 'string' || value === '' || !this.isConnectorSecretField(type, key)) {
+            next[key] = value;
+            continue;
+          }
+          if (isEnvReference(value) || isHashedPushToken(value)) {
+            next[key] = value;
+            continue;
+          }
+          if (type === 'push' && key === 'token') {
+            if (policy === 'managed_only') {
+              throw new Error(
+                `Connector "${id}" stores an inline push token, which violates PV_REQUIRE_MANAGED_SECRETS=true. Migrate it to an env:PV_* reference before starting.`,
+              );
+            }
+            const plaintext = isEncryptedSecret(value)
+              ? decryptSecret(value, this.encryptionKeys, `connectors:${id}:${key}`).plaintext
+              : value;
+            next[key] = hashPushTokenFn(plaintext);
+            pushTokensHashed += 1;
+            changed = true;
+            continue;
+          }
+          if (policy === 'managed_only') {
+            throw new Error(
+              `Connector "${id}" field "${key}" contains an inline secret, which violates PV_REQUIRE_MANAGED_SECRETS=true. Migrate it to an env:PV_* reference before starting.`,
+            );
+          }
+          const aad = `connectors:${id}:${key}`;
+          if (isEncryptedSecret(value)) {
+            const { plaintext, needsReencrypt } = decryptSecret(value, this.encryptionKeys, aad);
+            if (needsReencrypt && this.encryptionKeys) {
+              next[key] = encryptSecret(plaintext, this.encryptionKeys.primary, aad);
+              connectorsEncrypted += 1;
+              changed = true;
+            } else {
+              next[key] = value;
+            }
+          } else if (this.encryptionKeys) {
+            next[key] = encryptSecret(value, this.encryptionKeys.primary, aad);
+            connectorsEncrypted += 1;
+            changed = true;
+          } else if (policy === 'encrypted_required') {
+            throw new Error(
+              `Connector "${id}" field "${key}" contains a legacy plaintext secret without PV_ENCRYPTION_KEY configured.`,
+            );
+          } else {
+            next[key] = value;
+          }
+        }
+        if (changed) {
+          updateConn.run(JSON.stringify(next), id);
+        }
+      }
+
+      const advisorRow = this.db.prepare('SELECT config FROM advisor_config WHERE id = 1').get() as Row | undefined;
+      if (advisorRow) {
+        const stored = storedAdvisorConfigSchema.parse(JSON.parse(String(advisorRow.config)));
+        if (stored.apiKey && !isEnvReference(stored.apiKey)) {
+          if (policy === 'managed_only') {
+            throw new Error(
+              'Advisor config contains an inline API key, which violates PV_REQUIRE_MANAGED_SECRETS=true. Migrate it to an env:PV_* reference before starting.',
+            );
+          }
+          const aad = 'advisor_config:1:apiKey';
+          if (isEncryptedSecret(stored.apiKey)) {
+            const { plaintext, needsReencrypt } = decryptSecret(stored.apiKey, this.encryptionKeys, aad);
+            if (needsReencrypt && this.encryptionKeys) {
+              const updated: StoredAdvisorConfig = {
+                ...stored,
+                apiKey: encryptSecret(plaintext, this.encryptionKeys.primary, aad),
+              };
+              this.db
+                .prepare('UPDATE advisor_config SET config = ?, updated_at = ? WHERE id = 1')
+                .run(JSON.stringify(updated), new Date().toISOString());
+              advisorEncrypted = true;
+            }
+          } else if (this.encryptionKeys) {
+            const updated: StoredAdvisorConfig = {
+              ...stored,
+              apiKey: encryptSecret(stored.apiKey, this.encryptionKeys.primary, aad),
+            };
+            this.db
+              .prepare('UPDATE advisor_config SET config = ?, updated_at = ? WHERE id = 1')
+              .run(JSON.stringify(updated), new Date().toISOString());
+            advisorEncrypted = true;
+          } else if (policy === 'encrypted_required') {
+            throw new Error(
+              'Advisor config contains a legacy plaintext API key without PV_ENCRYPTION_KEY configured.',
+            );
+          }
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    this.hardenDbFiles();
+    return { connectorsEncrypted, pushTokensHashed, advisorEncrypted };
   }
 
   private migrateSchema(): void {
@@ -1227,15 +1389,134 @@ export class Store {
     }
   }
 
+  private getAuditMetaValue(key: string): string | undefined {
+    const row = this.db.prepare('SELECT value FROM audit_meta WHERE key = ?').get(key) as Row | undefined;
+    return typeof row?.value === 'string' && row.value.length > 0 ? row.value : undefined;
+  }
+
+  private setAuditMetaValue(key: string, value: string): void {
+    this.db
+      .prepare('INSERT INTO audit_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(key, value);
+  }
+
   private getAuditChainAnchor(): string {
-    const row = this.db.prepare("SELECT value FROM audit_meta WHERE key = 'chain_anchor'").get() as Row | undefined;
-    return typeof row?.value === 'string' && row.value.length > 0 ? row.value : 'genesis';
+    return this.getAuditMetaValue('chain_anchor') ?? 'genesis';
   }
 
   private setAuditChainAnchor(anchor: string): void {
-    this.db
-      .prepare("INSERT INTO audit_meta (key, value) VALUES ('chain_anchor', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-      .run(anchor);
+    this.setAuditMetaValue('chain_anchor', anchor);
+  }
+
+  private computeDenialsDigest(): { count: number; digest: string } {
+    const rows = this.db.prepare('SELECT seq, entry_hash FROM audit_denials ORDER BY seq ASC').all() as Row[];
+    const hasher = createHash('sha256');
+    for (const row of rows) {
+      hasher.update(`${String(row.seq)}:${row.entry_hash === null || row.entry_hash === undefined ? 'NULL' : String(row.entry_hash)}\n`);
+    }
+    return { count: rows.length, digest: hasher.digest('hex') };
+  }
+
+  private computeAuditCheckpointState(): {
+    v: 1;
+    anchor: string;
+    auditCount: number;
+    lastSeq: number;
+    lastHash: string;
+    denialCount: number;
+    denialDigest: string;
+  } {
+    const stats = this.db
+      .prepare('SELECT COUNT(*) AS count, COALESCE(MAX(seq), 0) AS last_seq FROM audit_log')
+      .get() as Row | undefined;
+    const tail = this.db.prepare('SELECT entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1').get() as Row | undefined;
+    const denials = this.computeDenialsDigest();
+    return {
+      v: 1,
+      anchor: this.getAuditChainAnchor(),
+      auditCount: Number(stats?.count ?? 0),
+      lastSeq: Number(stats?.last_seq ?? 0),
+      lastHash: typeof tail?.entry_hash === 'string' ? tail.entry_hash : '',
+      denialCount: denials.count,
+      denialDigest: denials.digest,
+    };
+  }
+
+  private signCheckpointPayload(payload: string, key: Buffer): string {
+    return createHmac('sha256', key).update('pv-audit-checkpoint:v1:').update(payload).digest('hex');
+  }
+
+  private updateAuditCheckpointInTransaction(): void {
+    const payload = JSON.stringify(this.computeAuditCheckpointState());
+    this.setAuditMetaValue('chain_checkpoint', payload);
+    if (this.auditHmacKeys) {
+      this.setAuditMetaValue(
+        'chain_checkpoint_hmac',
+        this.signCheckpointPayload(payload, this.auditHmacKeys.primary),
+      );
+    }
+  }
+
+  private verifyEntryHashAgainstRing(
+    prevHash: string,
+    event: Parameters<typeof computeAuditEntryHash>[1],
+    actualHash: string,
+  ): boolean {
+    if (this.auditHmacKeys) {
+      const primaryExpected = computeAuditEntryHash(prevHash, event, this.auditHmacKeys.primary);
+      if (timingSafeHexEqual(primaryExpected, actualHash)) return true;
+      if (this.auditHmacKeys.previous) {
+        const previousExpected = computeAuditEntryHash(prevHash, event, this.auditHmacKeys.previous);
+        if (timingSafeHexEqual(previousExpected, actualHash)) return true;
+      }
+      return false;
+    }
+    const expected = computeAuditEntryHash(prevHash, event);
+    return timingSafeHexEqual(expected, actualHash);
+  }
+
+  private verifyAuditCheckpointSignature(): {
+    valid: boolean;
+    parsed?: {
+      v: number;
+      anchor: string;
+      auditCount: number;
+      lastSeq: number;
+      lastHash: string;
+      denialCount: number;
+      denialDigest: string;
+    };
+  } {
+    if (!this.auditHmacKeys) return { valid: true };
+    const payload = this.getAuditMetaValue('chain_checkpoint');
+    const mac = this.getAuditMetaValue('chain_checkpoint_hmac');
+    if (!payload || !mac) {
+      return { valid: false };
+    }
+    const primaryMac = this.signCheckpointPayload(payload, this.auditHmacKeys.primary);
+    let macValid = timingSafeHexEqual(primaryMac, mac);
+    if (!macValid && this.auditHmacKeys.previous) {
+      const prevMac = this.signCheckpointPayload(payload, this.auditHmacKeys.previous);
+      macValid = timingSafeHexEqual(prevMac, mac);
+    }
+    if (!macValid) return { valid: false };
+    try {
+      const parsed = JSON.parse(payload) as {
+        v: number;
+        anchor: string;
+        auditCount: number;
+        lastSeq: number;
+        lastHash: string;
+        denialCount: number;
+        denialDigest: string;
+      };
+      if (parsed.v !== 1 || typeof parsed.anchor !== 'string' || typeof parsed.auditCount !== 'number') {
+        return { valid: false };
+      }
+      return { valid: true, parsed };
+    } catch {
+      return { valid: false };
+    }
   }
 
   private insertAuditLogInTransaction(validated: AuditEvent, maxRows = MAX_AUDIT_LOG_ROWS): AuditEvent {
@@ -1285,16 +1566,30 @@ export class Store {
             'SELECT entry_hash FROM audit_log WHERE seq IN (SELECT seq FROM audit_log ORDER BY seq DESC LIMIT -1 OFFSET ?) ORDER BY seq DESC LIMIT 1',
           )
           .get(maxRows) as Row | undefined;
-        this.db
-          .prepare(
-            'DELETE FROM audit_log WHERE seq IN (SELECT seq FROM audit_log ORDER BY seq DESC LIMIT -1 OFFSET ?)',
-          )
-          .run(maxRows);
+        const deletedCount = Number(
+          this.db
+            .prepare(
+              'DELETE FROM audit_log WHERE seq IN (SELECT seq FROM audit_log ORDER BY seq DESC LIMIT -1 OFFSET ?)',
+            )
+            .run(maxRows).changes,
+        );
         if (typeof pruneTarget?.entry_hash === 'string' && pruneTarget.entry_hash.length > 0) {
           this.setAuditChainAnchor(pruneTarget.entry_hash);
         }
+        if (deletedCount > 0) {
+          console.error(
+            JSON.stringify({
+              type: 'security_alert',
+              alert: 'audit_log_row_cap_pruned',
+              deletedCount,
+              maxRows,
+              newAnchor: this.getAuditChainAnchor(),
+            }),
+          );
+        }
       }
     }
+    this.updateAuditCheckpointInTransaction();
     return { ...sanitizedEvent, prevHash, entryHash };
   }
 
@@ -1321,7 +1616,7 @@ export class Store {
       try {
         const existing = this.db
           .prepare(
-            'SELECT seq, id, timestamp, first_timestamp, target_type, target_id, count, metadata FROM audit_denials WHERE actor = ? AND action = ? ORDER BY timestamp DESC, seq DESC LIMIT 1',
+            'SELECT seq, id, timestamp, first_timestamp, client_ip, target_type, target_id, count, metadata FROM audit_denials WHERE actor = ? AND action = ? ORDER BY timestamp DESC, seq DESC LIMIT 1',
           )
           .get(validated.actor, validated.action) as Row | undefined;
 
@@ -1348,10 +1643,22 @@ export class Store {
             : existingTargets.length < MAX_COALESCED_TARGETS
               ? [...existingTargets, currentTarget]
               : existingTargets;
+          const existingIps = Array.isArray(baseMeta.observedIps)
+            ? baseMeta.observedIps.filter((v): v is string => typeof v === 'string')
+            : typeof existing.client_ip === 'string' && existing.client_ip.length > 0
+              ? [existing.client_ip]
+              : [];
+          const observedIps =
+            validated.clientIp && !existingIps.includes(validated.clientIp)
+              ? existingIps.length < MAX_COALESCED_TARGETS
+                ? [...existingIps, validated.clientIp]
+                : existingIps
+              : existingIps;
           const mergedMetadata: Record<string, unknown> = {
             ...baseMeta,
             ...(validated.metadata ?? {}),
             observedTargets,
+            ...(observedIps.length > 0 ? { observedIps } : {}),
             count: nextCount,
             coalescedCount: nextCount,
             firstTimestamp,
@@ -1391,6 +1698,7 @@ export class Store {
           const initialMetadata: Record<string, unknown> = {
             ...(validated.metadata ?? {}),
             observedTargets: [`${validated.targetType}:${validated.targetId}`],
+            ...(validated.clientIp ? { observedIps: [validated.clientIp] } : {}),
             count: 1,
             coalescedCount: 1,
             firstTimestamp: validated.timestamp,
@@ -1439,6 +1747,7 @@ export class Store {
               .run(maxDenialRows);
           }
         }
+        this.updateAuditCheckpointInTransaction();
         this.db.exec('COMMIT');
       } catch (error) {
         this.db.exec('ROLLBACK');
@@ -1470,14 +1779,16 @@ export class Store {
 
     let checked = 0;
     let previousEntryHash: string | undefined;
+    let lastSeq = 0;
     const expectedAnchor = this.getAuditChainAnchor();
 
     for (const row of rows) {
       const id = String(row.id);
       const entryHash = row.entry_hash;
+      lastSeq = Number(row.seq ?? 0);
 
-      if (entryHash === null || entryHash === undefined) {
-        if (previousEntryHash !== undefined) {
+      if (entryHash === null || entryHash === undefined || String(entryHash).length === 0) {
+        if (this.auditHmacKeys || previousEntryHash !== undefined) {
           return { valid: false, checked, brokenAtId: id };
         }
         continue;
@@ -1510,7 +1821,7 @@ export class Store {
         }
       }
 
-      const expectedHash = computeAuditEntryHash(
+      const hashValid = this.verifyEntryHashAgainstRing(
         prevHash,
         {
           id,
@@ -1528,14 +1839,30 @@ export class Store {
           detail: String(row.detail),
           ...(metadata !== undefined ? { metadata } : {}),
         },
-        this.auditHmacKey,
+        String(entryHash),
       );
 
-      if (expectedHash !== String(entryHash)) {
+      if (!hashValid) {
         return { valid: false, checked, brokenAtId: id };
       }
 
       previousEntryHash = String(entryHash);
+    }
+
+    if (this.auditHmacKeys) {
+      const checkpoint = this.verifyAuditCheckpointSignature();
+      if (!checkpoint.valid || !checkpoint.parsed) {
+        return { valid: false, checked, brokenAtId: 'checkpoint' };
+      }
+      const actualLastHash = previousEntryHash ?? '';
+      if (
+        checkpoint.parsed.anchor !== expectedAnchor ||
+        checkpoint.parsed.auditCount !== rows.length ||
+        checkpoint.parsed.lastSeq !== lastSeq ||
+        checkpoint.parsed.lastHash !== actualLastHash
+      ) {
+        return { valid: false, checked, brokenAtId: 'checkpoint' };
+      }
     }
 
     return { valid: true, checked };
@@ -1545,13 +1872,19 @@ export class Store {
     const chain = this.verifyAuditLogChain();
     const denialRows = this.db
       .prepare(
-        'SELECT id, timestamp, actor, role, auth_mode, client_ip, request_id, user_agent, action, target_type, target_id, detail, metadata, entry_hash FROM audit_denials ORDER BY seq ASC',
+        'SELECT seq, id, timestamp, actor, role, auth_mode, client_ip, request_id, user_agent, action, target_type, target_id, detail, metadata, entry_hash FROM audit_denials ORDER BY seq ASC',
       )
       .all() as Row[];
     let denialsChecked = 0;
     let denialsValid = true;
     for (const row of denialRows) {
-      if (row.entry_hash === null || row.entry_hash === undefined) continue;
+      if (row.entry_hash === null || row.entry_hash === undefined || String(row.entry_hash).length === 0) {
+        if (this.auditHmacKeys) {
+          denialsValid = false;
+          break;
+        }
+        continue;
+      }
       denialsChecked += 1;
       let metadata: Record<string, unknown> | undefined;
       if (row.metadata !== null && row.metadata !== undefined) {
@@ -1562,7 +1895,7 @@ export class Store {
           break;
         }
       }
-      const expected = computeAuditEntryHash(
+      const hashValid = this.verifyEntryHashAgainstRing(
         'denial',
         {
           id: String(row.id),
@@ -1580,16 +1913,28 @@ export class Store {
           detail: String(row.detail),
           ...(metadata !== undefined ? { metadata } : {}),
         },
-        this.auditHmacKey,
+        String(row.entry_hash),
       );
-      if (expected !== String(row.entry_hash)) {
+      if (!hashValid) {
         denialsValid = false;
         break;
       }
     }
+    if (denialsValid && this.auditHmacKeys) {
+      const checkpoint = this.verifyAuditCheckpointSignature();
+      const liveDenials = this.computeDenialsDigest();
+      if (
+        !checkpoint.valid ||
+        !checkpoint.parsed ||
+        checkpoint.parsed.denialCount !== liveDenials.count ||
+        checkpoint.parsed.denialDigest !== liveDenials.digest
+      ) {
+        denialsValid = false;
+      }
+    }
     return {
       ...chain,
-      keyed: Boolean(this.auditHmacKey),
+      keyed: Boolean(this.auditHmacKeys),
       anchor: this.getAuditChainAnchor(),
       denialsChecked,
       denialsValid,
@@ -1599,14 +1944,27 @@ export class Store {
 
   pruneRetention(options: RetentionPruneOptions = {}): RetentionPruneResult {
     const nowMs = (options.now ?? new Date()).getTime();
-    const parseDays = (val: number | undefined, envName: string, fallback: number): number => {
-      if (val !== undefined && Number.isFinite(val) && val >= 1) return Math.min(val, 3650);
+    const parseEnvDays = (envName: string): number | undefined => {
       const raw = process.env[envName]?.trim();
       const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
-      return Number.isFinite(parsed) && parsed >= 1 ? Math.min(parsed, 3650) : fallback;
+      return Number.isFinite(parsed) && parsed >= 1 ? Math.min(parsed, 3650) : undefined;
     };
+    const parseDays = (val: number | undefined, envName: string, fallback: number): number => {
+      if (val !== undefined && Number.isFinite(val) && val >= 1) return Math.min(val, 3650);
+      return parseEnvDays(envName) ?? fallback;
+    };
+    const minAuditDays = isEnterpriseMode()
+      ? (parseEnvDays('AUDIT_MIN_RETENTION_DAYS') ?? parseEnvDays('AUDIT_RETENTION_DAYS') ?? 90)
+      : (parseEnvDays('AUDIT_MIN_RETENTION_DAYS') ?? 1);
+    const requestedAuditDays = parseDays(options.auditDays, 'AUDIT_RETENTION_DAYS', 365);
+    if (options.auditDays !== undefined && requestedAuditDays < minAuditDays) {
+      throw new RetentionPolicyError(
+        `Audit retention period (${requestedAuditDays} day(s)) cannot be lower than the configured minimum floor (${minAuditDays} day(s)).`,
+      );
+    }
+
     const cutoffIso = (days: number) => new Date(nowMs - days * 86_400_000).toISOString();
-    const auditCutoff = cutoffIso(parseDays(options.auditDays, 'AUDIT_RETENTION_DAYS', 365));
+    const auditCutoff = cutoffIso(Math.max(requestedAuditDays, minAuditDays));
     const advisorCutoff = cutoffIso(parseDays(options.advisorDays, 'ADVISOR_REPORT_RETENTION_DAYS', 90));
     const incidentCutoff = cutoffIso(parseDays(options.incidentDays, 'INCIDENT_RETENTION_DAYS', 365));
     const changeCutoff = cutoffIso(parseDays(options.changeDays, 'ENTITY_CHANGE_RETENTION_DAYS', 90));
@@ -1643,7 +2001,12 @@ export class Store {
           this.setAuditChainAnchor(lastPrunedAudit.entry_hash);
         }
       }
-      this.db.prepare('DELETE FROM audit_denials WHERE timestamp < ?').run(auditCutoff);
+      const denialsDeleted = Number(
+        this.db.prepare('DELETE FROM audit_denials WHERE timestamp < ?').run(auditCutoff).changes,
+      );
+      if (auditDeleted > 0 || denialsDeleted > 0) {
+        this.updateAuditCheckpointInTransaction();
+      }
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -1653,24 +2016,29 @@ export class Store {
   }
 
   eraseIdentityData(identifier: string): ErasureResult {
-    const needle = identifier.trim().toLowerCase();
-    if (needle.length < 3) {
-      throw new Error('Erasure identifier must be at least 3 characters.');
+    const trimmed = identifier.trim();
+    const needle = trimmed.toLowerCase();
+    if (needle.length < 4) {
+      throw new Error('Erasure identifier must be at least 4 characters.');
     }
-    const scrubString = (input: string): string => {
+    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const boundaryPattern = new RegExp(`(?<![A-Za-z0-9._%+-])${escaped}(?![A-Za-z0-9_%+-]|\\.[A-Za-z0-9_%+-])`, 'gi');
+    const scrubText = (input: string): string => {
       if (!input.toLowerCase().includes(needle)) return input;
-      const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      return input.replace(new RegExp(escaped, 'gi'), '[ERASED]');
+      if (input.trim().toLowerCase() === needle) return '[ERASED]';
+      return input.replace(boundaryPattern, '[ERASED]');
     };
-    const scrubJson = (value: unknown): { next: unknown; changed: boolean } => {
+    const scrubOptText = (input: string | undefined): string | undefined =>
+      input === undefined ? undefined : scrubText(input);
+    const scrubUnknownStrings = (value: unknown): { next: unknown; changed: boolean } => {
       if (typeof value === 'string') {
-        const next = scrubString(value);
+        const next = scrubText(value);
         return { next, changed: next !== value };
       }
       if (Array.isArray(value)) {
         let changed = false;
         const next = value.map((item) => {
-          const res = scrubJson(item);
+          const res = scrubUnknownStrings(item);
           if (res.changed) changed = true;
           return res.next;
         });
@@ -1680,7 +2048,7 @@ export class Store {
         let changed = false;
         const out: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(value)) {
-          const res = scrubJson(v);
+          const res = scrubUnknownStrings(v);
           if (res.changed) changed = true;
           out[k] = res.next;
         }
@@ -1692,43 +2060,313 @@ export class Store {
     let snapshotsUpdated = 0;
     let advisorReportsUpdated = 0;
     let incidentsUpdated = 0;
+    let entityChangesUpdated = 0;
+    let entityStatesUpdated = 0;
+    let connectorMetadataUpdated = 0;
+    let skippedActiveIncidents = 0;
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const connRows = this.db
-        .prepare('SELECT id, snapshot FROM connectors WHERE snapshot IS NOT NULL')
+        .prepare('SELECT id, snapshot, last_error, warnings FROM connectors')
         .all() as Row[];
-      const updConn = this.db.prepare('UPDATE connectors SET snapshot = ? WHERE id = ?');
+      const updConnSnap = this.db.prepare('UPDATE connectors SET snapshot = ? WHERE id = ?');
+      const updConnMeta = this.db.prepare('UPDATE connectors SET last_error = ?, warnings = ? WHERE id = ?');
       for (const row of connRows) {
-        const parsed: unknown = JSON.parse(String(row.snapshot));
-        const res = scrubJson(parsed);
-        if (res.changed) {
-          updConn.run(JSON.stringify(res.next), String(row.id));
-          snapshotsUpdated += 1;
+        const id = String(row.id);
+        if (row.snapshot !== null && row.snapshot !== undefined) {
+          const snapshot = snapshotSchema.parse(JSON.parse(String(row.snapshot)));
+          let snapChanged = false;
+          const entities = snapshot.entities.map((entity) => {
+            const name = scrubText(entity.name);
+            const group = scrubOptText(entity.group);
+            let attrsChanged = false;
+            let nextAttrs = entity.attributes;
+            if (entity.attributes) {
+              const out: Record<string, string | number | boolean> = {};
+              for (const [k, v] of Object.entries(entity.attributes)) {
+                if (typeof v === 'string') {
+                  const scrubbed = scrubText(v);
+                  if (scrubbed !== v) attrsChanged = true;
+                  out[k] = scrubbed;
+                } else {
+                  out[k] = v;
+                }
+              }
+              if (attrsChanged) nextAttrs = out;
+            }
+            if (name === entity.name && group === entity.group && !attrsChanged) return entity;
+            snapChanged = true;
+            return {
+              ...entity,
+              name,
+              ...(group !== undefined ? { group } : {}),
+              ...(nextAttrs !== undefined ? { attributes: nextAttrs } : {}),
+            };
+          });
+          const links = snapshot.links.map((link) => {
+            const detail = scrubOptText(link.detail);
+            if (detail === link.detail) return link;
+            snapChanged = true;
+            return { ...link, ...(detail !== undefined ? { detail } : {}) };
+          });
+          let access = snapshot.access;
+          if (access) {
+            let accessChanged = false;
+            const identities = access.identities.map((ident) => {
+              const name = scrubText(ident.name);
+              const email = scrubOptText(ident.email);
+              if (name === ident.name && email === ident.email) return ident;
+              accessChanged = true;
+              return { ...ident, name, ...(email !== undefined ? { email } : {}) };
+            });
+            const scopes = access.scopes.map((scope) => {
+              const name = scrubText(scope.name);
+              if (name === scope.name) return scope;
+              accessChanged = true;
+              return { ...scope, name };
+            });
+            const grants = access.grants.map((grant) => {
+              const role = scrubText(grant.role);
+              const limits = scrubOptText(grant.limits);
+              if (role === grant.role && limits === grant.limits) return grant;
+              accessChanged = true;
+              return { ...grant, role, ...(limits !== undefined ? { limits } : {}) };
+            });
+            if (accessChanged) {
+              snapChanged = true;
+              access = { identities, scopes, grants };
+            }
+          }
+          if (snapChanged) {
+            const validated = snapshotSchema.parse({
+              entities,
+              links,
+              ...(access !== undefined ? { access } : {}),
+            });
+            updConnSnap.run(JSON.stringify(validated), id);
+            snapshotsUpdated += 1;
+          }
+        }
+
+        const rawLastError = typeof row.last_error === 'string' ? row.last_error : null;
+        const nextLastError = rawLastError !== null ? scrubText(rawLastError) : null;
+        const rawWarnings = JSON.parse(String(row.warnings)) as string[];
+        const nextWarnings = rawWarnings.map((w) => scrubText(w));
+        const warningsChanged = nextWarnings.some((w, i) => w !== rawWarnings[i]);
+        if (nextLastError !== rawLastError || warningsChanged) {
+          updConnMeta.run(nextLastError, JSON.stringify(nextWarnings), id);
+          connectorMetadataUpdated += 1;
         }
       }
 
       const reportRows = this.db.prepare('SELECT id, report FROM advisor_reports').all() as Row[];
       const updRep = this.db.prepare('UPDATE advisor_reports SET report = ? WHERE id = ?');
       for (const row of reportRows) {
-        const parsed: unknown = JSON.parse(String(row.report));
-        const res = scrubJson(parsed);
-        if (res.changed) {
-          updRep.run(JSON.stringify(res.next), String(row.id));
+        const report = advisorReportSchema.parse(JSON.parse(String(row.report)));
+        let changed = false;
+        const executiveSummary = scrubText(report.executiveSummary);
+        const focus = scrubOptText(report.focus);
+        if (executiveSummary !== report.executiveSummary || focus !== report.focus) changed = true;
+        const recommendations = report.recommendations.map((rec) => {
+          const title = scrubText(rec.title);
+          const recSummary = scrubText(rec.summary);
+          const rationale = scrubText(rec.rationale);
+          const steps = rec.steps.map((s) => scrubText(s));
+          const affectedEntities = rec.affectedEntities.map((a) => scrubText(a));
+          const stepsChanged = steps.some((s, i) => s !== rec.steps[i]);
+          const affectedChanged = affectedEntities.some((a, i) => a !== rec.affectedEntities[i]);
+          if (
+            title === rec.title &&
+            recSummary === rec.summary &&
+            rationale === rec.rationale &&
+            !stepsChanged &&
+            !affectedChanged
+          ) {
+            return rec;
+          }
+          changed = true;
+          return { ...rec, title, summary: recSummary, rationale, steps, affectedEntities };
+        });
+        if (changed) {
+          const validated = advisorReportSchema.parse({
+            ...report,
+            executiveSummary,
+            ...(focus !== undefined ? { focus } : {}),
+            recommendations,
+          });
+          updRep.run(JSON.stringify(validated), String(row.id));
           advisorReportsUpdated += 1;
         }
       }
 
-      const incRows = this.db.prepare('SELECT id, incident FROM incidents').all() as Row[];
+      const incRows = this.db
+        .prepare('SELECT id, has_protected_remediation, incident FROM incidents')
+        .all() as Row[];
       const updInc = this.db.prepare('UPDATE incidents SET incident = ? WHERE id = ?');
       for (const row of incRows) {
-        const parsed: unknown = JSON.parse(String(row.incident));
-        const res = scrubJson(parsed);
-        if (res.changed) {
-          updInc.run(JSON.stringify(res.next), String(row.id));
+        const incident = incidentSchema.parse(JSON.parse(String(row.incident)));
+        if (isActiveIncidentStatus(incident.status)) {
+          skippedActiveIncidents += 1;
+          continue;
+        }
+        // Never scrub SoD / accountability attribution fields (triggeredBy, approvedBy, resolvedBy, playbookUpdatedBy, configUpdatedBy) or schema discriminators.
+        let changed = false;
+        const entityName = scrubText(incident.entityName);
+        const group = scrubOptText(incident.group);
+        const triggerReason = scrubText(incident.triggerReason);
+        const lastError = scrubOptText(incident.lastError);
+        if (
+          entityName !== incident.entityName ||
+          group !== incident.group ||
+          triggerReason !== incident.triggerReason ||
+          lastError !== incident.lastError
+        ) {
+          changed = true;
+        }
+        const timeline = incident.timeline.map((entry) => {
+          const title = scrubText(entry.title);
+          const detail = scrubText(entry.detail);
+          const dataRes = entry.data ? scrubUnknownStrings(entry.data) : { next: entry.data, changed: false };
+          if (title === entry.title && detail === entry.detail && !dataRes.changed) return entry;
+          changed = true;
+          return {
+            ...entry,
+            title,
+            detail,
+            ...(dataRes.next !== undefined ? { data: dataRes.next as Record<string, unknown> } : {}),
+          };
+        });
+        const plannedRemediations = incident.plannedRemediations.map((rem) => {
+          const rationale = scrubText(rem.rationale);
+          const result = scrubOptText(rem.result);
+          if (rationale === rem.rationale && result === rem.result) return rem;
+          changed = true;
+          return { ...rem, rationale, ...(result !== undefined ? { result } : {}) };
+        });
+        let rca = incident.rca;
+        if (rca) {
+          const summary = scrubText(rca.summary);
+          const rootCause = scrubText(rca.rootCause);
+          const evidence = rca.evidence.map((e) => scrubText(e));
+          const restorationActions = rca.restorationActions.map((a) => scrubText(a));
+          const preventiveActions = rca.preventiveActions.map((a) => scrubText(a));
+          const corrSummary = scrubText(rca.changeCorrelation.summary);
+          const suspected = rca.changeCorrelation.suspectedChange
+            ? {
+                ...rca.changeCorrelation.suspectedChange,
+                description: scrubText(rca.changeCorrelation.suspectedChange.description),
+                ...(rca.changeCorrelation.suspectedChange.actor !== undefined
+                  ? { actor: scrubText(rca.changeCorrelation.suspectedChange.actor) }
+                  : {}),
+                ...(rca.changeCorrelation.suspectedChange.diff !== undefined
+                  ? { diff: rca.changeCorrelation.suspectedChange.diff.map((d) => scrubText(d)) }
+                  : {}),
+              }
+            : undefined;
+          const nextRca = {
+            ...rca,
+            summary,
+            rootCause,
+            evidence,
+            restorationActions,
+            preventiveActions,
+            changeCorrelation: {
+              ...rca.changeCorrelation,
+              summary: corrSummary,
+              ...(suspected !== undefined ? { suspectedChange: suspected } : {}),
+            },
+          };
+          if (JSON.stringify(nextRca) !== JSON.stringify(rca)) {
+            changed = true;
+            rca = nextRca;
+          }
+        }
+        if (changed) {
+          const validated = incidentSchema.parse({
+            ...incident,
+            entityName,
+            ...(group !== undefined ? { group } : {}),
+            triggerReason,
+            ...(lastError !== undefined ? { lastError } : {}),
+            timeline,
+            plannedRemediations,
+            ...(rca !== undefined ? { rca } : {}),
+          });
+          updInc.run(JSON.stringify(validated), String(row.id));
           incidentsUpdated += 1;
         }
       }
+
+      const changeRows = this.db.prepare('SELECT id, change FROM entity_changes').all() as Row[];
+      const updChange = this.db.prepare('UPDATE entity_changes SET change = ? WHERE id = ?');
+      for (const row of changeRows) {
+        const change = entityChangeSchema.parse(JSON.parse(String(row.change)));
+        const entityName = scrubText(change.entityName);
+        const group = scrubOptText(change.group);
+        const summary = scrubText(change.summary);
+        const beforeRes = change.before ? scrubUnknownStrings(change.before) : { next: change.before, changed: false };
+        const afterRes = change.after ? scrubUnknownStrings(change.after) : { next: change.after, changed: false };
+        if (
+          entityName !== change.entityName ||
+          group !== change.group ||
+          summary !== change.summary ||
+          beforeRes.changed ||
+          afterRes.changed
+        ) {
+          const validated = entityChangeSchema.parse({
+            ...change,
+            entityName,
+            ...(group !== undefined ? { group } : {}),
+            summary,
+            ...(beforeRes.next !== undefined ? { before: beforeRes.next as Record<string, unknown> } : {}),
+            ...(afterRes.next !== undefined ? { after: afterRes.next as Record<string, unknown> } : {}),
+          });
+          updChange.run(JSON.stringify(validated), String(row.id));
+          entityChangesUpdated += 1;
+        }
+      }
+
+      const stateRow = this.db.prepare('SELECT states FROM entity_states WHERE id = 1').get() as Row | undefined;
+      if (stateRow) {
+        const states = observedEntityStatesSchema.parse(JSON.parse(String(stateRow.states)));
+        let statesChanged = false;
+        const nextStates: Record<string, ObservedEntityState> = {};
+        for (const [key, state] of Object.entries(states)) {
+          const name = scrubText(state.name);
+          const group = scrubOptText(state.group);
+          let attrsChanged = false;
+          const nextAttrs: Record<string, string | number | boolean> = {};
+          for (const [ak, av] of Object.entries(state.attributes)) {
+            if (typeof av === 'string') {
+              const scrubbed = scrubText(av);
+              if (scrubbed !== av) attrsChanged = true;
+              nextAttrs[ak] = scrubbed;
+            } else {
+              nextAttrs[ak] = av;
+            }
+          }
+          if (name !== state.name || group !== state.group || attrsChanged) {
+            statesChanged = true;
+            nextStates[key] = {
+              ...state,
+              name,
+              ...(group !== undefined ? { group } : {}),
+              attributes: nextAttrs,
+            };
+          } else {
+            nextStates[key] = state;
+          }
+        }
+        if (statesChanged) {
+          const validated = observedEntityStatesSchema.parse(nextStates);
+          this.db
+            .prepare('UPDATE entity_states SET states = ?, updated_at = ? WHERE id = 1')
+            .run(JSON.stringify(validated), new Date().toISOString());
+          entityStatesUpdated = 1;
+        }
+      }
+
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -1736,7 +2374,15 @@ export class Store {
     }
 
     if (snapshotsUpdated > 0) this.snapshotRev += 1;
-    return { snapshotsUpdated, advisorReportsUpdated, incidentsUpdated };
+    return {
+      snapshotsUpdated,
+      advisorReportsUpdated,
+      incidentsUpdated,
+      entityChangesUpdated,
+      entityStatesUpdated,
+      connectorMetadataUpdated,
+      skippedActiveIncidents,
+    };
   }
 
   listAuditEvents(limit = 200, options?: { outcome?: AuditOutcome }): AuditEvent[] {
@@ -2449,6 +3095,13 @@ function computeAuditEntryHash(
   });
   const hasher = hmacKey ? createHmac('sha256', hmacKey) : createHash('sha256');
   return hasher.update(payload).digest('hex');
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
 }
 
 function parseOptionalMetadata(raw: unknown): Record<string, unknown> | undefined {
