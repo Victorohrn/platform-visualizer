@@ -2382,13 +2382,14 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
       },
       version: 1,
     });
-    // Active incident + ledger row must keep their target key intact during erasure (Fable R7 P3-C)
+    // Active incident on a separate entity keeps ALL its target ledger rows unified (Fable R8 P3-3)
+    const activeTargetId = `${conn1}:vm:active-dana@corp.example`;
     store.createIncident({
       id: 'inc-dana-active',
-      entityId: resolvedId,
-      canonicalTargetKey: `entity:${resolvedId}`,
+      entityId: activeTargetId,
+      canonicalTargetKey: `entity:${activeTargetId}`,
       entityKind: 'vm',
-      entityName: 'workstation (dana@corp.example)',
+      entityName: 'active (dana@corp.example)',
       correlatedEntityIds: [],
       playbookId: 'pb-1',
       playbookName: 'Restart',
@@ -2416,10 +2417,20 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
       outcome: 'executed',
     });
     store.recordRemediationAttempt({
+      id: 'rl-dana-active-prior',
+      timestamp: '2026-12-30T00:04:00.000Z',
+      canonicalTargetKey: `entity:${activeTargetId}`,
+      entityId: activeTargetId,
+      incidentId: 'inc-dana-prior-closed',
+      operationId: 'op-2a',
+      action: 'k8s_restart_workload',
+      outcome: 'executed',
+    });
+    store.recordRemediationAttempt({
       id: 'rl-dana-active',
       timestamp: '2026-12-30T00:06:00.000Z',
-      canonicalTargetKey: `entity:${resolvedId}`,
-      entityId: resolvedId,
+      canonicalTargetKey: `entity:${activeTargetId}`,
+      entityId: activeTargetId,
       incidentId: 'inc-dana-active',
       operationId: 'op-2',
       action: 'k8s_restart_workload',
@@ -2463,16 +2474,142 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
       };
       assert.doesNotMatch(JSON.stringify(resolvedLedger), /dana@corp\.example/i);
       assert.equal(resolvedLedger.entity_id, postResolvedId);
-      const activeLedger = rawCheck.prepare("SELECT entity_id, canonical_target_key FROM remediation_ledger WHERE id = 'rl-dana-active'").get() as {
+      const activeLedger = rawCheck.prepare("SELECT entity_id, canonical_target_key FROM remediation_ledger WHERE id IN ('rl-dana-active', 'rl-dana-active-prior')").all() as {
         entity_id: string;
         canonical_target_key: string;
-      };
-      assert.equal(activeLedger.canonical_target_key, `entity:${resolvedId}`, 'active incident ledger budget key must stay untouched');
+      }[];
+      assert.equal(activeLedger.length, 2);
+      assert.ok(activeLedger.every((r) => r.canonical_target_key === `entity:${activeTargetId}`), 'all ledger rows sharing an active incident target key must stay unified');
     } finally {
       rawCheck.close();
     }
 
     store.close();
+  });
+
+  test('GDPR erasure preserves reserved-key trust boundaries, EXCLUSIVE_KEYS, normalized address matching, external: address/network IDs, and ephemeral non-reversible hashes (Astra R8 P2 + Fable R8 P2/P3)', () => {
+    // 1. Reserved-key trust separation: authoritative proxmox + untrusted push sharing `pve-node:dana-laptop`
+    //    must stay 2 entities before AND after erasure, and post-erasure push carrying the erased key must NOT merge.
+    const d1 = mkdtempSync(join(rootTmp, 'r8-reserved-key-'));
+    const s1 = new Store(d1);
+    const pveId = s1.create({ type: 'proxmox', name: 'PVE', enabled: true, intervalMinutes: 15, config: {} });
+    const pushId = s1.create({ type: 'push', name: 'UntrustedPush', enabled: true, intervalMinutes: 15, config: {} });
+    s1.recordSuccess(
+      pveId,
+      {
+        entities: [{ id: 'node:1', kind: 'hypervisor', name: 'pve1', keys: ['pve-node:dana-laptop'], status: 'up' }],
+        links: [],
+      },
+      [],
+    );
+    s1.recordSuccess(
+      pushId,
+      {
+        entities: [
+          {
+            id: 'spoof:1',
+            kind: 'hypervisor',
+            name: 'spoofed',
+            keys: ['pve-node:dana-laptop'],
+            addresses: ['10.6.6.6'],
+            attributes: { injected: 'true' },
+            status: 'up',
+          },
+        ],
+        links: [],
+      },
+      [],
+    );
+    assert.equal(resolveSources(s1.snapshots()).topology.entities.length, 2, 'must be 2 entities before erasure');
+    s1.eraseIdentityData('dana-laptop');
+    const postSnaps1 = s1.snapshots();
+    const pveKeyAfter = postSnaps1.find((s) => s.connectorId === pveId)!.snapshot.entities[0]!.keys![0]!;
+    assert.match(pveKeyAfter, /^pve-node:erased-key:[0-9a-f]{12}$/, 'reserved prefix pve-node: must be preserved');
+    assert.equal(resolveSources(postSnaps1).topology.entities.length, 2, 'push MUST still be blocked from merging onto reserved key after erasure');
+    // Post-erasure push submitting the exact erased key MUST STILL stay 2 entities
+    s1.recordSuccess(
+      pushId,
+      {
+        entities: [{ id: 'spoof:2', kind: 'hypervisor', name: 'spoof2', keys: [pveKeyAfter], status: 'up' }],
+        links: [],
+      },
+      [],
+    );
+    assert.equal(resolveSources(s1.snapshots()).topology.entities.length, 2, 'post-erasure push with erased reserved key must NOT merge');
+    s1.close();
+
+    // 2. EXCLUSIVE_KEYS separation: two VMs sharing machine-id with distinct gcp: keys must stay 2 entities
+    const d2 = mkdtempSync(join(rootTmp, 'r8-exclusive-keys-'));
+    const s2 = new Store(d2);
+    const gcpId = s2.create({ type: 'gcp', name: 'GCP', enabled: true, intervalMinutes: 15, config: {} });
+    s2.recordSuccess(
+      gcpId,
+      {
+        entities: [
+          { id: 'vm1', kind: 'vm', name: 'vm1', keys: ['machine-id:shared-dana', 'gcp:vm1-dana'], status: 'up' },
+          { id: 'vm2', kind: 'vm', name: 'vm2', keys: ['machine-id:shared-dana', 'gcp:vm2-dana'], status: 'up' },
+        ],
+        links: [],
+      },
+      [],
+    );
+    assert.equal(resolveSources(s2.snapshots()).topology.entities.length, 2);
+    s2.eraseIdentityData('dana');
+    assert.equal(resolveSources(s2.snapshots()).topology.entities.length, 2, 'distinct exclusive gcp: keys must stay 2 VMs after erasure');
+    s2.close();
+
+    // 3. Mixed-case address equivalence + external: address & @network ID continuity (zero appeared/disappeared churn)
+    const d3 = mkdtempSync(join(rootTmp, 'r8-addr-external-'));
+    const s3 = new Store(d3);
+    const invId = s3.create({ type: 'inventory', name: 'Inv', enabled: true, intervalMinutes: 15, config: {} });
+    s3.recordSuccess(
+      invId,
+      {
+        entities: [
+          { id: 'net:dana-lan', kind: 'network', name: 'dana-lan', cidr: '10.99.0.0/24', status: 'up' },
+          { id: 'vm:1', kind: 'vm', name: 'workstation', addresses: ['dana-laptop.corp.example'], status: 'up' },
+          { id: 'svc:1', kind: 'service', name: 'caller', status: 'up' },
+        ],
+        links: [
+          { from: 'svc:1', to: 'net:dana-lan', relation: 'attached_to' },
+          { from: 'svc:1', to: { address: 'DANA-LAPTOP.corp.example', port: 443 }, relation: 'connects_to' },
+          { from: 'svc:1', to: { address: 'ext-dana.corp.example', port: 8443 }, relation: 'connects_to' },
+          { from: 'svc:1', to: { address: '10.99.0.42', port: 5432 }, relation: 'connects_to' },
+        ],
+      },
+      [],
+    );
+    const connTypes3 = new Map([[invId, 'inventory']]);
+    const pre3 = resolveSources(s3.snapshots());
+    const init3 = diffTopologyStates(undefined, pre3.topology, connTypes3, '2026-12-30T00:00:00.000Z');
+    s3.saveEntityStates(init3.next);
+
+    s3.eraseIdentityData('dana-laptop.corp.example');
+    s3.eraseIdentityData('ext-dana.corp.example');
+    s3.eraseIdentityData('dana-lan');
+
+    const post3 = resolveSources(s3.snapshots());
+    const postDiff3 = diffTopologyStates(s3.getEntityStates()!, post3.topology, connTypes3, '2026-12-30T00:10:00.000Z');
+    const churn3 = postDiff3.changes.filter((c) => c.changeType === 'appeared' || c.changeType === 'disappeared');
+    assert.equal(churn3.length, 0, 'mixed-case address + external: address + external:@network erasure must produce ZERO appeared/disappeared churn');
+    assert.doesNotMatch(JSON.stringify(s3.snapshots()), /dana-laptop\.corp\.example|ext-dana\.corp\.example|dana-lan/i);
+    assert.doesNotMatch(JSON.stringify(s3.getEntityStates()), /dana-laptop\.corp\.example|ext-dana\.corp\.example|dana-lan/i);
+    s3.close();
+
+    // 4. Ephemeral per-erasure HMAC produces distinct unpredictable tokens across independent erasures
+    const runOnce = (suffix: string): string => {
+      const dir = mkdtempSync(join(rootTmp, `r8-ephemeral-${suffix}-`));
+      const st = new Store(dir);
+      const cid = st.create({ type: 'inventory', name: 'Inv', enabled: true, intervalMinutes: 15, config: {} });
+      st.recordSuccess(cid, { entities: [{ id: 'e1', kind: 'vm', name: 'n', keys: ['host:alice.example'], status: 'up' }], links: [] }, []);
+      st.eraseIdentityData('alice.example');
+      const key = st.snapshots()[0]!.snapshot.entities[0]!.keys![0]!;
+      st.close();
+      return key;
+    };
+    const keyRun1 = runOnce('a');
+    const keyRun2 = runOnce('b');
+    assert.notEqual(keyRun1, keyRun2, 'erased key hashes must use a fresh ephemeral HMAC key per erasure');
   });
 
   test('PV_REQUIRE_MANAGED_SECRETS=true rejects inline push tokens on creation and hashed inline push tokens at startup reconciliation', async () => {

@@ -38,6 +38,7 @@ import {
   type EncryptionKeyRing,
 } from './crypto.ts';
 import { isSensitiveKey, redactRecord, redactText } from './monitoring/redact.ts';
+import { normalizeAddress } from './net.ts';
 
 export class IncidentConflictError extends Error {
   constructor(message: string) {
@@ -2488,10 +2489,18 @@ export class Store {
     let connectorMetadataUpdated = 0;
     let skippedActiveIncidents = 0;
 
+    // Fresh per-erasure ephemeral 256-bit HMAC key (never persisted) so opaque replacements
+    // preserve graph/cross-connector equivalence within this erasure run without allowing
+    // offline preimage confirmation or post-erasure key guessing (true cryptographic erasure).
+    const erasureSecret = randomBytes(32);
+    const erasureTag = (input: string, len = 12): string =>
+      createHmac('sha256', erasureSecret).update(input).digest('hex').slice(0, len);
+
     const globalEntityIdMap = new Map<string, string>();
     const globalKeyMap = new Map<string, string>();
     const globalAddrMap = new Map<string, string>();
     const globalRedundantMap = new Map<string, string>();
+    const erasedExternalNameTargets = new Set<string>();
     const knownConnectorIds = new Set<string>();
     const rekeyGlobalEntityId = (origId: string): string => {
       const mapped = globalEntityIdMap.get(origId);
@@ -2503,8 +2512,27 @@ export class Store {
       }
       if (origId.startsWith('external:')) {
         const inner = origId.slice('external:'.length);
+        const lastAt = inner.lastIndexOf('@');
+        if (lastAt > 0) {
+          const hostPart = inner.slice(0, lastAt);
+          const netPart = inner.slice(lastAt + 1);
+          const netLooksResolved =
+            globalEntityIdMap.has(netPart) || [...knownConnectorIds].some((cid) => netPart.startsWith(`${cid}:`));
+          if (netLooksResolved) {
+            const nextHost = globalAddrMap.get(normalizeAddress(hostPart)) ?? scrubText(hostPart);
+            const nextNet = rekeyGlobalEntityId(netPart);
+            if (nextHost !== hostPart || nextNet !== netPart) return `external:${nextHost}@${nextNet}`;
+            return origId;
+          }
+        }
+        if (erasedExternalNameTargets.has(inner)) {
+          return `external:${scrubText(inner)}`;
+        }
+        const mappedAddr = globalAddrMap.get(normalizeAddress(inner));
+        if (mappedAddr) return `external:${mappedAddr}`;
         const nextInner = scrubText(inner);
         if (nextInner !== inner) return `external:${nextInner}`;
+        return origId;
       }
       if (origId.startsWith('client:')) {
         const inner = origId.slice('client:'.length);
@@ -2517,14 +2545,13 @@ export class Store {
         if (origId.startsWith(prefix)) {
           const rest = origId.slice(prefix.length);
           const mappedRest =
-            globalEntityIdMap.get(rest) ??
-            `erased-ref:${createHash('sha256').update(`${connId}:${rest}`).digest('hex').slice(0, 12)}`;
+            globalEntityIdMap.get(rest) ?? `erased-ref:${erasureTag(`${connId}:${rest}`)}`;
           const qualified = `${prefix}${mappedRest}`;
           globalEntityIdMap.set(origId, qualified);
           return qualified;
         }
       }
-      const opaque = `erased-ref:${createHash('sha256').update(`entity:${origId}`).digest('hex').slice(0, 12)}`;
+      const opaque = `erased-ref:${erasureTag(`entity:${origId}`)}`;
       globalEntityIdMap.set(origId, opaque);
       return opaque;
     };
@@ -2539,7 +2566,7 @@ export class Store {
         if (nextKey !== k) {
           changed = true;
           if (Object.prototype.hasOwnProperty.call(out, nextKey)) {
-            nextKey = `${nextKey}:${createHash('sha256').update(k).digest('hex').slice(0, 8)}`;
+            nextKey = `${nextKey}:${erasureTag(`attr:${k}`, 8)}`;
           }
         }
         if (typeof v === 'string') {
@@ -2570,13 +2597,15 @@ export class Store {
           parsedSnapshots.set(id, snap);
           for (const e of snap.entities) {
             for (const k of e.keys ?? []) existingGlobalKeys.add(k);
-            for (const a of e.addresses ?? []) existingGlobalAddrs.add(a);
+            for (const a of e.addresses ?? []) existingGlobalAddrs.add(normalizeAddress(a));
             for (const l of e.listens ?? []) {
-              if (l.address) existingGlobalAddrs.add(l.address);
+              if (l.address) existingGlobalAddrs.add(normalizeAddress(l.address));
             }
           }
           for (const l of snap.links) {
             if (typeof l.redundant === 'string') existingGlobalRedundant.add(l.redundant);
+            if (typeof l.from !== 'string' && 'address' in l.from) existingGlobalAddrs.add(normalizeAddress(l.from.address));
+            if (typeof l.to !== 'string' && 'address' in l.to) existingGlobalAddrs.add(normalizeAddress(l.to.address));
           }
         }
       }
@@ -2590,19 +2619,34 @@ export class Store {
       ): string => {
         const existing = map.get(orig);
         if (existing) return existing;
-        let candidate = `${prefix}:${createHash('sha256').update(`${hashScope}:${orig}`).digest('hex').slice(0, 12)}`;
+        let candidate = `${prefix}:${erasureTag(`${hashScope}:${orig}`)}`;
         let suffix = 2;
         while (existingSet.has(candidate)) {
-          candidate = `${prefix}:${createHash('sha256').update(`${hashScope}:${orig}:${suffix++}`).digest('hex').slice(0, 12)}`;
+          candidate = `${prefix}:${erasureTag(`${hashScope}:${orig}:${suffix++}`)}`;
         }
         map.set(orig, candidate);
         existingSet.add(candidate);
         return candidate;
       };
-      const remapSharedKey = (k: string): string =>
-        globalKeyMap.get(k) ?? (scrubText(k) !== k ? allocOpaque(globalKeyMap, existingGlobalKeys, 'erased-key', 'global-key', k) : k);
-      const remapSharedAddr = (addr: string): string =>
-        globalAddrMap.get(addr) ?? (scrubText(addr) !== addr ? allocOpaque(globalAddrMap, existingGlobalAddrs, 'erased-addr', 'global-addr', addr) : addr);
+      // Preserve key scheme prefixes (e.g. `pve-node:`, `tailnet:`, `gcp:`, `machine-id:`, `host:`)
+      // when the scheme prefix itself does not contain the erased identifier so resolver trust
+      // boundaries (`isReservedAuthoritativeKey`), `EXCLUSIVE_KEYS`, and key ordering remain intact.
+      const remapSharedKey = (k: string): string => {
+        const existing = globalKeyMap.get(k);
+        if (existing) return existing;
+        if (scrubText(k) === k) return k;
+        const colonIdx = k.indexOf(':');
+        const scheme = colonIdx > 0 ? k.slice(0, colonIdx) : '';
+        const prefix = scheme && scrubText(scheme) === scheme ? `${scheme}:erased-key` : 'erased-key';
+        return allocOpaque(globalKeyMap, existingGlobalKeys, prefix, 'global-key', k);
+      };
+      const remapSharedAddr = (addr: string): string => {
+        const norm = normalizeAddress(addr);
+        const existing = globalAddrMap.get(norm);
+        if (existing) return existing;
+        if (scrubText(addr) === addr && scrubText(norm) === norm) return addr;
+        return allocOpaque(globalAddrMap, existingGlobalAddrs, 'erased-addr', 'global-addr', norm);
+      };
       const remapSharedRedundant = (label: string): string =>
         globalRedundantMap.get(label) ??
         (scrubText(label) !== label
@@ -2653,6 +2697,7 @@ export class Store {
             if (typeof target === 'string') return placeIdMap.get(target) ?? target;
             if ('name' in target) {
               const nextName = scrubText(target.name);
+              if (nextName !== target.name) erasedExternalNameTargets.add(target.name);
               return nextName === target.name ? target : { name: nextName };
             }
             if ('address' in target) {
@@ -2760,10 +2805,10 @@ export class Store {
             const existingIds = new Set(access.identities.map((ident) => ident.id));
             for (const ident of access.identities) {
               if (scrubText(ident.id) !== ident.id) {
-                let candidate = `erased:${createHash('sha256').update(`${id}:${ident.id}`).digest('hex').slice(0, 12)}`;
+                let candidate = `erased:${erasureTag(`iam:${id}:${ident.id}`)}`;
                 let suffix = 2;
                 while (existingIds.has(candidate) || [...idMap.values()].includes(candidate)) {
-                  candidate = `erased:${createHash('sha256').update(`${id}:${ident.id}:${suffix++}`).digest('hex').slice(0, 12)}`;
+                  candidate = `erased:${erasureTag(`iam:${id}:${ident.id}:${suffix++}`)}`;
                 }
                 idMap.set(ident.id, candidate);
                 existingIds.add(candidate);
@@ -2896,6 +2941,7 @@ export class Store {
         .prepare('SELECT id, entity_id, canonical_target_key, reconciled_budget_key, has_protected_remediation, incident FROM incidents')
         .all() as Row[];
       const activeIncidentIds = new Set<string>();
+      const activeCanonicalKeys = new Set<string>();
       const updInc = this.db.prepare(
         'UPDATE incidents SET entity_id = ?, canonical_target_key = ?, reconciled_budget_key = ?, incident = ? WHERE id = ?',
       );
@@ -2903,6 +2949,10 @@ export class Store {
         const incident = incidentSchema.parse(JSON.parse(String(row.incident)));
         if (isActiveIncidentStatus(incident.status)) {
           activeIncidentIds.add(incident.id);
+          activeCanonicalKeys.add(incident.canonicalTargetKey ?? `entity:${incident.entityId}`);
+          if (typeof row.canonical_target_key === 'string' && row.canonical_target_key.length > 0) {
+            activeCanonicalKeys.add(row.canonical_target_key);
+          }
           skippedActiveIncidents += 1;
           continue;
         }
@@ -3220,11 +3270,11 @@ export class Store {
         'UPDATE remediation_ledger SET entity_id = ?, canonical_target_key = ? WHERE seq = ?',
       );
       for (const row of ledgerRows) {
-        if (activeIncidentIds.has(String(row.incident_id))) {
+        const rawCanonical = String(row.canonical_target_key);
+        if (activeIncidentIds.has(String(row.incident_id)) || activeCanonicalKeys.has(rawCanonical)) {
           continue;
         }
         const rawEntityId = String(row.entity_id);
-        const rawCanonical = String(row.canonical_target_key);
         const nextEntityId = rekeyGlobalEntityId(rawEntityId);
         const nextCanonical = rekeyGlobalEntityId(rawCanonical);
         if (nextEntityId !== rawEntityId || nextCanonical !== rawCanonical) {
