@@ -38,7 +38,13 @@ import {
   type EncryptionKeyRing,
 } from './crypto.ts';
 import { isSensitiveKey, redactRecord, redactText } from './monitoring/redact.ts';
-import { normalizeAddress } from './net.ts';
+import { classify, normalizeAddress } from './net.ts';
+import {
+  EXCLUSIVE_KEYS,
+  RESERVED_AUTHORITATIVE_KEY_PREFIXES,
+  analyzeResolutionContext,
+  type Source,
+} from './resolve.ts';
 
 export class IncidentConflictError extends Error {
   constructor(message: string) {
@@ -2447,6 +2453,13 @@ export class Store {
     };
     const scrubOptText = (input: string | undefined): string | undefined =>
       input === undefined ? undefined : scrubText(input);
+    // Fresh per-erasure ephemeral 256-bit HMAC key (never persisted) so opaque replacements
+    // preserve graph/cross-connector equivalence within this erasure run without allowing
+    // offline preimage confirmation or post-erasure key guessing (true cryptographic erasure).
+    const erasureSecret = randomBytes(32);
+    const erasureTag = (input: string, len = 12): string =>
+      createHmac('sha256', erasureSecret).update(input).digest('hex').slice(0, len);
+
     const scrubUnknownStrings = (value: unknown): { next: unknown; changed: boolean } => {
       if (typeof value === 'string') {
         const next = scrubText(value);
@@ -2469,7 +2482,7 @@ export class Store {
           if (nextKey !== k) {
             changed = true;
             if (Object.prototype.hasOwnProperty.call(out, nextKey)) {
-              nextKey = `${nextKey}:${createHash('sha256').update(k).digest('hex').slice(0, 8)}`;
+              nextKey = `${nextKey}:${erasureTag(`obj-key:${k}`, 8)}`;
             }
           }
           const res = scrubUnknownStrings(v);
@@ -2489,18 +2502,13 @@ export class Store {
     let connectorMetadataUpdated = 0;
     let skippedActiveIncidents = 0;
 
-    // Fresh per-erasure ephemeral 256-bit HMAC key (never persisted) so opaque replacements
-    // preserve graph/cross-connector equivalence within this erasure run without allowing
-    // offline preimage confirmation or post-erasure key guessing (true cryptographic erasure).
-    const erasureSecret = randomBytes(32);
-    const erasureTag = (input: string, len = 12): string =>
-      createHmac('sha256', erasureSecret).update(input).digest('hex').slice(0, len);
-
     const globalEntityIdMap = new Map<string, string>();
     const globalKeyMap = new Map<string, string>();
     const globalAddrMap = new Map<string, string>();
+    const scopedPrivateAddrMap = new Map<string, string>();
     const globalRedundantMap = new Map<string, string>();
-    const erasedExternalNameTargets = new Set<string>();
+    const globalNameMap = new Map<string, string>();
+    const preResolvedEntityIds = new Set<string>();
     const knownConnectorIds = new Set<string>();
     const rekeyGlobalEntityId = (origId: string): string => {
       const mapped = globalEntityIdMap.get(origId);
@@ -2512,21 +2520,31 @@ export class Store {
       }
       if (origId.startsWith('external:')) {
         const inner = origId.slice('external:'.length);
-        const lastAt = inner.lastIndexOf('@');
-        if (lastAt > 0) {
-          const hostPart = inner.slice(0, lastAt);
-          const netPart = inner.slice(lastAt + 1);
-          const netLooksResolved =
-            globalEntityIdMap.has(netPart) || [...knownConnectorIds].some((cid) => netPart.startsWith(`${cid}:`));
-          if (netLooksResolved) {
-            const nextHost = globalAddrMap.get(normalizeAddress(hostPart)) ?? scrubText(hostPart);
-            const nextNet = rekeyGlobalEntityId(netPart);
-            if (nextHost !== hostPart || nextNet !== netPart) return `external:${nextHost}@${nextNet}`;
-            return origId;
+        let splitAt = -1;
+        for (let idx = inner.indexOf('@'); idx > 0; idx = inner.indexOf('@', idx + 1)) {
+          const candidateNet = inner.slice(idx + 1);
+          if (
+            globalEntityIdMap.has(candidateNet) ||
+            preResolvedEntityIds.has(candidateNet) ||
+            [...knownConnectorIds].some((cid) => candidateNet.startsWith(`${cid}:`))
+          ) {
+            splitAt = idx;
+            break;
           }
         }
-        if (erasedExternalNameTargets.has(inner)) {
-          return `external:${scrubText(inner)}`;
+        if (splitAt > 0) {
+          const hostPart = inner.slice(0, splitAt);
+          const netPart = inner.slice(splitAt + 1);
+          const normHost = normalizeAddress(hostPart);
+          const mappedScoped = scopedPrivateAddrMap.get(`${netPart}\0${normHost}`);
+          if (mappedScoped) return `external:${mappedScoped}`;
+          const mappedGlobal = globalAddrMap.get(normHost);
+          if (mappedGlobal) return `external:${mappedGlobal}`;
+          const scrubbedHost = scrubText(hostPart);
+          if (scrubbedHost !== hostPart) return `external:${scrubbedHost}`;
+          const nextNet = rekeyGlobalEntityId(netPart);
+          if (nextNet !== netPart) return `external:${hostPart}@${nextNet}`;
+          return origId;
         }
         const mappedAddr = globalAddrMap.get(normalizeAddress(inner));
         if (mappedAddr) return `external:${mappedAddr}`;
@@ -2583,19 +2601,25 @@ export class Store {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const connRows = this.db
-        .prepare('SELECT id, snapshot, last_error, warnings FROM connectors')
+        .prepare('SELECT id, type, enabled, snapshot, last_error, warnings FROM connectors ORDER BY position')
         .all() as Row[];
       const parsedSnapshots = new Map<string, Snapshot>();
+      const preSources: Source[] = [];
       const existingGlobalKeys = new Set<string>();
       const existingGlobalAddrs = new Set<string>();
       const existingGlobalRedundant = new Set<string>();
+      const existingGlobalNames = new Set<string>();
       for (const row of connRows) {
         const id = String(row.id);
+        const type = String(row.type);
+        const enabled = Number(row.enabled) === 1;
         knownConnectorIds.add(id);
         if (row.snapshot !== null && row.snapshot !== undefined) {
           const snap = snapshotSchema.parse(JSON.parse(String(row.snapshot)));
           parsedSnapshots.set(id, snap);
+          if (enabled) preSources.push({ connectorId: id, connectorType: type, snapshot: snap });
           for (const e of snap.entities) {
+            existingGlobalNames.add(e.name.toLowerCase());
             for (const k of e.keys ?? []) existingGlobalKeys.add(k);
             for (const a of e.addresses ?? []) existingGlobalAddrs.add(normalizeAddress(a));
             for (const l of e.listens ?? []) {
@@ -2609,6 +2633,22 @@ export class Store {
           }
         }
       }
+
+      const preContext = analyzeResolutionContext(preSources);
+      for (const eid of preContext.entityIds) preResolvedEntityIds.add(eid);
+
+      const referencedEntityNames = new Set<string>();
+      for (const snap of parsedSnapshots.values()) {
+        for (const link of snap.links) {
+          for (const end of [link.from, link.to]) {
+            if (typeof end !== 'string' && 'name' in end && preContext.resolveNameTarget(end.name).length === 1) {
+              referencedEntityNames.add(end.name.toLowerCase());
+            }
+          }
+        }
+      }
+
+      const protectedKeyPrefixes = [...new Set([...RESERVED_AUTHORITATIVE_KEY_PREFIXES, ...EXCLUSIVE_KEYS])];
 
       const allocOpaque = (
         map: Map<string, string>,
@@ -2628,12 +2668,19 @@ export class Store {
         existingSet.add(candidate);
         return candidate;
       };
-      // Preserve key scheme prefixes (e.g. `pve-node:`, `tailnet:`, `gcp:`, `machine-id:`, `host:`)
-      // when the scheme prefix itself does not contain the erased identifier so resolver trust
-      // boundaries (`isReservedAuthoritativeKey`), `EXCLUSIVE_KEYS`, and key ordering remain intact.
+      // Preserve reserved and exclusive key prefixes unconditionally (even if the erased identifier
+      // matches the scheme name such as `azure` or `uuid`), because fixed connector/protocol schemes
+      // are schema discriminators enforcing resolver trust boundaries and EXCLUSIVE_KEYS separation.
       const remapSharedKey = (k: string): string => {
         const existing = globalKeyMap.get(k);
         if (existing) return existing;
+        const lower = k.toLowerCase();
+        const protectedPrefix = protectedKeyPrefixes.find((p) => lower.startsWith(p));
+        if (protectedPrefix) {
+          const valuePart = k.slice(protectedPrefix.length);
+          if (scrubText(valuePart) === valuePart) return k;
+          return allocOpaque(globalKeyMap, existingGlobalKeys, `${protectedPrefix}erased-key`, 'global-key', k);
+        }
         if (scrubText(k) === k) return k;
         const colonIdx = k.indexOf(':');
         const scheme = colonIdx > 0 ? k.slice(0, colonIdx) : '';
@@ -2646,6 +2693,50 @@ export class Store {
         if (existing) return existing;
         if (scrubText(addr) === addr && scrubText(norm) === norm) return addr;
         return allocOpaque(globalAddrMap, existingGlobalAddrs, 'erased-addr', 'global-addr', norm);
+      };
+      const remapScopedPrivateAddr = (addr: string, networkRoot: string | undefined): string => {
+        const norm = normalizeAddress(addr);
+        if (!networkRoot || classify(norm) !== 'private') return remapSharedAddr(addr);
+        const mapKey = `${networkRoot}\0${norm}`;
+        const existing = scopedPrivateAddrMap.get(mapKey);
+        if (existing) return existing;
+        if (scrubText(addr) === addr && scrubText(norm) === norm) return addr;
+        return allocOpaque(scopedPrivateAddrMap, existingGlobalAddrs, 'erased-addr', `scoped-addr:${networkRoot}`, mapKey);
+      };
+      const remapEntityName = (name: string): string => {
+        const lower = name.toLowerCase();
+        const existing = globalNameMap.get(lower);
+        if (existing) return existing;
+        if (scrubText(name) === name) return name;
+        if (!referencedEntityNames.has(lower)) return scrubText(name);
+        let candidate = `[ERASED:${erasureTag(`entity-name:${lower}`, 8)}]`;
+        let suffix = 2;
+        while (existingGlobalNames.has(candidate.toLowerCase())) {
+          candidate = `[ERASED:${erasureTag(`entity-name:${lower}:${suffix++}`, 8)}]`;
+        }
+        globalNameMap.set(lower, candidate);
+        existingGlobalNames.add(candidate.toLowerCase());
+        return candidate;
+      };
+      const resolveTargetRoot = (
+        connectorId: string,
+        target: Snapshot['links'][number]['from'],
+      ): string | undefined => {
+        if (typeof target === 'string') return preContext.lookup(connectorId, target);
+        if ('name' in target) {
+          const matches = preContext.resolveNameTarget(target.name);
+          return matches.length === 1 ? matches[0] : undefined;
+        }
+        return undefined;
+      };
+      const resolveLinkAddrNetwork = (viewerRoot: string | undefined, addr: string): string | undefined => {
+        const norm = normalizeAddress(addr);
+        if (classify(norm) !== 'private') return undefined;
+        const matchedHosts = preContext.hostsAt(viewerRoot, norm);
+        if (matchedHosts.length > 0) {
+          return matchedHosts.length === 1 ? preContext.coveringNetwork(matchedHosts[0], norm) : undefined;
+        }
+        return preContext.coveringNetwork(viewerRoot, norm);
       };
       const remapSharedRedundant = (label: string): string =>
         globalRedundantMap.get(label) ??
@@ -2667,6 +2758,7 @@ export class Store {
           ]);
 
           for (const entity of snapshot.entities) {
+            const entityRoot = preContext.lookup(id, entity.id);
             if (scrubText(entity.id) !== entity.id) {
               const opaque = allocOpaque(placeIdMap, existingPlaceIds, 'erased-ref', id, entity.id);
               snapChanged = true;
@@ -2674,14 +2766,17 @@ export class Store {
               globalEntityIdMap.set(`${id}:${entity.id}`, `${id}:${opaque}`);
             }
             for (const key of entity.keys ?? []) {
-              if (scrubText(key) !== key) remapSharedKey(key);
+              remapSharedKey(key);
             }
             for (const addr of entity.addresses ?? []) {
-              if (scrubText(addr) !== addr) remapSharedAddr(addr);
+              if (scrubText(addr) !== addr) {
+                remapScopedPrivateAddr(addr, preContext.coveringNetwork(entityRoot, addr));
+              }
             }
             for (const listen of entity.listens ?? []) {
               if (listen.address && scrubText(listen.address) !== listen.address) {
-                remapSharedAddr(listen.address);
+                const hostRoot = listen.on !== undefined ? preContext.lookup(id, listen.on) : entityRoot;
+                remapScopedPrivateAddr(listen.address, preContext.coveringNetwork(hostRoot, listen.address));
               }
             }
           }
@@ -2693,30 +2788,45 @@ export class Store {
               }
             }
           }
-          const remapTarget = (target: Snapshot['links'][number]['from']): Snapshot['links'][number]['from'] => {
+          const remapTarget = (
+            target: Snapshot['links'][number]['from'],
+            viewerRoot: string | undefined,
+          ): Snapshot['links'][number]['from'] => {
             if (typeof target === 'string') return placeIdMap.get(target) ?? target;
             if ('name' in target) {
-              const nextName = scrubText(target.name);
-              if (nextName !== target.name) erasedExternalNameTargets.add(target.name);
-              return nextName === target.name ? target : { name: nextName };
+              if (scrubText(target.name) === target.name) return target;
+              if (preContext.resolveNameTarget(target.name).length === 1) {
+                const nextName = remapEntityName(target.name);
+                return nextName === target.name ? target : { name: nextName };
+              }
+              const nextExternalName = remapSharedAddr(target.name);
+              return nextExternalName === target.name ? target : { name: nextExternalName };
             }
             if ('address' in target) {
-              const nextAddr = remapSharedAddr(target.address);
+              const coveringNet = resolveLinkAddrNetwork(viewerRoot, target.address);
+              const nextAddr = remapScopedPrivateAddr(target.address, coveringNet);
               return nextAddr === target.address ? target : { ...target, address: nextAddr };
             }
             return target;
           };
           const entities = snapshot.entities.map((entity) => {
+            const entityRoot = preContext.lookup(id, entity.id);
             const nextId = placeIdMap.get(entity.id) ?? entity.id;
             const nextScope = entity.addressScope !== undefined ? (placeIdMap.get(entity.addressScope) ?? entity.addressScope) : undefined;
             const nextKeys = entity.keys?.map((k) => remapSharedKey(k));
             const keysChanged = nextKeys !== undefined && nextKeys.some((k, idx) => k !== entity.keys![idx]);
-            const nextAddresses = entity.addresses?.map((a) => remapSharedAddr(a));
+            const nextAddresses = entity.addresses?.map((a) =>
+              remapScopedPrivateAddr(a, preContext.coveringNetwork(entityRoot, a)),
+            );
             const addressesChanged =
               nextAddresses !== undefined && nextAddresses.some((a, idx) => a !== entity.addresses![idx]);
             const nextListens = entity.listens?.map((l) => {
               const nextOn = l.on !== undefined ? (placeIdMap.get(l.on) ?? l.on) : undefined;
-              const nextAddr = l.address !== undefined ? remapSharedAddr(l.address) : undefined;
+              const hostRoot = l.on !== undefined ? preContext.lookup(id, l.on) : entityRoot;
+              const nextAddr =
+                l.address !== undefined
+                  ? remapScopedPrivateAddr(l.address, preContext.coveringNetwork(hostRoot, l.address))
+                  : undefined;
               return nextOn === l.on && nextAddr === l.address
                 ? l
                 : {
@@ -2726,30 +2836,11 @@ export class Store {
                   };
             });
             const listensChanged = nextListens !== undefined && nextListens.some((l, idx) => l !== entity.listens![idx]);
-            const name = scrubText(entity.name);
+            const name = remapEntityName(entity.name);
             const group = scrubOptText(entity.group);
-            let attrsChanged = false;
-            let nextAttrs = entity.attributes;
-            if (entity.attributes) {
-              const out: Record<string, string | number | boolean> = {};
-              for (const [k, v] of Object.entries(entity.attributes)) {
-                let nextKey = scrubText(k);
-                if (nextKey !== k) {
-                  attrsChanged = true;
-                  if (Object.prototype.hasOwnProperty.call(out, nextKey)) {
-                    nextKey = `${nextKey}:${createHash('sha256').update(k).digest('hex').slice(0, 8)}`;
-                  }
-                }
-                if (typeof v === 'string') {
-                  const scrubbed = scrubText(v);
-                  if (scrubbed !== v) attrsChanged = true;
-                  out[nextKey] = scrubbed;
-                } else {
-                  out[nextKey] = v;
-                }
-              }
-              if (attrsChanged) nextAttrs = out;
-            }
+            const attrsRes = entity.attributes
+              ? scrubAttributesRecord(entity.attributes)
+              : { next: entity.attributes, changed: false };
             if (
               nextId === entity.id &&
               nextScope === entity.addressScope &&
@@ -2758,7 +2849,7 @@ export class Store {
               !listensChanged &&
               name === entity.name &&
               group === entity.group &&
-              !attrsChanged
+              !attrsRes.changed
             ) {
               return entity;
             }
@@ -2772,12 +2863,14 @@ export class Store {
               ...(nextAddresses !== undefined ? { addresses: nextAddresses } : {}),
               ...(nextScope !== undefined ? { addressScope: nextScope } : {}),
               ...(nextListens !== undefined ? { listens: nextListens } : {}),
-              ...(nextAttrs !== undefined ? { attributes: nextAttrs } : {}),
+              ...(attrsRes.next !== undefined ? { attributes: attrsRes.next } : {}),
             };
           });
           const links = snapshot.links.map((link) => {
-            const nextFrom = remapTarget(link.from);
-            const nextTo = remapTarget(link.to);
+            const fromViewer = resolveTargetRoot(id, link.to);
+            const toViewer = resolveTargetRoot(id, link.from);
+            const nextFrom = remapTarget(link.from, fromViewer);
+            const nextTo = remapTarget(link.to, toViewer);
             const detail = scrubOptText(link.detail);
             const nextRedundant =
               typeof link.redundant === 'string' ? remapSharedRedundant(link.redundant) : link.redundant;
@@ -3202,34 +3295,17 @@ export class Store {
         for (const [key, state] of Object.entries(states)) {
           const nextKey = rekeyGlobalEntityId(key);
           const nextStateId = rekeyGlobalEntityId(state.id);
-          const name = scrubText(state.name);
+          const name = globalNameMap.get(state.name.toLowerCase()) ?? scrubText(state.name);
           const group = scrubOptText(state.group);
-          let attrsChanged = false;
-          const nextAttrs: Record<string, string | number | boolean> = {};
-          for (const [ak, av] of Object.entries(state.attributes)) {
-            let nextAk = scrubText(ak);
-            if (nextAk !== ak) {
-              attrsChanged = true;
-              if (Object.prototype.hasOwnProperty.call(nextAttrs, nextAk)) {
-                nextAk = `${nextAk}:${createHash('sha256').update(ak).digest('hex').slice(0, 8)}`;
-              }
-            }
-            if (typeof av === 'string') {
-              const scrubbed = scrubText(av);
-              if (scrubbed !== av) attrsChanged = true;
-              nextAttrs[nextAk] = scrubbed;
-            } else {
-              nextAttrs[nextAk] = av;
-            }
-          }
-          if (nextKey !== key || nextStateId !== state.id || name !== state.name || group !== state.group || attrsChanged) {
+          const attrsRes = scrubAttributesRecord(state.attributes);
+          if (nextKey !== key || nextStateId !== state.id || name !== state.name || group !== state.group || attrsRes.changed) {
             statesChanged = true;
             nextStates[nextKey] = {
               ...state,
               id: nextStateId,
               name,
               ...(group !== undefined ? { group } : {}),
-              attributes: nextAttrs,
+              attributes: attrsRes.next,
             };
           } else {
             nextStates[key] = state;

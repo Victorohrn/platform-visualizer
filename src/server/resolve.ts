@@ -24,7 +24,7 @@ interface Member {
 }
 
 const UNTRUSTED_CONNECTOR_TYPES: ReadonlySet<string> = new Set(['push', 'inventory']);
-const RESERVED_AUTHORITATIVE_KEY_PREFIXES = [
+export const RESERVED_AUTHORITATIVE_KEY_PREFIXES = [
   'k8s-cluster:',
   'k8s-node-uid:',
   'aws:',
@@ -39,9 +39,9 @@ const RESERVED_AUTHORITATIVE_KEY_PREFIXES = [
   'machine-id:',
   'uuid:',
   'mac:',
-];
+] as const;
 
-function isReservedAuthoritativeKey(key: string): boolean {
+export function isReservedAuthoritativeKey(key: string): boolean {
   const lower = key.toLowerCase();
   return RESERVED_AUTHORITATIVE_KEY_PREFIXES.some((prefix) => lower.startsWith(prefix));
 }
@@ -54,7 +54,7 @@ interface Listener {
 const LIVES_IN: ReadonlySet<Relation> = new Set(['runs_on', 'part_of']);
 const TALKS_TO: Relation[] = ['routes_to', 'depends_on', 'connects_to'];
 
-const EXCLUSIVE_KEYS = ['machine-id:', 'uuid:', 'mac:', 'gcp:'];
+export const EXCLUSIVE_KEYS = ['machine-id:', 'uuid:', 'mac:', 'gcp:'] as const;
 const CLONED_KEY = 'machine-id:';
 
 const INTERNET = 'internet';
@@ -71,6 +71,26 @@ export interface Resolved {
   topology: Topology;
   access: Access;
   entityMembers: Map<string, readonly ResolvedEntityMember[]>;
+}
+
+export interface ResolutionContext {
+  entityIds: ReadonlySet<string>;
+  lookup(connectorId: string, id: string): string | undefined;
+  coveringNetwork(root: string | undefined, address: string): string | undefined;
+  hostsAt(viewer: string | undefined, address: string): string[];
+  resolveNameTarget(name: string): string[];
+}
+
+export function analyzeResolutionContext(sources: Source[]): ResolutionContext {
+  const resolver = new Resolver(sources);
+  const topology = resolver.run();
+  return {
+    entityIds: new Set(topology.entities.map((e) => e.id)),
+    lookup: (connectorId, id) => resolver.lookup(connectorId, id),
+    coveringNetwork: (root, address) => resolver.coveringNetworkFor(root, address),
+    hostsAt: (viewer, address) => resolver.hostsAtAddress(viewer, address),
+    resolveNameTarget: (name) => resolver.entitiesByName(name),
+  };
 }
 
 export function resolveSources(sources: Source[]): Resolved {
@@ -150,6 +170,20 @@ class Resolver {
   lookup(connectorId: string, id: string): string | undefined {
     const ref = refOf(connectorId, id);
     return this.members.has(ref) ? this.root(ref) : undefined;
+  }
+
+  coveringNetworkFor(root: string | undefined, rawAddress: string): string | undefined {
+    const address = normalizeAddress(rawAddress);
+    if (classify(address) !== 'private') return undefined;
+    return this.networksAround(root).find((n) => this.covers(n, address));
+  }
+
+  hostsAtAddress(viewer: string | undefined, rawAddress: string): string[] {
+    return this.hostsAt(viewer, normalizeAddress(rawAddress));
+  }
+
+  entitiesByName(name: string): string[] {
+    return [...(this.byName.get(name.toLowerCase()) ?? [])];
   }
 
   resolvedMembers(): Map<string, readonly ResolvedEntityMember[]> {

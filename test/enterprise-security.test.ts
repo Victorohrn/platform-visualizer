@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
 import * as https from 'node:https';
@@ -2546,54 +2547,167 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
       gcpId,
       {
         entities: [
-          { id: 'vm1', kind: 'vm', name: 'vm1', keys: ['machine-id:shared-dana', 'gcp:vm1-dana'], status: 'up' },
-          { id: 'vm2', kind: 'vm', name: 'vm2', keys: ['machine-id:shared-dana', 'gcp:vm2-dana'], status: 'up' },
+          {
+            id: 'vm1',
+            kind: 'vm',
+            name: 'vm1',
+            keys: ['machine-id:dana@corp.example/shared', 'gcp:dana@corp.example/vm1'],
+            status: 'up',
+          },
+          {
+            id: 'vm2',
+            kind: 'vm',
+            name: 'vm2',
+            keys: ['machine-id:dana@corp.example/shared', 'gcp:dana@corp.example/vm2'],
+            status: 'up',
+          },
         ],
         links: [],
       },
       [],
     );
     assert.equal(resolveSources(s2.snapshots()).topology.entities.length, 2);
-    s2.eraseIdentityData('dana');
+    const res2 = s2.eraseIdentityData('dana@corp.example');
+    assert.equal(res2.snapshotsUpdated, 1, 'EXCLUSIVE_KEYS fixture must actually rewrite the matched keys');
+    const gcpEntitiesAfter = s2.snapshots()[0]!.snapshot.entities;
+    assert.match(gcpEntitiesAfter[0]!.keys![0]!, /^machine-id:erased-key:[0-9a-f]{12}$/);
+    assert.match(gcpEntitiesAfter[0]!.keys![1]!, /^gcp:erased-key:[0-9a-f]{12}$/);
+    assert.match(gcpEntitiesAfter[1]!.keys![1]!, /^gcp:erased-key:[0-9a-f]{12}$/);
+    assert.notEqual(gcpEntitiesAfter[0]!.keys![1], gcpEntitiesAfter[1]!.keys![1]);
     assert.equal(resolveSources(s2.snapshots()).topology.entities.length, 2, 'distinct exclusive gcp: keys must stay 2 VMs after erasure');
     s2.close();
 
+    // 2b. Reserved & exclusive scheme names (e.g. erasing "Azure" or "uuid") must preserve trust separation & EXCLUSIVE_KEYS
+    const d2b = mkdtempSync(join(rootTmp, 'r9-scheme-name-erasure-'));
+    const s2b = new Store(d2b);
+    const azId = s2b.create({ type: 'azure', name: 'Azure', enabled: true, intervalMinutes: 15, config: {} });
+    const pushAzId = s2b.create({ type: 'push', name: 'Push', enabled: true, intervalMinutes: 15, config: {} });
+    s2b.recordSuccess(
+      azId,
+      {
+        entities: [
+          { id: 'az-vm-1', kind: 'vm', name: 'Azure VM 1', keys: ['azure:/subs/1/rg/azure/vm1', 'uuid:uuid/host1'], status: 'up' },
+          { id: 'az-vm-2', kind: 'vm', name: 'Azure VM 2', keys: ['azure:/subs/1/rg/prod/vm2', 'machine-id:shared-mid', 'uuid:uuid/host2'], status: 'up' },
+        ],
+        links: [],
+      },
+      [],
+    );
+    s2b.recordSuccess(
+      pushAzId,
+      {
+        entities: [
+          { id: 'spoof-az', kind: 'vm', name: 'spoof', keys: ['azure:/subs/1/rg/azure/vm1', 'azure:/subs/1/rg/prod/vm2'], status: 'up' },
+          { id: 'az-vm-3', kind: 'vm', name: 'spoof-uuid', keys: ['machine-id:shared-mid', 'uuid:uuid/host1'], status: 'up' },
+        ],
+        links: [],
+      },
+      [],
+    );
+    assert.equal(resolveSources(s2b.snapshots()).topology.entities.length, 4);
+    s2b.eraseIdentityData('Azure');
+    s2b.eraseIdentityData('uuid');
+    const azSnapsAfter = s2b.snapshots();
+    const azEntitiesAfter = azSnapsAfter.find((s) => s.connectorId === azId)!.snapshot.entities;
+    const azKeyAfter = azEntitiesAfter[0]!.keys![0]!;
+    assert.match(azKeyAfter, /^azure:erased-key:[0-9a-f]{12}$/, 'erasing "Azure" must preserve azure: reserved prefix');
+    assert.equal(azEntitiesAfter[1]!.keys![0]!, 'azure:/subs/1/rg/prod/vm2', 'reserved scheme prefix alone must not trigger unprefixed rekeying');
+    assert.match(azEntitiesAfter[0]!.keys![1]!, /^uuid:erased-key:[0-9a-f]{12}$/, 'erasing "uuid" must preserve uuid: exclusive prefix');
+    assert.match(azEntitiesAfter[1]!.keys![2]!, /^uuid:erased-key:[0-9a-f]{12}$/, 'erasing "uuid" must preserve uuid: exclusive prefix on second VM');
+    assert.notEqual(azEntitiesAfter[0]!.keys![1], azEntitiesAfter[1]!.keys![2]);
+    assert.equal(resolveSources(azSnapsAfter).topology.entities.length, 4, 'erasing scheme names must not merge untrusted push or exclusive uuid entities');
+    s2b.recordSuccess(
+      pushAzId,
+      {
+        entities: [{ id: 'spoof-az-2', kind: 'vm', name: 'spoof2', keys: [azKeyAfter], status: 'up' }],
+        links: [],
+      },
+      [],
+    );
+    assert.equal(resolveSources(s2b.snapshots()).topology.entities.length, 3, 'subsequent push replaying erased azure: key must stay separate from the 2 azure VMs');
+    s2b.close();
+
     // 3. Mixed-case address equivalence + external: address & @network ID continuity (zero appeared/disappeared churn)
+    //    + private IP shared across two networks + network ID containing '@' + equivalent {name}/{address} external targets
+    //    + successive entity-name erasures without [ERASED] collapse or false dependency edges
     const d3 = mkdtempSync(join(rootTmp, 'r8-addr-external-'));
     const s3 = new Store(d3);
     const invId = s3.create({ type: 'inventory', name: 'Inv', enabled: true, intervalMinutes: 15, config: {} });
+    const inv2Id = s3.create({ type: 'inventory', name: 'Inv2', enabled: true, intervalMinutes: 15, config: {} });
     s3.recordSuccess(
       invId,
       {
         entities: [
-          { id: 'net:dana-lan', kind: 'network', name: 'dana-lan', cidr: '10.99.0.0/24', status: 'up' },
-          { id: 'vm:1', kind: 'vm', name: 'workstation', addresses: ['dana-laptop.corp.example'], status: 'up' },
-          { id: 'svc:1', kind: 'service', name: 'caller', status: 'up' },
+          { id: 'net:dana@corp.example', kind: 'network', name: 'dana-lan', cidr: '10.99.0.0/24', status: 'up' },
+          { id: 'vm:1', kind: 'vm', name: 'workstation-a', addresses: ['dana-laptop.corp.example'], status: 'up' },
+          { id: 'vm:2', kind: 'vm', name: 'dana-target-1', status: 'up' },
+          { id: 'vm:3', kind: 'vm', name: 'bob-target-2', status: 'up' },
+          { id: 'svc:1', kind: 'service', name: 'caller', attributes: { 'dana@corp.example': '1', 'Dana@corp.example': '2' }, status: 'up' },
         ],
         links: [
-          { from: 'svc:1', to: 'net:dana-lan', relation: 'attached_to' },
+          { from: 'svc:1', to: 'net:dana@corp.example', relation: 'attached_to' },
           { from: 'svc:1', to: { address: 'DANA-LAPTOP.corp.example', port: 443 }, relation: 'connects_to' },
           { from: 'svc:1', to: { address: 'ext-dana.corp.example', port: 8443 }, relation: 'connects_to' },
+          { from: 'svc:1', to: { name: 'ext-dana.corp.example' }, relation: 'depends_on' },
           { from: 'svc:1', to: { address: '10.99.0.42', port: 5432 }, relation: 'connects_to' },
+          { from: 'svc:1', to: { name: 'dana-target-1' }, relation: 'depends_on' },
+          { from: 'svc:1', to: { name: 'bob-target-2' }, relation: 'depends_on' },
+          { from: 'svc:1', to: { name: 'unmatched-dana-api' }, relation: 'depends_on' },
         ],
       },
       [],
     );
-    const connTypes3 = new Map([[invId, 'inventory']]);
+    s3.recordSuccess(
+      inv2Id,
+      {
+        entities: [
+          { id: 'net:other', kind: 'network', name: 'other-lan', cidr: '10.99.0.0/24', status: 'up' },
+          { id: 'svc:2', kind: 'service', name: 'caller2', status: 'up' },
+        ],
+        links: [
+          { from: 'svc:2', to: 'net:other', relation: 'attached_to' },
+          { from: 'svc:2', to: { address: '10.99.0.42', port: 5432 }, relation: 'connects_to' },
+        ],
+      },
+      [],
+    );
+    const connTypes3 = new Map([
+      [invId, 'inventory'],
+      [inv2Id, 'inventory'],
+    ]);
     const pre3 = resolveSources(s3.snapshots());
+    const preExternals3 = pre3.topology.entities.filter((e) => e.kind === 'external');
+    assert.equal(preExternals3.length, 4, 'expected 4 external endpoints (2 network-scoped 10.99.0.42 + 1 shared ext-dana + 1 unmatched-dana-api)');
     const init3 = diffTopologyStates(undefined, pre3.topology, connTypes3, '2026-12-30T00:00:00.000Z');
     s3.saveEntityStates(init3.next);
 
     s3.eraseIdentityData('dana-laptop.corp.example');
     s3.eraseIdentityData('ext-dana.corp.example');
+    s3.eraseIdentityData('dana@corp.example');
+    s3.eraseIdentityData('10.99.0.42');
     s3.eraseIdentityData('dana-lan');
+    s3.eraseIdentityData('dana-target-1');
+    s3.eraseIdentityData('bob-target-2');
+    s3.eraseIdentityData('unmatched-dana-api');
 
     const post3 = resolveSources(s3.snapshots());
+    const postExternals3 = post3.topology.entities.filter((e) => e.kind === 'external');
+    assert.equal(postExternals3.length, 4, 'erasing shared private IP, equivalent {name}/{address}, and successive names must preserve all 4 external endpoints');
     const postDiff3 = diffTopologyStates(s3.getEntityStates()!, post3.topology, connTypes3, '2026-12-30T00:10:00.000Z');
     const churn3 = postDiff3.changes.filter((c) => c.changeType === 'appeared' || c.changeType === 'disappeared');
-    assert.equal(churn3.length, 0, 'mixed-case address + external: address + external:@network erasure must produce ZERO appeared/disappeared churn');
-    assert.doesNotMatch(JSON.stringify(s3.snapshots()), /dana-laptop\.corp\.example|ext-dana\.corp\.example|dana-lan/i);
-    assert.doesNotMatch(JSON.stringify(s3.getEntityStates()), /dana-laptop\.corp\.example|ext-dana\.corp\.example|dana-lan/i);
+    assert.equal(churn3.length, 0, 'all R8/R9 erasure continuity cases must produce ZERO appeared/disappeared churn');
+    assert.doesNotMatch(
+      JSON.stringify(s3.snapshots()),
+      /dana-laptop\.corp\.example|ext-dana\.corp\.example|dana@corp\.example|10\.99\.0\.42|dana-lan|dana-target-1|bob-target-2|unmatched-dana-api/i,
+    );
+    assert.doesNotMatch(
+      JSON.stringify(s3.getEntityStates()),
+      /dana-laptop\.corp\.example|ext-dana\.corp\.example|dana@corp\.example|10\.99\.0\.42|dana-lan|dana-target-1|bob-target-2|unmatched-dana-api/i,
+    );
+    // Attribute-key collision suffix must NOT match unkeyed sha256("Dana@corp.example")[:8]
+    const unkeyedAttrHash = createHash('sha256').update('Dana@corp.example').digest('hex').slice(0, 8);
+    assert.doesNotMatch(JSON.stringify(s3.snapshots()), new RegExp(unkeyedAttrHash));
+    assert.doesNotMatch(JSON.stringify(s3.getEntityStates()), new RegExp(unkeyedAttrHash));
     s3.close();
 
     // 4. Ephemeral per-erasure HMAC produces distinct unpredictable tokens across independent erasures
