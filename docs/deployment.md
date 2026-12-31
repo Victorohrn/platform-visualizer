@@ -102,16 +102,23 @@ Put your TLS-terminating reverse proxy in front of `127.0.0.1:4180`. For local H
 
 The manifests in `deploy/k8s/` deploy into the `platform-visualizer` namespace (configured in `deploy/k8s/kustomization.yaml`) with a ServiceAccount, PersistentVolumeClaim, single-replica Deployment, ClusterIP Service, dedicated in-namespace reverse auth proxy (`deploy/k8s/auth-proxy.yaml`), and NetworkPolicy.
 
-1. Build, scan, sign, and push the container image to your registry.
-2. Override the digest-pinned image reference in `deploy/k8s/deployment.yaml` via your Kustomize overlay.
-3. Apply `deploy/k8s/namespace.yaml` (enforces `pod-security.kubernetes.io/enforce: restricted`) and create the required Secrets in `platform-visualizer` before applying the rest:
+1. Build, scan, sign, and push the container image to your registry (or pull a signed GitHub Release digest verified with `cosign verify`).
+2. Copy or customize one of the production Kustomize overlays:
+   - `deploy/k8s/overlays/production/` (when your cluster enforces east-west service-mesh mTLS via Istio, Linkerd, or Cilium), or
+   - `deploy/k8s/overlays/production-mtls/` (native TLS + mutual TLS between `auth-proxy` and `platform-visualizer` with certificate verification and TLS-aware `exec` health probes).
+   Replace `REPLACE_WITH_VERIFIED_RELEASE_DIGEST` in `kustomization.yaml` with the verified `sha256:...` digest, set your real Ingress controller selector and API/IdP CIDRs in `networkpolicy-patch.yaml`, and set your encrypted `storageClassName` in `pvc-encrypted-patch.yaml`.
+3. Apply `deploy/k8s/namespace.yaml` (enforces `pod-security.kubernetes.io/enforce: restricted`) and create the required Secrets in `platform-visualizer` before applying the overlay:
    - `platform-visualizer-proxy-secret` with key `shared-secret` (`openssl rand -hex 32`, validated at proxy pod startup by an initContainer to match `^[A-Za-z0-9._~+-]{32,}$`).
-   - `platform-visualizer-crypto` with keys `encryption-key` (`openssl rand -hex 32` for AES-256-GCM at-rest encryption) and `audit-hmac-key` (`openssl rand -hex 32` for HMAC-SHA256 audit chaining).
+   - `platform-visualizer-crypto` with keys `encryption-key` (`openssl rand -hex 32` for AES-256-GCM at-rest encryption), `audit-hmac-key` (`openssl rand -hex 32` for HMAC-SHA256 audit chaining), and optional rotation keys `encryption-key-previous` and `audit-hmac-key-previous`.
    - `platform-visualizer-oauth2-proxy` with keys `oidc-issuer-url`, `client-id`, `client-secret`, `cookie-secret`, `redirect-url`, and `email-domains`.
-4. Configure an encrypted `storageClassName` in `deploy/k8s/pvc.yaml`, narrow `deploy/k8s/networkpolicy.yaml` egress CIDRs, and apply:
+   - For `production-mtls`: `platform-visualizer-tls` and `platform-visualizer-auth-proxy-client-tls` (`tls.crt`, `tls.key`, `ca.crt`).
+4. Validate rendered manifests and apply your chosen overlay (never apply the uncustomized base `deploy/k8s` directly to production):
 
 ```sh
-kubectl apply -k deploy/k8s
+! kubectl kustomize deploy/k8s/overlays/production | grep -q 'REPLACE_WITH_VERIFIED_RELEASE_DIGEST'
+kubectl apply -k deploy/k8s/overlays/production
+# Or for clusters without a service mesh:
+# kubectl apply -k deploy/k8s/overlays/production-mtls
 ```
 
 The Deployment sets these defaults for production safety:
@@ -154,7 +161,9 @@ Your auth proxy **must set or strip both `AUTH_PROXY_HEADER` and `AUTH_PROXY_ROL
 
 For defense-in-depth against direct pod or network bypass, configure `AUTH_PROXY_SHARED_SECRET` (and optionally `AUTH_PROXY_SHARED_SECRET_HEADER`, default `X-Auth-Proxy-Secret`) on Platform Visualizer and inject the same header from your dedicated auth proxy (enabled by default in `deploy/k8s/deployment.yaml` and `deploy/k8s/auth-proxy.yaml`). Generate `AUTH_PROXY_SHARED_SECRET` using hex or base64url characters only (no `"`, `$`, or trailing newline) so `nginx` template substitution cannot break or misparse the header value. Requests missing or mismatching the shared secret are rejected with HTTP `401` using constant-time comparison. `AUTH_PROXY_SHARED_SECRET` is only accepted in `proxy` mode. Note that `X-Auth-Request-User` carries the IdP subject/username emitted by `oauth2-proxy` (match that identifier if you configure per-user lists such as `MONITORING_ADMIN_USERS`).
 
-`AUTH_PROXY_ROLE_HEADER` values are split only on commas (`,`) and semicolons (`;`), never on whitespace, so IdP group names containing spaces (such as `"Billing Admin"`) stay intact and never match `"admin"` by accident. Always set `AUTH_PROXY_ROLE_MAP` in production (enabled by default in `deploy/k8s/deployment.yaml`) to a comma-separated list of `group=role` entries (for example `pv-admins=admin,pv-approvers=approver,pv-operators=operator,pv-viewers=viewer`, matched case-insensitively). Startup fails fast if `AUTH_PROXY_ROLE_MAP` contains malformed entries or unknown roles. When `AUTH_PROXY_ROLE_MAP` is set, only explicitly mapped groups grant roles; unmapped groups (including `admin`) resolve to `viewer`. When `AUTH_PROXY_ROLE_MAP` is unset, `AUTH_PROXY_ROLE_HEADER` entries match Platform Visualizer role names directly.
+`AUTH_PROXY_ROLE_HEADER` values are split only on commas (`,`) and semicolons (`;`), never on whitespace, so IdP group names containing spaces (such as `"Billing Admin"`) stay intact and never match `"admin"` by accident. Always set `AUTH_PROXY_ROLE_MAP` in production (enabled by default in `deploy/k8s/deployment.yaml` and required in `PV_ENTERPRISE_MODE=true`) to a comma-separated list of `group=role` entries (for example `pv-admins=admin,pv-approvers=approver,pv-operators=operator,pv-auditors=auditor,pv-viewers=viewer`, matched case-insensitively). Startup fails fast if `AUTH_PROXY_ROLE_MAP` contains malformed entries or unknown roles. When `AUTH_PROXY_ROLE_MAP` is set, only explicitly mapped groups grant roles; unmapped groups (including `admin`) resolve to `none` (`403 Forbidden`, deny-by-default).
+
+Your auth proxy should overwrite `X-Real-IP` and `X-Forwarded-For` with `$remote_addr` (as configured in `deploy/k8s/auth-proxy.yaml` and `deploy/docker/auth-proxy.conf.template`). Platform Visualizer trusts forwarded client IPs only after verifying `AUTH_PROXY_SHARED_SECRET`, selecting `X-Real-IP` or the rightmost untrusted hop in `X-Forwarded-For` (`TRUSTED_PROXY_HOPS`, default `1`) so external clients cannot spoof audit IPs or bypass authentication rate limiting.
 
 On non-GET requests, Platform Visualizer checks `Sec-Fetch-Site` and `Origin` to block cross-site requests. In `proxy` mode, it compares `Origin` against the first host in `X-Forwarded-Host` and falls back to `Host`. Ensure your proxy forwards `X-Forwarded-Host` or preserves the public `Host` header.
 
