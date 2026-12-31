@@ -7,26 +7,132 @@ on:
 
 permissions:
   contents: read
-  packages: write
-  id-token: write
-  attestations: write
 
 jobs:
-  publish:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac403b4cbd6f # v3
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Verify workflow action pins are full 40-character commit SHAs
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            for (const f of fs.readdirSync(".github/workflows")) {
+              const text = fs.readFileSync(`.github/workflows/${f}`, "utf8");
+              for (const m of text.matchAll(/uses:\s+([^@\s]+)@([^\s#]+)/g)) {
+                if (!/^[0-9a-f]{40}$/.test(m[2])) {
+                  console.error(`Invalid action pin in ${f}: ${m[1]}@${m[2]}`);
+                  process.exit(1);
+                }
+              }
+            }
+          '
+      - run: pnpm install --frozen-lockfile
+      - name: Audit production dependencies
+        run: pnpm audit --prod --audit-level=high
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+
+  codeql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        with:
+          languages: javascript-typescript
+          queries: security-extended
+      - uses: github/codeql-action/analyze@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        with:
+          category: "/language:javascript-typescript"
+
+  scan-platforms:
+    needs: [verify, codeql]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+          - platform: linux/arm64
+            arch: arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build single-architecture image archive for pre-publish gate
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          push: false
+          outputs: type=docker,dest=/tmp/platform-visualizer-${{ matrix.arch }}.tar
+          tags: platform-visualizer:release-${{ matrix.arch }}
+      - name: Scan ${{ matrix.platform }} image with Trivy before publishing
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        with:
+          input: /tmp/platform-visualizer-${{ matrix.arch }}.tar
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+      - name: Load ${{ matrix.platform }} archive for SPDX SBOM generation
+        run: docker load -i /tmp/platform-visualizer-${{ matrix.arch }}.tar
+      - name: Generate per-architecture SPDX SBOM
+        uses: anchore/sbom-action@9f7302141466aa6482940f15371237e9d9f4c34a # v0.19.0
+        with:
+          image: platform-visualizer:release-${{ matrix.arch }}
+          format: spdx-json
+          output-file: release-sbom-${{ matrix.arch }}.spdx.json
+      - name: Upload per-architecture SPDX SBOM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-sbom-${{ matrix.arch }}-spdx
+          path: release-sbom-${{ matrix.arch }}.spdx.json
+          retention-days: 90
+
+  publish:
+    needs: [verify, codeql, scan-platforms]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        uses: docker/metadata-action@c299e40c5443455700f0fdfc63efafe5b349051 # v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
@@ -42,29 +148,9 @@ jobs:
           provenance: mode=max
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-      - name: Scan published digest with Trivy
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
-        with:
-          image-ref: ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}
-          format: table
-          exit-code: "1"
-          ignore-unfixed: true
-          vuln-type: os,library
-          severity: CRITICAL,HIGH
-      - name: Generate SPDX SBOM
-        uses: anchore/sbom-action@9f7302141466aa6482940f15371237e9d9f4c34a # v0.19.0
-        with:
-          image: ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}
-          format: spdx-json
-          output-file: release-sbom.spdx.json
-      - name: Upload release SBOM
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: release-sbom-spdx
-          path: release-sbom.spdx.json
       - name: Install Cosign
         uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
-      - name: Sign published image digest with Sigstore Cosign (keyless)
+      - name: Sign verified multi-arch manifest digest with Sigstore Cosign (keyless)
         run: |
           cosign sign --yes "ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}"
       - name: Attest SLSA build provenance

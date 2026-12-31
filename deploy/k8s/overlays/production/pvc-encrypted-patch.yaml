@@ -1,0 +1,7 @@
+# Enforce an encrypted StorageClass (e.g. AWS gp3-kms, Azure managed-csi-cmk, GCP premium-rwo-cmek).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: platform-visualizer-data
+spec:
+  storageClassName: encrypted-gp3

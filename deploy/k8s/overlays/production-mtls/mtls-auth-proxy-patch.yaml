@@ -1,0 +1,129 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: platform-visualizer-auth-proxy-nginx
+data:
+  default.conf.template: |
+    map $http_x_forwarded_proto $forwarded_proto {
+      default $http_x_forwarded_proto;
+      "" $scheme;
+    }
+
+    server {
+      listen 8080;
+      server_name _;
+      server_tokens off;
+      client_max_body_size 20m;
+
+      add_header X-Content-Type-Options "nosniff" always;
+      add_header X-Frame-Options "DENY" always;
+      add_header Referrer-Policy "no-referrer" always;
+
+      location = /proxy-healthz {
+        access_log off;
+        proxy_pass http://127.0.0.1:4180/ping;
+      }
+
+      location = /healthz {
+        return 404;
+      }
+
+      location = /oauth2/auth {
+        internal;
+        proxy_pass http://127.0.0.1:4180;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Uri $request_uri;
+      }
+
+      location /oauth2/ {
+        proxy_pass http://127.0.0.1:4180;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Auth-Request-Redirect $request_uri;
+      }
+
+      location ~ ^/api/push/[A-Za-z0-9_-]+$ {
+        if ($request_uri !~ "^/api/push/[A-Za-z0-9_-]+(\?.*)?$") {
+          return 400;
+        }
+        limit_except PUT {
+          deny all;
+        }
+        proxy_pass https://platform-visualizer:4680;
+        proxy_ssl_protocols TLSv1.2 TLSv1.3;
+        proxy_ssl_verify on;
+        proxy_ssl_verify_depth 2;
+        proxy_ssl_name platform-visualizer;
+        proxy_ssl_server_name on;
+        proxy_ssl_trusted_certificate /etc/proxy-tls/ca.crt;
+        proxy_ssl_certificate /etc/proxy-tls/tls.crt;
+        proxy_ssl_certificate_key /etc/proxy-tls/tls.key;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Auth-Request-User "";
+        proxy_set_header X-Auth-Request-Groups "";
+        proxy_set_header X-Auth-Proxy-Secret "";
+        proxy_buffering off;
+      }
+
+      location / {
+        auth_request /oauth2/auth;
+        error_page 401 =302 /oauth2/start;
+
+        auth_request_set $auth_user $upstream_http_x_auth_request_user;
+        auth_request_set $auth_groups $upstream_http_x_auth_request_groups;
+        auth_request_set $auth_cookie $upstream_http_set_cookie;
+        add_header Set-Cookie $auth_cookie;
+
+        proxy_pass https://platform-visualizer:4680;
+        proxy_ssl_protocols TLSv1.2 TLSv1.3;
+        proxy_ssl_verify on;
+        proxy_ssl_verify_depth 2;
+        proxy_ssl_name platform-visualizer;
+        proxy_ssl_server_name on;
+        proxy_ssl_trusted_certificate /etc/proxy-tls/ca.crt;
+        proxy_ssl_certificate /etc/proxy-tls/tls.crt;
+        proxy_ssl_certificate_key /etc/proxy-tls/tls.key;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Auth-Request-User $auth_user;
+        proxy_set_header X-Auth-Request-Groups $auth_groups;
+        proxy_set_header X-Auth-Proxy-Secret "${AUTH_PROXY_SHARED_SECRET}";
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: platform-visualizer-auth-proxy
+spec:
+  template:
+    spec:
+      containers:
+        - name: nginx
+          volumeMounts:
+            - name: proxy-client-tls
+              mountPath: /etc/proxy-tls
+              readOnly: true
+      volumes:
+        - name: proxy-client-tls
+          secret:
+            secretName: platform-visualizer-auth-proxy-client-tls
+            defaultMode: 0440

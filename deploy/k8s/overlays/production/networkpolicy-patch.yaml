@@ -1,0 +1,82 @@
+# Restrictive production NetworkPolicy overrides.
+# Replace the example RFC 5737 / private CIDRs and Ingress controller selectors with your
+# cluster's real Kubernetes API server, approved egress proxy / IdP CIDRs, and Ingress labels.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: platform-visualizer
+spec:
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Example Kubernetes API server endpoint CIDR (replace with your control-plane IP/CIDR).
+    - to:
+        - ipBlock:
+            cidr: 10.96.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 6443
+    # Example approved corporate egress proxy CIDR (replace with your egress proxy or target CIDRs).
+    - to:
+        - ipBlock:
+            cidr: 10.20.0.10/32
+      ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: platform-visualizer-auth-proxy
+spec:
+  ingress:
+    # Restrict auth-proxy ingress strictly to your TLS-terminating Ingress controller pods.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: platform-visualizer
+      ports:
+        - protocol: TCP
+          port: 4680
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Example approved OIDC IdP / corporate egress proxy CIDR (replace with your real IdP CIDR).
+    - to:
+        - ipBlock:
+            cidr: 10.20.0.10/32
+      ports:
+        - protocol: TCP
+          port: 443

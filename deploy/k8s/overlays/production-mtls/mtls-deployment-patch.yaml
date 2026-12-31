@@ -1,0 +1,43 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: platform-visualizer
+spec:
+  template:
+    spec:
+      containers:
+        - name: platform-visualizer
+          env:
+            - name: TLS_CERT_FILE
+              value: /etc/pv-tls/tls.crt
+            - name: TLS_KEY_FILE
+              value: /etc/pv-tls/tls.key
+            - name: TLS_CA_FILE
+              value: /etc/pv-tls/ca.crt
+            - name: TLS_REQUIRE_CLIENT_CERT
+              value: "true"
+            - name: TLS_HEALTHCHECK_SERVERNAME
+              value: platform-visualizer
+          livenessProbe:
+            httpGet: null
+            exec:
+              command: ["node", "src/server/healthcheck.ts"]
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet: null
+            exec:
+              command: ["node", "src/server/healthcheck.ts"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: pv-tls
+              mountPath: /etc/pv-tls
+              readOnly: true
+      volumes:
+        - name: pv-tls
+          secret:
+            secretName: platform-visualizer-tls
+            defaultMode: 0440

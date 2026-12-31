@@ -1,0 +1,15 @@
+# Production Kustomize overlay with native TLS + mTLS between auth-proxy and platform-visualizer.
+# Use this profile when a cluster service mesh (Istio/Linkerd/Cilium mTLS) is NOT deployed.
+#
+# Required Secrets in the `platform-visualizer` namespace (for example issued by cert-manager):
+#   - platform-visualizer-tls: keys `tls.crt`, `tls.key`, `ca.crt` (server cert with SAN `platform-visualizer`)
+#   - platform-visualizer-auth-proxy-client-tls: keys `tls.crt`, `tls.key`, `ca.crt` (client cert signed by the same CA)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../production
+
+patches:
+  - path: mtls-deployment-patch.yaml
+  - path: mtls-auth-proxy-patch.yaml

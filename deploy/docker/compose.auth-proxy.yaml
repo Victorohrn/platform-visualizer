@@ -13,7 +13,9 @@ services:
       AUTH_PROXY_ROLE_MAP: ${AUTH_PROXY_ROLE_MAP:-pv-admins=admin,pv-approvers=approver,pv-operators=operator,pv-auditors=auditor,pv-viewers=viewer}
       AUTH_PROXY_SHARED_SECRET: ${AUTH_PROXY_SHARED_SECRET:?Set AUTH_PROXY_SHARED_SECRET (>= 32 hex/base64url chars, e.g. openssl rand -hex 32)}
       PV_ENCRYPTION_KEY: ${PV_ENCRYPTION_KEY:?Set PV_ENCRYPTION_KEY (64 hex chars, e.g. openssl rand -hex 32)}
+      PV_ENCRYPTION_KEY_PREVIOUS: ${PV_ENCRYPTION_KEY_PREVIOUS:-}
       AUDIT_HMAC_KEY: ${AUDIT_HMAC_KEY:?Set AUDIT_HMAC_KEY (>= 32 hex chars, e.g. openssl rand -hex 32)}
+      AUDIT_HMAC_KEY_PREVIOUS: ${AUDIT_HMAC_KEY_PREVIOUS:-}
       AI_DISABLED: ${AI_DISABLED:-true}
       AI_ALLOWED_ORIGINS: ${AI_ALLOWED_ORIGINS:-}
       MONITORING_REQUIRE_SEPARATE_KUBECONFIG: "true"

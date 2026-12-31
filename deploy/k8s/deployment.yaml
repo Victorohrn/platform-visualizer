@@ -27,8 +27,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: platform-visualizer
-          # Override with your signed, digest-pinned release image in a Kustomize overlay.
-          image: ghcr.io/victorohrn/platform-visualizer:v0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          # Pin to a Cosign-verified release digest in deploy/k8s/overlays/production/kustomization.yaml.
+          image: ghcr.io/victorohrn/platform-visualizer@sha256:REPLACE_WITH_VERIFIED_RELEASE_DIGEST
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -59,11 +59,23 @@ spec:
                 secretKeyRef:
                   name: platform-visualizer-crypto
                   key: encryption-key
+            - name: PV_ENCRYPTION_KEY_PREVIOUS
+              valueFrom:
+                secretKeyRef:
+                  name: platform-visualizer-crypto
+                  key: encryption-key-previous
+                  optional: true
             - name: AUDIT_HMAC_KEY
               valueFrom:
                 secretKeyRef:
                   name: platform-visualizer-crypto
                   key: audit-hmac-key
+            - name: AUDIT_HMAC_KEY_PREVIOUS
+              valueFrom:
+                secretKeyRef:
+                  name: platform-visualizer-crypto
+                  key: audit-hmac-key-previous
+                  optional: true
             - name: AI_DISABLED
               value: "true"
             - name: MONITORING_DISALLOW_EXEC_KUBECONFIG

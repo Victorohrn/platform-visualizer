@@ -77,7 +77,8 @@ data:
         proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Forwarded-Proto $forwarded_proto;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Auth-Request-User "";
         proxy_set_header X-Auth-Request-Groups "";
         proxy_set_header X-Auth-Proxy-Secret "";
@@ -98,7 +99,8 @@ data:
         proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Forwarded-Proto $forwarded_proto;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Auth-Request-User $auth_user;
         proxy_set_header X-Auth-Request-Groups $auth_groups;
         proxy_set_header X-Auth-Proxy-Secret "${AUTH_PROXY_SHARED_SECRET}";

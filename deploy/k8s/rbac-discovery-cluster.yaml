@@ -1,0 +1,50 @@
+# Optional minimal read-only cluster-wide discovery profile for Platform Visualizer.
+#
+# Use this ONLY when you want cluster-wide Kubernetes discovery across all
+# namespaces (leaving the connector's `namespaces` field empty). If you only need
+# discovery in specific namespaces, use the namespace-scoped `Role` in
+# `deploy/k8s/rbac-remediation.yaml` and list those namespaces in the connector's
+# `namespaces` field instead.
+#
+# Secrets are NEVER granted.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: platform-visualizer-discovery-cluster-reader
+  labels:
+    app.kubernetes.io/name: platform-visualizer
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "pods", "services"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["kube-system"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "list"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: platform-visualizer-discovery-cluster-reader
+  labels:
+    app.kubernetes.io/name: platform-visualizer
+subjects:
+  - kind: ServiceAccount
+    name: platform-visualizer-discovery
+    namespace: platform-visualizer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: platform-visualizer-discovery-cluster-reader

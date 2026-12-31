@@ -25,6 +25,20 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - name: Verify workflow action pins are full 40-character commit SHAs
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            for (const f of fs.readdirSync(".github/workflows")) {
+              const text = fs.readFileSync(`.github/workflows/${f}`, "utf8");
+              for (const m of text.matchAll(/uses:\s+([^@\s]+)@([^\s#]+)/g)) {
+                if (!/^[0-9a-f]{40}$/.test(m[2])) {
+                  console.error(`Invalid action pin in ${f}: ${m[1]}@${m[2]}`);
+                  process.exit(1);
+                }
+              }
+            }
+          '
       - run: pnpm install --frozen-lockfile
       - name: Audit production dependencies
         run: pnpm audit --prod --audit-level=high
@@ -77,5 +91,45 @@ jobs:
           printf '%s\n' "$headers" | grep -iq '^x-content-type-options: nosniff'
       - if: always()
         run: docker compose down -v
+      - name: Enterprise mode container smoke test (proxy auth, RBAC, audit verify, no npm in runtime)
+        run: |
+          docker run --rm --entrypoint /bin/sh platform-visualizer:local -ec '! command -v npm && ! command -v yarn'
+          cid="$(docker run -d --rm -p 127.0.0.1:14680:4680 \
+            -e PV_ENTERPRISE_MODE=true \
+            -e AUTH_MODE=proxy \
+            -e AUTH_PROXY_HEADER=X-Auth-Request-User \
+            -e AUTH_PROXY_ROLE_HEADER=X-Auth-Request-Groups \
+            -e AUTH_PROXY_ROLE_MAP='pv-admins=admin,pv-auditors=auditor,pv-viewers=viewer' \
+            -e AUTH_PROXY_SHARED_SECRET='ci-enterprise-proxy-secret-0123456789abcdef' \
+            -e PV_ENCRYPTION_KEY="${PV_ENCRYPTION_KEY}" \
+            -e AUDIT_HMAC_KEY="${AUDIT_HMAC_KEY}" \
+            -e AI_DISABLED=true \
+            platform-visualizer:local)"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            curl -sf http://127.0.0.1:14680/healthz >/dev/null && break
+            sleep 0.5
+          done
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:14680/api/topology)" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' \
+            -H 'X-Auth-Proxy-Secret: ci-enterprise-proxy-secret-0123456789abcdef' \
+            -H 'X-Auth-Request-User: unmapped' \
+            -H 'X-Auth-Request-Groups: unknown' \
+            http://127.0.0.1:14680/api/topology)" = 403
+          test "$(curl -s -o /dev/null -w '%{http_code}' \
+            -H 'X-Auth-Proxy-Secret: ci-enterprise-proxy-secret-0123456789abcdef' \
+            -H 'X-Auth-Request-User: viewer1' \
+            -H 'X-Auth-Request-Groups: pv-viewers' \
+            http://127.0.0.1:14680/api/topology)" = 200
+          test "$(curl -s -o /dev/null -w '%{http_code}' \
+            -H 'X-Auth-Proxy-Secret: ci-enterprise-proxy-secret-0123456789abcdef' \
+            -H 'X-Auth-Request-User: viewer1' \
+            -H 'X-Auth-Request-Groups: pv-viewers' \
+            http://127.0.0.1:14680/api/monitoring/audit)" = 403
+          curl -sf \
+            -H 'X-Auth-Proxy-Secret: ci-enterprise-proxy-secret-0123456789abcdef' \
+            -H 'X-Auth-Request-User: auditor1' \
+            -H 'X-Auth-Request-Groups: pv-auditors' \
+            http://127.0.0.1:14680/api/monitoring/audit/verify | grep -q '"valid":true'
       - if: failure()
         run: docker compose logs

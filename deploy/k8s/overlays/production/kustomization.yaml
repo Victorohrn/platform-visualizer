@@ -1,0 +1,24 @@
+# Production Kustomize overlay (mesh-mTLS profile).
+#
+# Before applying:
+# 1. Replace `digest:` below with the Cosign-verified digest from the GitHub Release workflow.
+# 2. Update `networkpolicy-patch.yaml` with your real Ingress controller namespace/labels,
+#    Kubernetes API server CIDR, and IdP / approved connector egress CIDRs.
+# 3. Update `pvc-encrypted-patch.yaml` with your cluster's encrypted StorageClass name.
+# 4. If your cluster does NOT enforce service-mesh mTLS (Istio/Linkerd/Cilium), use
+#    `deploy/k8s/overlays/production-mtls` instead.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../
+
+images:
+  - name: ghcr.io/victorohrn/platform-visualizer
+    newName: ghcr.io/victorohrn/platform-visualizer
+    # Replace with the Cosign-verified sha256 digest of your release before applying.
+    digest: sha256:REPLACE_WITH_VERIFIED_RELEASE_DIGEST
+
+patches:
+  - path: networkpolicy-patch.yaml
+  - path: pvc-encrypted-patch.yaml
