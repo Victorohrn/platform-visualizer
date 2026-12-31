@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, test } from 'node:test';
+import { parseAllDocuments } from 'yaml';
 import {
   assertStartupRemediationAuthPolicy,
   hasExplicitRbacConfig,
@@ -520,14 +521,17 @@ describe('deploy/k8s trust boundary manifests', () => {
     }
   });
 
-  test('auth-proxy.yaml runs oauth2-proxy with --set-xauthrequest=true, session hardening, body limit, push bypass, and shared-secret headers', () => {
+  test('auth-proxy.yaml runs oauth2-proxy with --set-xauthrequest=true, 15m reauth, IdP-safe scope, cookie propagation, raw-URI push guard, and shared-secret headers', () => {
     const authProxy = readManifest('auth-proxy.yaml');
     assert.match(authProxy, /--set-xauthrequest=true/);
     assert.match(authProxy, /--reverse-proxy=true/);
     assert.match(authProxy, /client_max_body_size\s+20m;/);
-    assert.match(authProxy, /name:\s+OAUTH2_PROXY_COOKIE_EXPIRE\s*\n\s*value:\s+"8h"/);
-    assert.match(authProxy, /name:\s+OAUTH2_PROXY_COOKIE_REFRESH\s*\n\s*value:\s+"15m"/);
-    assert.match(authProxy, /name:\s+OAUTH2_PROXY_SCOPE\s*\n\s*value:\s+"openid email profile groups"/);
+    assert.match(authProxy, /name:\s+OAUTH2_PROXY_COOKIE_EXPIRE\s*\n\s*value:\s+"15m"/);
+    assert.match(authProxy, /name:\s+OAUTH2_PROXY_COOKIE_REFRESH\s*\n\s*value:\s+"0"/);
+    assert.match(authProxy, /name:\s+OAUTH2_PROXY_SCOPE\s*\n\s*value:\s+"openid email profile"/);
+    assert.doesNotMatch(authProxy, /name:\s+OAUTH2_PROXY_SCOPE\s*\n\s*value:\s+"[^"]*\bgroups\b[^"]*"/);
+    assert.match(authProxy, /auth_request_set\s+\$auth_cookie\s+\$upstream_http_set_cookie;/);
+    assert.match(authProxy, /add_header\s+Set-Cookie\s+\$auth_cookie;/);
     assert.match(authProxy, /proxy_set_header\s+X-Auth-Request-User\s+\$auth_user;/);
     assert.match(authProxy, /proxy_set_header\s+X-Auth-Request-Groups\s+\$auth_groups;/);
     assert.match(authProxy, /proxy_set_header\s+X-Auth-Proxy-Secret\s+"\$\{AUTH_PROXY_SHARED_SECRET\}";/);
@@ -536,18 +540,49 @@ describe('deploy/k8s trust boundary manifests', () => {
 
     const pushLocation = authProxy.match(/location ~ \^\/api\/push\/\[A-Za-z0-9_-\]\+\$ \{[\s\S]*?\n\s{6}\}/)?.[0];
     assert.ok(pushLocation, 'expected narrow /api/push/ regex location block');
-    assert.match(pushLocation, /limit_except\s+PUT\s*\{\s*deny\s+all;\s*\}/);
+    const rawUriCheck = /if \(\$request_uri !~ "\^\/api\/push\/\[A-Za-z0-9_-\]\+\(\\\?\.\*\)\?\$"\) \{\s*return 400;\s*\}/;
+    const limitExceptCheck = /limit_except\s+PUT\s*\{\s*deny\s+all;\s*\}/;
+    assert.match(pushLocation, rawUriCheck);
+    assert.match(pushLocation, limitExceptCheck);
+    assert.ok(
+      pushLocation.search(rawUriCheck) < pushLocation.search(limitExceptCheck),
+      'raw $request_uri check must run before limit_except PUT',
+    );
     assert.doesNotMatch(pushLocation, /\bauth_request\b/);
     assert.match(pushLocation, /proxy_set_header\s+X-Auth-Request-User\s+"";/);
     assert.match(pushLocation, /proxy_set_header\s+X-Auth-Request-Groups\s+"";/);
     assert.match(pushLocation, /proxy_set_header\s+X-Auth-Proxy-Secret\s+"";/);
   });
 
-  test('ingress-auth-proxy.yaml routes to platform-visualizer-auth-proxy instead of directly to platform-visualizer', () => {
+  test('ingress-auth-proxy.yaml sets 20m body limit and routes to platform-visualizer-auth-proxy instead of directly to platform-visualizer', () => {
     const ingress = readManifest('ingress-auth-proxy.yaml');
+    assert.match(ingress, /nginx\.ingress\.kubernetes\.io\/proxy-body-size:\s+"20m"/);
     assert.match(ingress, /service:\s*\n\s*name:\s+platform-visualizer-auth-proxy\b/);
     assert.doesNotMatch(ingress, /service:\s*\n\s*name:\s+platform-visualizer\s*$/m);
     assert.doesNotMatch(ingress, /nginx\.ingress\.kubernetes\.io\/auth-url/);
+  });
+
+  test('compose.auth-proxy.yaml enforces push skip-auth route, 15m reauth, and IdP-safe scope', () => {
+    const composeAuthProxy = readFileSync(resolve(dockerDir, 'compose.auth-proxy.yaml'), 'utf8');
+    assert.match(composeAuthProxy, /OAUTH2_PROXY_SKIP_AUTH_ROUTES:\s+"PUT=\^\/api\/push\/\[A-Za-z0-9_-\]\+\$"/);
+    assert.match(composeAuthProxy, /OAUTH2_PROXY_COOKIE_EXPIRE:\s+"15m"/);
+    assert.match(composeAuthProxy, /OAUTH2_PROXY_COOKIE_REFRESH:\s+"0"/);
+    assert.match(composeAuthProxy, /OAUTH2_PROXY_SCOPE:\s+"openid email profile"/);
+  });
+
+  test('all deploy/k8s manifests and deploy/docker/compose.auth-proxy.yaml parse cleanly as YAML', () => {
+    const k8sFiles = readdirSync(k8sDir)
+      .filter((name) => name.endsWith('.yaml') || name.endsWith('.yml'))
+      .map((name) => resolve(k8sDir, name));
+    const files = [...k8sFiles, resolve(dockerDir, 'compose.auth-proxy.yaml')];
+    assert.ok(files.length > 1);
+    for (const file of files) {
+      const docs = parseAllDocuments(readFileSync(file, 'utf8'));
+      assert.ok(docs.length > 0, `expected at least one YAML document in ${file}`);
+      for (const doc of docs) {
+        assert.deepEqual(doc.errors, [], `YAML parse errors in ${file}`);
+      }
+    }
   });
 
   test('networkpolicy.yaml admits only platform-visualizer-auth-proxy in-namespace (not ingress-nginx)', () => {

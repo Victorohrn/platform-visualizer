@@ -328,6 +328,43 @@ describe('access', () => {
     assert.equal(topologyWithoutProxySecret.status, 401);
   });
 
+  test('proxy mode with AUTH_PROXY_SHARED_SECRET accepts >1 MiB PUT /api/push/:id snapshots with bearer token and empty proxy headers', async () => {
+    const { id } = await add({ token: 'a-long-enough-token' }, 'push');
+    app = createApp(platform, {
+      auth: {
+        mode: 'proxy',
+        userHeader: 'x-auth-request-user',
+        sharedSecret: 'proxy-shared-secret-value',
+        sharedSecretHeader: 'x-auth-proxy-secret',
+      },
+    });
+
+    const padding = 'x'.repeat(2048);
+    const entities = Array.from({ length: 1024 }, (_, index) => ({
+      id: `svc-${index}`,
+      kind: 'app',
+      name: `Service ${index}`,
+      attributes: { summary: padding },
+    }));
+    const payload = JSON.stringify({ entities });
+    assert.ok(Buffer.byteLength(payload, 'utf8') > 2 * 1024 * 1024, 'expected >2 MiB push snapshot');
+
+    const response = await app.request(`http://localhost/api/push/${id}`, {
+      method: 'PUT',
+      headers: {
+        host: 'viz.example',
+        'content-type': 'application/json',
+        authorization: 'Bearer a-long-enough-token',
+        'x-auth-request-user': '',
+        'x-auth-request-groups': '',
+        'x-auth-proxy-secret': '',
+      },
+      body: payload,
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { entities: entities.length, links: 0 });
+  });
+
   test('proxy mode with AUTH_PROXY_ROLE_MAP enforces mapped roles and denies unmapped admin group', async () => {
     const prevRoleHeader = process.env.AUTH_PROXY_ROLE_HEADER;
     const prevRoleMap = process.env.AUTH_PROXY_ROLE_MAP;
