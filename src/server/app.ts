@@ -1,4 +1,4 @@
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -81,9 +81,11 @@ const MAX_RATE_LIMIT_BUCKETS = 10_000;
 const DEFAULT_AUTH_RATE_LIMIT_MAX = 10;
 const DEFAULT_AUTH_RATE_LIMIT_WINDOW_MS = 5 * 60_000;
 
+const COMPARE_MAC_KEY = randomBytes(32);
+
 const same = (a: string, b: string) => {
-  const digest = (value: string) => createHash('sha256').update(value).digest();
-  return timingSafeEqual(digest(a), digest(b));
+  const mac = (value: string) => createHmac('sha256', COMPARE_MAC_KEY).update(value).digest();
+  return timingSafeEqual(mac(a), mac(b));
 };
 
 class AuthRateLimiter {

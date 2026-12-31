@@ -1,5 +1,5 @@
 import { lookup as dnsLookup, type LookupAllOptions, type LookupOneOptions } from 'node:dns';
-import { readFile, stat } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 import { BlockList, isIP } from 'node:net';
 import { isEnterpriseMode } from './crypto.ts';
 
@@ -76,14 +76,19 @@ export async function safeReadLocalFile(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<string> {
   assertLocalHostAccessAllowed(capability, env);
-  const info = await stat(filePath);
-  if (!info.isFile()) {
-    throw new Error(`"${filePath}" is not a regular file.`);
+  const handle = await open(filePath, 'r');
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      throw new Error(`"${filePath}" is not a regular file.`);
+    }
+    if (info.size > maxBytes) {
+      throw new Error(`"${filePath}" exceeds the ${maxBytes} byte file size limit.`);
+    }
+    return await handle.readFile({ encoding: 'utf8' });
+  } finally {
+    await handle.close();
   }
-  if (info.size > maxBytes) {
-    throw new Error(`"${filePath}" exceeds the ${maxBytes} byte file size limit.`);
-  }
-  return readFile(filePath, 'utf8');
 }
 
 function normalizeIpForCheck(raw: string): { ip: string; family: 'ipv4' | 'ipv6' } | undefined {

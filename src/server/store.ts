@@ -2650,6 +2650,42 @@ export class Store {
 
       const protectedKeyPrefixes = [...new Set([...RESERVED_AUTHORITATIVE_KEY_PREFIXES, ...EXCLUSIVE_KEYS])];
 
+      const resolveTargetRoot = (
+        connectorId: string,
+        target: Snapshot['links'][number]['from'],
+      ): string | undefined => {
+        if (typeof target === 'string') return preContext.lookup(connectorId, target);
+        if ('name' in target) {
+          const matches = preContext.resolveNameTarget(target.name);
+          return matches.length === 1 ? matches[0] : undefined;
+        }
+        return undefined;
+      };
+      // When a private IP resolves to multiple scoped hosts (e.g. two containers sharing an
+      // addressScope), those hosts must share one erased address token so multi-target links
+      // keep all real edges rather than splitting into an external endpoint.
+      const unscopedHostPrivateAddrs = new Set<string>();
+      for (const [connId, snap] of parsedSnapshots) {
+        for (const link of snap.links) {
+          const checks: [Snapshot['links'][number]['from'], Snapshot['links'][number]['from']][] = [
+            [link.from, link.to],
+            [link.to, link.from],
+          ];
+          for (const [target, viewerTarget] of checks) {
+            if (typeof target !== 'string' && 'address' in target) {
+              const norm = normalizeAddress(target.address);
+              if (classify(norm) === 'private') {
+                const viewerRoot = resolveTargetRoot(connId, viewerTarget);
+                const matched = preContext.hostsAt(viewerRoot, norm);
+                if (matched.length > 1) {
+                  for (const hostRoot of matched) unscopedHostPrivateAddrs.add(`${hostRoot}\0${norm}`);
+                }
+              }
+            }
+          }
+        }
+      }
+
       const allocOpaque = (
         map: Map<string, string>,
         existingSet: Set<string>,
@@ -2671,6 +2707,8 @@ export class Store {
       // Preserve reserved and exclusive key prefixes unconditionally (even if the erased identifier
       // matches the scheme name such as `azure` or `uuid`), because fixed connector/protocol schemes
       // are schema discriminators enforcing resolver trust boundaries and EXCLUSIVE_KEYS separation.
+      // Still rekey when the identifier matches the full scheme-qualified key (e.g. `mac:aa:bb:...`)
+      // or extends past the prefix into the value portion.
       const remapSharedKey = (k: string): string => {
         const existing = globalKeyMap.get(k);
         if (existing) return existing;
@@ -2678,7 +2716,11 @@ export class Store {
         const protectedPrefix = protectedKeyPrefixes.find((p) => lower.startsWith(p));
         if (protectedPrefix) {
           const valuePart = k.slice(protectedPrefix.length);
-          if (scrubText(valuePart) === valuePart) return k;
+          const matchesBeyondPrefix =
+            scrubText(valuePart) !== valuePart ||
+            k.trim().toLowerCase() === needle ||
+            [...k.matchAll(boundaryPattern)].some((m) => (m.index ?? 0) + m[0].length > protectedPrefix.length);
+          if (!matchesBeyondPrefix) return k;
           return allocOpaque(globalKeyMap, existingGlobalKeys, `${protectedPrefix}erased-key`, 'global-key', k);
         }
         if (scrubText(k) === k) return k;
@@ -2703,6 +2745,12 @@ export class Store {
         if (scrubText(addr) === addr && scrubText(norm) === norm) return addr;
         return allocOpaque(scopedPrivateAddrMap, existingGlobalAddrs, 'erased-addr', `scoped-addr:${networkRoot}`, mapKey);
       };
+      const entityAddrNetwork = (root: string | undefined, addr: string): string | undefined => {
+        const norm = normalizeAddress(addr);
+        if (!root || classify(norm) !== 'private') return undefined;
+        if (unscopedHostPrivateAddrs.has(`${root}\0${norm}`)) return undefined;
+        return preContext.coveringNetwork(root, norm);
+      };
       const remapEntityName = (name: string): string => {
         const lower = name.toLowerCase();
         const existing = globalNameMap.get(lower);
@@ -2718,23 +2766,12 @@ export class Store {
         existingGlobalNames.add(candidate.toLowerCase());
         return candidate;
       };
-      const resolveTargetRoot = (
-        connectorId: string,
-        target: Snapshot['links'][number]['from'],
-      ): string | undefined => {
-        if (typeof target === 'string') return preContext.lookup(connectorId, target);
-        if ('name' in target) {
-          const matches = preContext.resolveNameTarget(target.name);
-          return matches.length === 1 ? matches[0] : undefined;
-        }
-        return undefined;
-      };
       const resolveLinkAddrNetwork = (viewerRoot: string | undefined, addr: string): string | undefined => {
         const norm = normalizeAddress(addr);
         if (classify(norm) !== 'private') return undefined;
         const matchedHosts = preContext.hostsAt(viewerRoot, norm);
         if (matchedHosts.length > 0) {
-          return matchedHosts.length === 1 ? preContext.coveringNetwork(matchedHosts[0], norm) : undefined;
+          return matchedHosts.length === 1 ? entityAddrNetwork(matchedHosts[0], norm) : undefined;
         }
         return preContext.coveringNetwork(viewerRoot, norm);
       };
@@ -2770,13 +2807,13 @@ export class Store {
             }
             for (const addr of entity.addresses ?? []) {
               if (scrubText(addr) !== addr) {
-                remapScopedPrivateAddr(addr, preContext.coveringNetwork(entityRoot, addr));
+                remapScopedPrivateAddr(addr, entityAddrNetwork(entityRoot, addr));
               }
             }
             for (const listen of entity.listens ?? []) {
               if (listen.address && scrubText(listen.address) !== listen.address) {
                 const hostRoot = listen.on !== undefined ? preContext.lookup(id, listen.on) : entityRoot;
-                remapScopedPrivateAddr(listen.address, preContext.coveringNetwork(hostRoot, listen.address));
+                remapScopedPrivateAddr(listen.address, entityAddrNetwork(hostRoot, listen.address));
               }
             }
           }
@@ -2816,7 +2853,7 @@ export class Store {
             const nextKeys = entity.keys?.map((k) => remapSharedKey(k));
             const keysChanged = nextKeys !== undefined && nextKeys.some((k, idx) => k !== entity.keys![idx]);
             const nextAddresses = entity.addresses?.map((a) =>
-              remapScopedPrivateAddr(a, preContext.coveringNetwork(entityRoot, a)),
+              remapScopedPrivateAddr(a, entityAddrNetwork(entityRoot, a)),
             );
             const addressesChanged =
               nextAddresses !== undefined && nextAddresses.some((a, idx) => a !== entity.addresses![idx]);
@@ -2825,7 +2862,7 @@ export class Store {
               const hostRoot = l.on !== undefined ? preContext.lookup(id, l.on) : entityRoot;
               const nextAddr =
                 l.address !== undefined
-                  ? remapScopedPrivateAddr(l.address, preContext.coveringNetwork(hostRoot, l.address))
+                  ? remapScopedPrivateAddr(l.address, entityAddrNetwork(hostRoot, l.address))
                   : undefined;
               return nextOn === l.on && nextAddr === l.address
                 ? l
@@ -2836,6 +2873,8 @@ export class Store {
                   };
             });
             const listensChanged = nextListens !== undefined && nextListens.some((l, idx) => l !== entity.listens![idx]);
+            const cidrMatched = entity.cidr !== undefined && scrubText(entity.cidr) !== entity.cidr;
+            const nextCidr = cidrMatched ? undefined : entity.cidr;
             const name = remapEntityName(entity.name);
             const group = scrubOptText(entity.group);
             const attrsRes = entity.attributes
@@ -2847,6 +2886,7 @@ export class Store {
               !keysChanged &&
               !addressesChanged &&
               !listensChanged &&
+              !cidrMatched &&
               name === entity.name &&
               group === entity.group &&
               !attrsRes.changed
@@ -2854,10 +2894,12 @@ export class Store {
               return entity;
             }
             snapChanged = true;
+            const { cidr: _omittedCidr, ...entityRest } = entity;
             return {
-              ...entity,
+              ...entityRest,
               id: nextId,
               name,
+              ...(nextCidr !== undefined ? { cidr: nextCidr } : {}),
               ...(group !== undefined ? { group } : {}),
               ...(nextKeys !== undefined ? { keys: nextKeys } : {}),
               ...(nextAddresses !== undefined ? { addresses: nextAddresses } : {}),

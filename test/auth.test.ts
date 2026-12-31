@@ -629,7 +629,7 @@ describe('deploy/k8s trust boundary manifests', () => {
     assert.match(ingress, /nginx\.ingress\.kubernetes\.io\/proxy-body-size:\s+"20m"/);
     assert.match(ingress, /service:\s*\n\s*name:\s+platform-visualizer-auth-proxy\b/);
     assert.doesNotMatch(ingress, /service:\s*\n\s*name:\s+platform-visualizer\s*$/m);
-    assert.doesNotMatch(ingress, /nginx\.ingress\.kubernetes\.io\/auth-url/);
+    assert.ok(!ingress.includes('nginx.ingress.kubernetes.io/auth-url'));
   });
 
   test('compose.auth-proxy.yaml enforces push skip-auth route, 15m reauth, and IdP-safe scope', () => {
@@ -679,7 +679,7 @@ describe('deploy/k8s trust boundary manifests', () => {
     assert.match(kustomization, /-\s+serviceaccount\.yaml/);
     assert.match(kustomization, /-\s+networkpolicy\.yaml/);
     assert.match(kustomization, /-\s+auth-proxy\.yaml/);
-    assert.match(namespaceManifest, /pod-security\.kubernetes\.io\/enforce:\s+restricted/);
+    assert.ok(namespaceManifest.includes('pod-security.kubernetes.io/enforce: restricted'));
   });
 
   test('rbac-remediation.yaml grants get on kube-system namespace for cluster-identity verification', () => {

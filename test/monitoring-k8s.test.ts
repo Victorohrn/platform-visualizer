@@ -103,6 +103,9 @@ function applyJsonPatch(target: Record<string, any>, ops: JsonPatchOp[]): { ok: 
     }
     const leaf = segments[segments.length - 1]!;
 
+    if (leaf === '__proto__' || leaf === 'constructor' || leaf === 'prototype') {
+      return { ok: false, message: `Disallowed JSON Patch key "${leaf}" at ${op.path}` };
+    }
     switch (op.op) {
       case 'test': {
         if (!deepEqual(parent[leaf], op.value)) {

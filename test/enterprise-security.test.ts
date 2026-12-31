@@ -2627,6 +2627,96 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
     assert.equal(resolveSources(s2b.snapshots()).topology.entities.length, 3, 'subsequent push replaying erased azure: key must stay separate from the 2 azure VMs');
     s2b.close();
 
+    // 2c. Scheme-qualified identifiers (mac:, machine-id:, aws:) MUST still rekey reserved/exclusive keys
+    //     while preserving their protected prefixes, and matching network `cidr` values must be scrubbed.
+    const d2c = mkdtempSync(join(rootTmp, 'r10-scheme-qualified-'));
+    const s2c = new Store(d2c);
+    const awsId = s2c.create({ type: 'aws', name: 'AWS', enabled: true, intervalMinutes: 15, config: {} });
+    s2c.recordSuccess(
+      awsId,
+      {
+        entities: [
+          {
+            id: 'host:1',
+            kind: 'vm',
+            name: 'prod-box',
+            keys: [
+              'mac:aa:bb:cc:dd:ee:ff',
+              'machine-id:4c4c4544004a3510',
+              'aws:arn:aws:iam::123456789012:user/dana',
+            ],
+            status: 'up',
+          },
+          { id: 'net:solo', kind: 'network', name: 'host-route', cidr: '10.77.0.1/32', status: 'up' },
+        ],
+        links: [],
+      },
+      [],
+    );
+    const rMac = s2c.eraseIdentityData('mac:aa:bb:cc:dd:ee:ff');
+    const rMid = s2c.eraseIdentityData('machine-id:4c4c4544004a3510');
+    const rAws = s2c.eraseIdentityData('aws:arn:aws:iam::123456789012:user/dana');
+    const rCidr = s2c.eraseIdentityData('10.77.0.1');
+    assert.equal(rMac.snapshotsUpdated, 1, 'scheme-qualified mac: identifier must rekey');
+    assert.equal(rMid.snapshotsUpdated, 1, 'scheme-qualified machine-id: identifier must rekey');
+    assert.equal(rAws.snapshotsUpdated, 1, 'scheme-qualified aws: identifier must rekey');
+    assert.equal(rCidr.snapshotsUpdated, 1, 'matching network cidr must be scrubbed');
+    const hostKeysAfter = s2c.snapshots()[0]!.snapshot.entities[0]!.keys!;
+    assert.match(hostKeysAfter[0]!, /^mac:erased-key:[0-9a-f]{12}$/);
+    assert.match(hostKeysAfter[1]!, /^machine-id:erased-key:[0-9a-f]{12}$/);
+    assert.match(hostKeysAfter[2]!, /^aws:erased-key:[0-9a-f]{12}$/);
+    assert.equal(s2c.snapshots()[0]!.snapshot.entities[1]!.cidr, undefined, 'matching cidr must be omitted');
+    assert.doesNotMatch(
+      JSON.stringify(s2c.snapshots()),
+      /aa:bb:cc:dd:ee:ff|4c4c4544004a3510|123456789012:user\/dana|10\.77\.0\.1/i,
+    );
+    s2c.close();
+
+    // 2d. Ambiguous scoped private IP across two containers sharing addressScope must preserve both real edges (0 churn)
+    const d2d = mkdtempSync(join(rootTmp, 'r10-scoped-multi-host-'));
+    const s2d = new Store(d2d);
+    const dckId = s2d.create({ type: 'docker', name: 'Docker', enabled: true, intervalMinutes: 15, config: {} });
+    s2d.recordSuccess(
+      dckId,
+      {
+        entities: [
+          { id: 'host:1', kind: 'server', name: 'docker-host', status: 'up' },
+          { id: 'net:a', kind: 'network', name: 'net-a', cidr: '172.20.0.0/24', status: 'up' },
+          { id: 'net:b', kind: 'network', name: 'net-b', cidr: '172.20.0.0/24', status: 'up' },
+          { id: 'ctr:1', kind: 'container', name: 'c1', addressScope: 'host:1', addresses: ['172.20.0.5'], status: 'up' },
+          { id: 'ctr:2', kind: 'container', name: 'c2', addressScope: 'host:1', addresses: ['172.20.0.5'], status: 'up' },
+          { id: 'ctr:3', kind: 'container', name: 'c3', status: 'up' },
+        ],
+        links: [
+          { from: 'ctr:1', to: 'host:1', relation: 'runs_on' },
+          { from: 'ctr:2', to: 'host:1', relation: 'runs_on' },
+          { from: 'ctr:3', to: 'host:1', relation: 'runs_on' },
+          { from: 'ctr:1', to: 'net:a', relation: 'attached_to' },
+          { from: 'ctr:2', to: 'net:b', relation: 'attached_to' },
+          { from: 'ctr:3', to: { address: '172.20.0.5', port: 8080 }, relation: 'connects_to' },
+        ],
+      },
+      [],
+    );
+    const pre2d = resolveSources(s2d.snapshots());
+    const preConnects2d = pre2d.topology.links.filter((l) => l.relation === 'connects_to');
+    assert.equal(preConnects2d.length, 2, 'c3 must connect to both scoped containers before erasure');
+    const init2d = diffTopologyStates(undefined, pre2d.topology, new Map([[dckId, 'docker']]), '2026-12-30T00:00:00.000Z');
+    s2d.saveEntityStates(init2d.next);
+    s2d.eraseIdentityData('172.20.0.5');
+    const post2d = resolveSources(s2d.snapshots());
+    const postConnects2d = post2d.topology.links.filter((l) => l.relation === 'connects_to');
+    assert.equal(postConnects2d.length, 2, 'c3 must keep both connects_to edges after erasing ambiguous scoped private IP');
+    assert.equal(post2d.topology.entities.filter((e) => e.kind === 'external').length, 0, 'no spurious external endpoint may appear');
+    const postDiff2d = diffTopologyStates(s2d.getEntityStates()!, post2d.topology, new Map([[dckId, 'docker']]), '2026-12-30T00:10:00.000Z');
+    assert.equal(
+      postDiff2d.changes.filter((c) => c.changeType === 'appeared' || c.changeType === 'disappeared').length,
+      0,
+      'ambiguous scoped private IP erasure must produce zero appeared/disappeared churn',
+    );
+    assert.doesNotMatch(JSON.stringify(s2d.snapshots()), /172\.20\.0\.5/);
+    s2d.close();
+
     // 3. Mixed-case address equivalence + external: address & @network ID continuity (zero appeared/disappeared churn)
     //    + private IP shared across two networks + network ID containing '@' + equivalent {name}/{address} external targets
     //    + successive entity-name erasures without [ERASED] collapse or false dependency edges

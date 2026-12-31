@@ -240,7 +240,9 @@ function conditionLimit(statements: Statement[]): string[] {
 }
 
 function trustLimit(trust: Statement[]): string[] {
-  const keys = trust.map((s) => conditionKeys(s).filter((k) => !/^SAML:|:(aud|sub|amr)$/i.test(k)));
+  const keys = trust.map((s) =>
+    conditionKeys(s).filter((k) => !(k.toLowerCase().startsWith('saml:') || /:(aud|sub|amr)$/i.test(k))),
+  );
   return keys.length > 0 && keys.every((k) => k.length > 0) ? [`Taking on this role depends on ${unique(keys.flat()).join(', ')}`] : [];
 }
 

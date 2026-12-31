@@ -153,7 +153,7 @@ function isAwsEntity(entity: Entity): boolean {
 }
 
 function isGcpEntity(entity: Entity): boolean {
-  if (entity.id.includes('googleapis.com')) return true;
+  if (GCP_ADDRESS.test(entity.id) || /(?:^|[:/.])googleapis\.com(?:$|[/:])/i.test(entity.id)) return true;
   if (entity.group && /\bgcp\b/i.test(entity.group)) return true;
   if (entity.addresses.some((address) => GCP_ADDRESS.test(address))) return true;
   return Object.entries(entity.attributes).some(
