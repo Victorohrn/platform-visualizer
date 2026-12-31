@@ -1228,8 +1228,24 @@ export class MonitorEngine {
             if (hasFailedSourceSync(entity)) {
               continue;
             }
-            if (incident.inspectedTarget) {
+            const isK8sIncident =
+              Boolean(incident.inspectedTarget?.resourceKind) ||
+              incident.plannedRemediations.some((r) => r.executionPlan !== undefined) ||
+              entity.sources.some((s) => connectorById.get(s)?.type === 'kubernetes');
+            if (isK8sIncident) {
               const inspected = incident.inspectedTarget;
+              if (
+                !inspected ||
+                !inspected.resourceKind ||
+                !inspected.connectorId ||
+                !inspected.connectorConfigHash ||
+                !inspected.clusterUid ||
+                !inspected.resourceName ||
+                !inspected.resourceUid ||
+                (inspected.resourceKind !== 'Node' && !inspected.namespace)
+              ) {
+                continue;
+              }
               const liveTarget = entityById.get(inspected.entityId);
               if (!liveTarget || liveTarget.status !== 'up' || hasFailedSourceSync(liveTarget)) {
                 continue;
@@ -1241,54 +1257,40 @@ export class MonitorEngine {
               if (!Number.isFinite(liveTargetLatestMs) || liveTargetLatestMs <= referenceMs) {
                 continue;
               }
-              if (inspected.connectorId) {
-                const inspectedConn = connectorById.get(inspected.connectorId);
-                if (
-                  !inspectedConn ||
-                  !inspectedConn.enabled ||
-                  Boolean(inspectedConn.lastError)
-                ) {
+              const inspectedConn = connectorById.get(inspected.connectorId);
+              if (
+                !inspectedConn ||
+                inspectedConn.type !== 'kubernetes' ||
+                !inspectedConn.enabled ||
+                Boolean(inspectedConn.lastError) ||
+                computeConnectorConfigHash(inspectedConn) !== inspected.connectorConfigHash
+              ) {
+                continue;
+              }
+              const connSuccessMs = inspectedConn.lastSuccessAt
+                ? Date.parse(inspectedConn.lastSuccessAt)
+                : Number.NaN;
+              if (!Number.isFinite(connSuccessMs) || connSuccessMs <= referenceMs) {
+                continue;
+              }
+              const snapEntry = snapshotByConnectorId.get(inspectedConn.id);
+              if (!snapEntry || snapEntry.stale) {
+                continue;
+              }
+              const snap = snapEntry.snapshot;
+              if (inspected.resourceKind === 'Node') {
+                const rawNode = snap.entities.find((e) => e.id === `node:${inspected.resourceName}`);
+                if (!rawNode || rawNode.status !== 'up') {
                   continue;
                 }
-                const connSuccessMs = inspectedConn.lastSuccessAt
-                  ? Date.parse(inspectedConn.lastSuccessAt)
-                  : Number.NaN;
-                if (!Number.isFinite(connSuccessMs) || connSuccessMs <= referenceMs) {
+              } else {
+                const rawWl = snap.entities.find((e) => e.id === `workload:${inspected.resourceUid}`);
+                if (!rawWl || rawWl.status !== 'up') {
                   continue;
-                }
-                const snap = this.store.snapshot(inspectedConn.id);
-                if (inspected.resourceKind) {
-                  if (!snap) {
-                    continue;
-                  }
-                  if (inspected.resourceKind === 'Node') {
-                    if (!inspected.resourceName) continue;
-                    const rawNode = snap.entities.find((e) => e.id === `node:${inspected.resourceName}`);
-                    if (!rawNode || rawNode.status !== 'up') {
-                      continue;
-                    }
-                  } else if (inspected.resourceUid) {
-                    const rawWl = snap.entities.find((e) => e.id === `workload:${inspected.resourceUid}`);
-                    if (!rawWl || rawWl.status !== 'up') {
-                      continue;
-                    }
-                  } else {
-                    const expectedNs = inspected.namespace || 'default';
-                    const matchingWorkloads = snap.entities.filter(
-                      (e) =>
-                        e.kind === 'workload' &&
-                        e.name === inspected.resourceName &&
-                        (e.group || 'default') === expectedNs,
-                    );
-                    if (
-                      matchingWorkloads.length === 0 ||
-                      !matchingWorkloads.every((e) => e.status === 'up')
-                    ) {
-                      continue;
-                    }
-                  }
                 }
               }
+              remediatedVerifyQueue.push({ incident, targetKey, entityName: entity.name });
+              continue;
             }
           }
 
@@ -2038,22 +2040,96 @@ export class MonitorEngine {
           )
         : [];
     const hasPendingK8sApproval = pendingK8sApprovals.length > 0;
-    if (fresh.status !== 'remediated_unverified' && !hasPendingK8sApproval) {
+    const isInvestigatedK8s =
+      fresh.status === 'investigated' && Boolean(fresh.inspectedTarget?.resourceKind);
+    if (fresh.status !== 'remediated_unverified' && !hasPendingK8sApproval && !isInvestigatedK8s) {
       return undefined;
     }
     const config = this.store.getMonitoringConfig();
     if (!config.autoResolveOnRecovery) return undefined;
 
-    const targetRemediations = hasPendingK8sApproval
-      ? pendingK8sApprovals
-      : [
-          ...[...fresh.plannedRemediations]
-            .reverse()
-            .filter((r) => (r.status === 'executed' || r.status === 'uncertain') && r.executionPlan)
-            .slice(0, 1),
-        ];
-    if (targetRemediations.length === 0) {
-      return undefined;
+    interface VerificationTarget {
+      connectorId: string;
+      connectorConfigHash: string;
+      clusterUid: string;
+      resourceKind: 'Deployment' | 'StatefulSet' | 'DaemonSet' | 'Node';
+      resourceName: string;
+      resourceUid: string;
+      namespace?: string;
+      targetEntityId?: string;
+      sourceEntityId?: string;
+      requireSchedulableNode: boolean;
+      expectedGeneration?: number;
+    }
+
+    const verificationTargets: VerificationTarget[] = [];
+    if (isInvestigatedK8s) {
+      const inspected = fresh.inspectedTarget;
+      if (
+        !inspected ||
+        !inspected.resourceKind ||
+        !inspected.connectorId ||
+        !inspected.connectorConfigHash ||
+        !inspected.clusterUid ||
+        !inspected.resourceName ||
+        !inspected.resourceUid ||
+        (inspected.resourceKind !== 'Node' && !inspected.namespace)
+      ) {
+        return undefined;
+      }
+      verificationTargets.push({
+        connectorId: inspected.connectorId,
+        connectorConfigHash: inspected.connectorConfigHash,
+        clusterUid: inspected.clusterUid,
+        resourceKind: inspected.resourceKind,
+        resourceName: inspected.resourceName,
+        resourceUid: inspected.resourceUid,
+        ...(inspected.namespace ? { namespace: inspected.namespace } : {}),
+        targetEntityId: inspected.entityId,
+        ...(inspected.sourceEntityId ? { sourceEntityId: inspected.sourceEntityId } : {}),
+        requireSchedulableNode: true,
+      });
+    } else {
+      const targetRemediations = hasPendingK8sApproval
+        ? pendingK8sApprovals
+        : [
+            ...[...fresh.plannedRemediations]
+              .reverse()
+              .filter((r) => (r.status === 'executed' || r.status === 'uncertain') && r.executionPlan)
+              .slice(0, 1),
+          ];
+      if (targetRemediations.length === 0) {
+        return undefined;
+      }
+      for (const targetRem of targetRemediations) {
+        const plan = targetRem.executionPlan;
+        if (
+          !plan ||
+          !plan.clusterUid ||
+          !plan.resourceUid ||
+          !plan.connectorConfigHash ||
+          (plan.resourceKind !== 'Node' && !plan.namespace)
+        ) {
+          return undefined;
+        }
+        const expectedGeneration =
+          targetRem.status === 'executed' && plan.expectedGeneration !== undefined
+            ? plan.expectedGeneration + 1
+            : plan.expectedGeneration;
+        verificationTargets.push({
+          connectorId: plan.connectorId,
+          connectorConfigHash: plan.connectorConfigHash,
+          clusterUid: plan.clusterUid,
+          resourceKind: plan.resourceKind,
+          resourceName: plan.resourceName,
+          resourceUid: plan.resourceUid,
+          ...(plan.namespace ? { namespace: plan.namespace } : {}),
+          ...(plan.targetEntityId ? { targetEntityId: plan.targetEntityId } : {}),
+          ...(plan.sourceEntityId ? { sourceEntityId: plan.sourceEntityId } : {}),
+          requireSchedulableNode: targetRem.action === 'k8s_uncordon_node',
+          ...(expectedGeneration !== undefined ? { expectedGeneration } : {}),
+        });
+      }
     }
 
     const preVerifyVersion = fresh.version;
@@ -2075,16 +2151,11 @@ export class MonitorEngine {
     try {
       const summaries: string[] = [];
 
-      for (const targetRem of targetRemediations) {
-        const plan = targetRem.executionPlan;
-        if (!plan || !plan.clusterUid || !plan.resourceUid || !plan.connectorConfigHash) {
-          return undefined;
-        }
-
+      for (const target of verificationTargets) {
         const connector = this.host
           .connectors()
-          .find((c) => c.id === plan.connectorId && c.type === 'kubernetes' && c.enabled);
-        if (!connector || computeConnectorConfigHash(connector) !== plan.connectorConfigHash) {
+          .find((c) => c.id === target.connectorId && c.type === 'kubernetes' && c.enabled);
+        if (!connector || computeConnectorConfigHash(connector) !== target.connectorConfigHash) {
           return undefined;
         }
 
@@ -2095,49 +2166,46 @@ export class MonitorEngine {
           return undefined;
         }
         const identity = await k8s.getClusterIdentity(verifySignal, { forceFresh: true });
-        if (!identity?.clusterUid || identity.clusterUid !== plan.clusterUid) {
+        if (!identity?.clusterUid || identity.clusterUid !== target.clusterUid) {
           return undefined;
         }
 
         let verifiedHealthy = false;
         let summary = '';
 
-        if (plan.resourceKind === 'Node') {
-          const liveNode = await k8s.inspectNode(plan.resourceName, verifySignal);
-          if (!liveNode.uid || liveNode.uid !== plan.resourceUid) {
+        if (target.resourceKind === 'Node') {
+          const liveNode = await k8s.inspectNode(target.resourceName, verifySignal);
+          if (!liveNode.uid || liveNode.uid !== target.resourceUid) {
             return undefined;
           }
-          if (!liveNode.clusterUid || liveNode.clusterUid !== plan.clusterUid) {
+          if (!liveNode.clusterUid || liveNode.clusterUid !== target.clusterUid) {
             return undefined;
           }
-          verifiedHealthy =
-            targetRem.action === 'k8s_uncordon_node'
-              ? liveNode.ready === true && liveNode.unschedulable === false
-              : liveNode.ready === true;
+          verifiedHealthy = target.requireSchedulableNode
+            ? liveNode.ready === true && liveNode.unschedulable === false
+            : liveNode.ready === true;
           summary = liveNode.summary;
-        } else if (plan.namespace) {
-          const expectedGeneration =
-            targetRem.status === 'executed' && plan.expectedGeneration !== undefined
-              ? plan.expectedGeneration + 1
-              : plan.expectedGeneration;
+        } else if (target.namespace) {
           const verification = await k8s.verifyWorkloadHealth(
-            plan.namespace,
-            plan.resourceName,
-            plan.resourceKind,
+            target.namespace,
+            target.resourceName,
+            target.resourceKind,
             {
               timeoutMs: verifyTimeoutMs,
               pollIntervalMs: verifyPollMs,
-              expectedUid: plan.resourceUid,
-              ...(expectedGeneration !== undefined ? { expectedGeneration } : {}),
+              expectedUid: target.resourceUid,
+              ...(target.expectedGeneration !== undefined
+                ? { expectedGeneration: target.expectedGeneration }
+                : {}),
               signal: verifySignal,
             },
           );
           if (
             verification.healthy !== true ||
             !verification.resourceUid ||
-            verification.resourceUid !== plan.resourceUid ||
+            verification.resourceUid !== target.resourceUid ||
             !verification.clusterUid ||
-            verification.clusterUid !== plan.clusterUid
+            verification.clusterUid !== target.clusterUid
           ) {
             return undefined;
           }
@@ -2149,7 +2217,7 @@ export class MonitorEngine {
           return undefined;
         }
         const postIdentity = await k8s.getClusterIdentity(verifySignal, { forceFresh: true });
-        if (!postIdentity?.clusterUid || postIdentity.clusterUid !== plan.clusterUid) {
+        if (!postIdentity?.clusterUid || postIdentity.clusterUid !== target.clusterUid) {
           return undefined;
         }
         if (summary) {
@@ -2236,19 +2304,14 @@ export class MonitorEngine {
         return undefined;
       }
 
-      for (const targetRem of targetRemediations) {
-        const plan = targetRem.executionPlan;
-        if (!plan || !plan.clusterUid || !plan.resourceUid || !plan.connectorConfigHash) {
-          return undefined;
-        }
-
-        const liveConnector = liveConnectorById.get(plan.connectorId);
+      for (const target of verificationTargets) {
+        const liveConnector = liveConnectorById.get(target.connectorId);
         if (
           !liveConnector ||
           liveConnector.type !== 'kubernetes' ||
           !liveConnector.enabled ||
           Boolean(liveConnector.lastError) ||
-          computeConnectorConfigHash(liveConnector) !== plan.connectorConfigHash
+          computeConnectorConfigHash(liveConnector) !== target.connectorConfigHash
         ) {
           return undefined;
         }
@@ -2260,25 +2323,26 @@ export class MonitorEngine {
           return undefined;
         }
 
-        const planSnapshot = this.store.snapshot(plan.connectorId);
-        if (planSnapshot) {
-          if (plan.resourceKind === 'Node') {
-            const rawNode = planSnapshot.entities.find((e) => e.id === `node:${plan.resourceName}`);
-            if (!rawNode || rawNode.status !== 'up') {
-              return undefined;
-            }
-          } else {
-            const rawWorkload = planSnapshot.entities.find(
-              (e) => e.id === `workload:${plan.resourceUid}`,
-            );
-            if (!rawWorkload || rawWorkload.status !== 'up') {
-              return undefined;
-            }
+        const planSnapshot = this.store.snapshot(target.connectorId);
+        if (!planSnapshot) {
+          return undefined;
+        }
+        if (target.resourceKind === 'Node') {
+          const rawNode = planSnapshot.entities.find((e) => e.id === `node:${target.resourceName}`);
+          if (!rawNode || rawNode.status !== 'up') {
+            return undefined;
+          }
+        } else {
+          const rawWorkload = planSnapshot.entities.find(
+            (e) => e.id === `workload:${target.resourceUid}`,
+          );
+          if (!rawWorkload || rawWorkload.status !== 'up') {
+            return undefined;
           }
         }
 
-        if (plan.targetEntityId) {
-          const liveTargetEntity = liveTopology.entities.find((e) => e.id === plan.targetEntityId);
+        if (target.targetEntityId) {
+          const liveTargetEntity = liveTopology.entities.find((e) => e.id === target.targetEntityId);
           if (!liveTargetEntity || liveTargetEntity.status !== 'up') {
             return undefined;
           }
@@ -2292,26 +2356,26 @@ export class MonitorEngine {
           }
         }
 
-        const sourceEntity = plan.sourceEntityId
-          ? liveTopology.entities.find((e) => e.id === plan.sourceEntityId)
+        const sourceEntity = target.sourceEntityId
+          ? liveTopology.entities.find((e) => e.id === target.sourceEntityId)
           : liveEntity;
         if (!sourceEntity) return undefined;
 
-        if (!sourceRoutesToPlanTarget(sourceEntity, plan, liveTopology)) {
+        if (!sourceRoutesToPlanTarget(sourceEntity, target, liveTopology)) {
           return undefined;
         }
         if (
-          plan.resourceKind !== 'Node' &&
-          plan.namespace &&
-          !snapshotWorkloadUidMatches(
-            this.store,
-            plan.connectorId,
-            plan.namespace,
-            plan.resourceName,
-            plan.resourceUid,
-            plan.sourceEntityId ?? liveEntity.id,
-            plan.targetEntityId ?? liveEntity.id,
-          )
+          target.resourceKind !== 'Node' &&
+          (!target.namespace ||
+            !snapshotWorkloadUidMatches(
+              this.store,
+              target.connectorId,
+              target.namespace,
+              target.resourceName,
+              target.resourceUid,
+              target.sourceEntityId ?? liveEntity.id,
+              target.targetEntityId ?? liveEntity.id,
+            ))
         ) {
           return undefined;
         }

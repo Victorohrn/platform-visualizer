@@ -8846,7 +8846,10 @@ test('Round 15 / Astra R14 P1-3: multi-workload service investigated incident re
   assert.equal(inc.status, 'investigated', 'diagnostic run on service with unhealthy backing workload must end investigated');
   assert.deepEqual(inc.inspectedTarget, {
     entityId: apiWorkloadEntity.id,
+    sourceEntityId: serviceEntity.id,
     connectorId,
+    connectorConfigHash: computeConnectorConfigHash(store.get(connectorId)!),
+    clusterUid: 'cluster-uid-test',
     resourceKind: 'Deployment',
     namespace: 'prod',
     resourceName: 'api',
@@ -8877,7 +8880,19 @@ test('Round 15 / Astra R14 P1-3: multi-workload service investigated incident re
   );
   assert.equal(store.getIncident(inc.id)!.status, 'investigated');
 
-  // Once api itself reports fresh 'up' in connectorId's snapshot, scan() auto-resolves cleanly!
+  // Once api itself reports fresh 'up' in connectorId's snapshot AND passes live K8s health verification, scan() resolves cleanly!
+  currentInspection = makeWorkloadInspection({
+    name: 'api',
+    uid: 'dep-uid-api',
+    clusterUid: 'cluster-uid-test',
+    desiredReplicas: 2,
+    readyReplicas: 2,
+    updatedReplicas: 2,
+    availableReplicas: 2,
+    unavailableReplicas: 0,
+    failingReasons: [],
+    rolloutAt: new Date(clockMs - 5 * 60_000).toISOString(),
+  });
   const allUpSnap: Snapshot = {
     entities: serviceUpApiDownSnap.entities.map((e) =>
       e.id === 'workload:dep-uid-api' ? { ...e, status: 'up' as const } : e,
@@ -8901,8 +8916,609 @@ test('Round 15 / Astra R14 P1-3: multi-workload service investigated incident re
   }
 
   const recoveredScan = await platform.scanMonitoring();
-  assert.equal(recoveredScan.incidentsResolved, 1, 'scan() must auto-resolve once inspected workload reports fresh up');
+  assert.equal(recoveredScan.incidentsResolved, 1, 'scan() must auto-resolve once inspected workload passes live verification');
   const resolved = store.getIncident(inc.id)!;
   assert.equal(resolved.status, 'resolved');
   assert.equal(resolved.restored, true);
+});
+
+test('Round 16 / Astra R15 P1-1: skipping approval on multi-workload Service preserves pinned workload identity and never switches to healthy sibling or auto-resolves inline', async () => {
+  enableRemediation({ autoResolveOnRecovery: true });
+
+  const serviceUpApiDownSnap: Snapshot = {
+    entities: [
+      {
+        id: 'service:prod:api-svc',
+        kind: 'service',
+        name: 'api-svc',
+        group: 'prod',
+        status: 'up',
+      },
+      {
+        id: 'workload:dep-uid-canary',
+        kind: 'workload',
+        name: 'api-canary',
+        group: 'prod',
+        status: 'up',
+        attributes: { Type: 'Deployment' },
+      },
+      {
+        id: 'workload:dep-uid-api',
+        kind: 'workload',
+        name: 'api',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [
+      { from: 'service:prod:api-svc', to: 'workload:dep-uid-canary', relation: 'routes_to' },
+      { from: 'service:prod:api-svc', to: 'workload:dep-uid-api', relation: 'routes_to' },
+    ],
+  };
+
+  currentSnapshot = serviceUpApiDownSnap;
+  platform.receive(connectorId, serviceUpApiDownSnap);
+  await platform.waitForMonitoringIdle();
+
+  const serviceEntity = platform.topology().entities.find((e) => e.id === `${connectorId}:service:prod:api-svc`)!;
+  const apiWorkloadEntity = platform.topology().entities.find((e) => e.id === `${connectorId}:workload:dep-uid-api`)!;
+  assert.ok(serviceEntity);
+  assert.ok(apiWorkloadEntity);
+
+  clockMs = Date.parse(store.get(connectorId)!.lastSuccessAt!) + 60_000;
+  currentInspection = makeWorkloadInspection({
+    name: 'api',
+    uid: 'dep-uid-api',
+    clusterUid: 'cluster-uid-test',
+    desiredReplicas: 2,
+    readyReplicas: 0,
+    updatedReplicas: 2,
+    availableReplicas: 0,
+    unavailableReplicas: 2,
+    failingReasons: ['ImagePullBackOff'],
+    rolloutAt: new Date(clockMs - 5 * 60_000).toISOString(),
+  });
+  k8sOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+
+  const approvalPb = platform.createPlaybook({
+    name: 'Service Approval Playbook R16 P1-1',
+    description: 'Require approval for backing workload remediation',
+    instructions: '',
+    enabled: true,
+    mode: 'approval_required',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['service'], triggerStatus: ['down'] },
+    steps: BUILTIN_PLAYBOOKS[1]!.steps,
+  });
+
+  const awaiting = await platform.triggerTroubleshooting({
+    entityId: serviceEntity.id,
+    playbookId: approvalPb.id,
+    mode: 'approval_required',
+  });
+  assert.equal(awaiting.status, 'awaiting_approval');
+  assert.equal(awaiting.inspectedTarget?.entityId, apiWorkloadEntity.id);
+  assert.equal(awaiting.inspectedTarget?.resourceUid, 'dep-uid-api');
+
+  // Even if api momentarily flips to 'up' in topology before skip (making resolveK8sTarget pick api-canary first!),
+  // skip MUST preserve api (dep-uid-api), never switch to api-canary (dep-uid-canary), and MUST NOT auto-resolve inline!
+  const allUpMomentarySnap: Snapshot = {
+    entities: serviceUpApiDownSnap.entities.map((e) =>
+      e.id === 'workload:dep-uid-api' ? { ...e, status: 'up' as const } : e,
+    ),
+    links: serviceUpApiDownSnap.links,
+  };
+  const flipIso = new Date(Date.parse(awaiting.updatedAt) + 20_000).toISOString();
+  clockMs = Date.parse(flipIso) + 5_000;
+  currentSnapshot = allUpMomentarySnap;
+  store.recordSuccess(connectorId, allUpMomentarySnap, []);
+  const dbFlip = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    dbFlip.prepare('UPDATE connectors SET last_success_at = ?, last_attempt_at = ?, last_error = NULL WHERE id = ?').run(
+      flipIso,
+      flipIso,
+      connectorId,
+    );
+  } finally {
+    dbFlip.close();
+  }
+
+  const skipped = await platform.approveRemediation(awaiting.id, { decision: 'skip' });
+  assert.equal(skipped.status, 'investigated', 'skip on Kubernetes target must never auto-resolve inline');
+  assert.equal(skipped.restored, false);
+  assert.equal(skipped.resolvedAt, undefined);
+  assert.equal(skipped.inspectedTarget?.entityId, apiWorkloadEntity.id);
+  assert.equal(skipped.inspectedTarget?.resourceUid, 'dep-uid-api');
+  assert.notEqual(skipped.inspectedTarget?.resourceUid, 'dep-uid-canary');
+  assert.equal(skipped.inspectedTarget?.sourceEntityId, serviceEntity.id);
+  assert.equal(skipped.inspectedTarget?.clusterUid, 'cluster-uid-test');
+  assert.equal(skipped.inspectedTarget?.connectorConfigHash, computeConnectorConfigHash(store.get(connectorId)!));
+
+  // Subsequent fresh scan while api is down (api-svc and api-canary remain up) MUST NOT auto-resolve!
+  const freshDownIso = new Date(Date.parse(skipped.updatedAt) + 30_000).toISOString();
+  clockMs = Date.parse(freshDownIso) + 5_000;
+  currentSnapshot = serviceUpApiDownSnap;
+  platform.receive(connectorId, serviceUpApiDownSnap);
+  await platform.waitForMonitoringIdle();
+  const dbDown = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    dbDown.prepare('UPDATE connectors SET last_success_at = ?, last_attempt_at = ?, last_error = NULL WHERE id = ?').run(
+      freshDownIso,
+      freshDownIso,
+      connectorId,
+    );
+  } finally {
+    dbDown.close();
+  }
+
+  const scanRes = await platform.scanMonitoring();
+  assert.equal(scanRes.incidentsResolved, 0, 'scan() must not auto-resolve while pinned workload api is down');
+  assert.equal(store.getIncident(skipped.id)!.status, 'investigated');
+});
+
+test('Round 16 / Astra R15 P1-2: pre-inspection UID capture on merged Linux+K8s entity prevents replacement hijack and missing resourceUid fails closed in scan()', async () => {
+  enableRemediation({ autoResolveOnRecovery: true });
+
+  const linuxConnId = store.create({
+    type: 'linux',
+    name: 'Linux Host R16',
+    enabled: true,
+    intervalMinutes: 15,
+    config: {},
+  });
+  const dbPos = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    dbPos.prepare('UPDATE connectors SET position = -1 WHERE id = ?').run(linuxConnId);
+  } finally {
+    dbPos.close();
+  }
+
+  const linuxDownSnap: Snapshot = {
+    entities: [
+      { id: 'container:c1', kind: 'process', name: 'api', status: 'up', keys: ['container:c1'] },
+    ],
+    links: [],
+  };
+  const k8sInitialSnap: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-old',
+        kind: 'workload',
+        name: 'api',
+        group: 'prod',
+        status: 'down',
+        keys: ['container:c1'],
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+  currentSnapshot = k8sInitialSnap;
+  platform.receive(linuxConnId, linuxDownSnap);
+  platform.receive(connectorId, k8sInitialSnap);
+  await platform.waitForMonitoringIdle();
+
+  const mergedEntity = platform.topology().entities.find((e) => e.id === `${linuxConnId}:container:c1`)!;
+  assert.ok(mergedEntity, 'merged entity must use Linux connector root ID');
+  assert.equal(mergedEntity.kind, 'workload');
+  assert.equal(mergedEntity.status, 'down');
+
+  clockMs = Date.parse(store.get(connectorId)!.lastSuccessAt!) + 60_000;
+
+  const k8sReplacementSnap: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-new',
+        kind: 'workload',
+        name: 'api',
+        group: 'prod',
+        status: 'up',
+        keys: ['container:c2'],
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async inspectWorkload() {
+      // Mid-inspection: original workload:dep-uid-old vanishes and replacement dep-uid-new appears on container:c2!
+      currentSnapshot = k8sReplacementSnap;
+      store.recordSuccess(connectorId, k8sReplacementSnap, []);
+      return makeWorkloadInspection({
+        name: 'api',
+        uid: 'dep-uid-new',
+        clusterUid: 'cluster-uid-test',
+        desiredReplicas: 2,
+        readyReplicas: 2,
+        updatedReplicas: 2,
+        availableReplicas: 2,
+        unavailableReplicas: 0,
+        failingReasons: [],
+      });
+    },
+  };
+
+  const diagPb = platform.createPlaybook({
+    name: 'Merged Diagnostic R16 P1-2',
+    description: 'Inspect merged Linux+K8s workload',
+    instructions: '',
+    enabled: true,
+    mode: 'dry_run',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['workload'], triggerStatus: ['down'] },
+    steps: [
+      { id: 'inspect', action: 'k8s_inspect_workload', title: 'Inspect workload', continueOnError: true },
+      { id: 'rca', action: 'generate_rca', title: 'Generate RCA', continueOnError: true },
+    ],
+  });
+
+  const inc = await platform.triggerTroubleshooting({
+    entityId: mergedEntity.id,
+    playbookId: diagPb.id,
+    mode: 'dry_run',
+  });
+  assert.equal(inc.status, 'investigated');
+  assert.equal(
+    inc.inspectedTarget?.resourceUid,
+    'dep-uid-old',
+    'original merged K8s member UID must be captured BEFORE inspection even if it vanishes during inspectWorkload',
+  );
+  assert.notEqual(inc.inspectedTarget?.resourceUid, 'dep-uid-new');
+
+  // Fresh snapshots report linux:container:c1 up AND replacement workload:dep-uid-new up -> MUST NOT auto-resolve!
+  const freshUpIso = new Date(Date.parse(inc.updatedAt) + 45_000).toISOString();
+  clockMs = Date.parse(freshUpIso) + 5_000;
+  platform.receive(linuxConnId, linuxDownSnap);
+  platform.receive(connectorId, k8sReplacementSnap);
+  await platform.waitForMonitoringIdle();
+  const dbFresh = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    dbFresh.prepare('UPDATE connectors SET last_success_at = ?, last_attempt_at = ?, last_error = NULL WHERE id IN (?, ?)').run(
+      freshUpIso,
+      freshUpIso,
+      linuxConnId,
+      connectorId,
+    );
+  } finally {
+    dbFresh.close();
+  }
+
+  const scanAfterDrop = await platform.scanMonitoring();
+  assert.equal(
+    scanAfterDrop.incidentsResolved,
+    0,
+    'fresh linux up + replacement workload dep-uid-new up must NOT resolve incident pinned to dep-uid-old',
+  );
+  assert.equal(store.getIncident(inc.id)!.status, 'investigated');
+  await platform.resolveIncident(inc.id);
+
+  // Also verify an investigated K8s incident missing resourceUid fails closed in scan().
+  const replacementEntity = platform.topology().entities.find((e) => e.id === `${connectorId}:workload:dep-uid-new`)!;
+  assert.ok(replacementEntity);
+  assert.equal(replacementEntity.status, 'up');
+
+  const noUidUpdatedIso = new Date(Date.parse(freshUpIso) - 30_000).toISOString();
+  store.saveIncident({
+    id: 'inc-investigated-no-uid',
+    version: 1,
+    entityId: replacementEntity.id,
+    canonicalTargetKey: `k8s:conn:${connectorId}:prod:Deployment:api`,
+    inspectedTarget: {
+      entityId: replacementEntity.id,
+      connectorId,
+      connectorConfigHash: computeConnectorConfigHash(store.get(connectorId)!),
+      clusterUid: 'cluster-uid-test',
+      resourceKind: 'Deployment',
+      namespace: 'prod',
+      resourceName: 'api',
+    },
+    correlatedEntityIds: [],
+    entityName: 'api',
+    entityKind: 'workload',
+    group: 'prod',
+    connectorId,
+    connectorType: 'kubernetes',
+    playbookId: diagPb.id,
+    playbookName: diagPb.name,
+    mode: 'dry_run',
+    status: 'investigated',
+    severity: 'high',
+    triggerReason: 'Legacy investigated K8s incident missing resourceUid',
+    attemptCount: 0,
+    openedAt: noUidUpdatedIso,
+    updatedAt: noUidUpdatedIso,
+    restored: false,
+    timeline: [],
+    plannedRemediations: [],
+  });
+
+  const noUidScan = await platform.scanMonitoring();
+  assert.equal(noUidScan.incidentsResolved, 0, 'investigated K8s incident missing resourceUid must fail closed in scan()');
+  assert.equal(store.getIncident('inc-investigated-no-uid')!.status, 'investigated');
+});
+
+test('Round 16 / Astra R15 P1-3: scan() requires live Kubernetes health verification before resolving investigated Node (cordoned) and Workload (degraded 1/2) incidents', async () => {
+  enableRemediation({ autoResolveOnRecovery: true });
+
+  // (a) Ready + cordoned Node (ready: true, unschedulable: true)
+  const nodeDownSnap: Snapshot = {
+    entities: [
+      { id: 'node:worker-1', kind: 'server', name: 'worker-1', status: 'down', attributes: { Role: 'worker' } },
+    ],
+    links: [],
+  };
+  const nodeUpSnap: Snapshot = {
+    entities: [
+      { id: 'node:worker-1', kind: 'server', name: 'worker-1', status: 'up', attributes: { Role: 'worker' } },
+    ],
+    links: [],
+  };
+  currentSnapshot = nodeDownSnap;
+  platform.receive(connectorId, nodeDownSnap);
+  await platform.waitForMonitoringIdle();
+
+  const nodeEntity = platform.topology().entities.find((e) => e.id === `${connectorId}:node:worker-1`)!;
+  assert.ok(nodeEntity);
+  clockMs = Date.parse(store.get(connectorId)!.lastSuccessAt!) + 60_000;
+
+  let liveNodeReady = true;
+  let liveNodeUnschedulable = true;
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async inspectNode(nodeName) {
+      k8sCalls.push(`inspectNode:${nodeName}`);
+      return {
+        name: nodeName,
+        clusterUid: 'cluster-uid-test',
+        uid: 'node-uid-worker-1',
+        resourceVersion: '20',
+        ready: liveNodeReady,
+        unschedulable: liveNodeUnschedulable,
+        isControlPlane: false,
+        conditions: [{ type: 'Ready', status: liveNodeReady ? 'True' : 'False' }],
+        failingConditions: liveNodeReady ? [] : [{ type: 'Ready', status: 'False' }],
+        taints: liveNodeUnschedulable ? ['node.kubernetes.io/unschedulable:NoSchedule'] : [],
+        capacity: {},
+        allocatable: {},
+        pods: [],
+        summary: `Node ${nodeName}: Ready=${liveNodeReady}, unschedulable=${liveNodeUnschedulable}`,
+      };
+    },
+  };
+
+  const nodeDiagPb = platform.createPlaybook({
+    name: 'Node Diagnostic R16 P1-3a',
+    description: 'Inspect Kubernetes node',
+    instructions: '',
+    enabled: true,
+    mode: 'dry_run',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['server'], triggerStatus: ['down'] },
+    steps: [
+      { id: 'inspect-node', action: 'k8s_inspect_node', title: 'Inspect node', continueOnError: true },
+      { id: 'rca', action: 'generate_rca', title: 'Generate RCA', continueOnError: true },
+    ],
+  });
+
+  const nodeInc = await platform.triggerTroubleshooting({
+    entityId: nodeEntity.id,
+    playbookId: nodeDiagPb.id,
+    mode: 'dry_run',
+  });
+  assert.equal(nodeInc.status, 'investigated', 'Ready + cordoned node must end investigated');
+  assert.equal(nodeInc.inspectedTarget?.resourceKind, 'Node');
+  assert.equal(nodeInc.inspectedTarget?.resourceUid, 'node-uid-worker-1');
+  assert.equal(nodeInc.inspectedTarget?.clusterUid, 'cluster-uid-test');
+
+  // Fresh snapshot reports node:worker-1 as 'up', but live node is STILL unschedulable=true -> MUST NOT resolve!
+  const nodeFresh1Iso = new Date(Date.parse(nodeInc.updatedAt) + 30_000).toISOString();
+  clockMs = Date.parse(nodeFresh1Iso) + 5_000;
+  currentSnapshot = nodeUpSnap;
+  platform.receive(connectorId, nodeUpSnap);
+  await platform.waitForMonitoringIdle();
+  const dbNode1 = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    dbNode1.prepare('UPDATE connectors SET last_success_at = ?, last_attempt_at = ?, last_error = NULL WHERE id = ?').run(
+      nodeFresh1Iso,
+      nodeFresh1Iso,
+      connectorId,
+    );
+  } finally {
+    dbNode1.close();
+  }
+
+  const nodeCordonedScan = await platform.scanMonitoring();
+  assert.equal(
+    nodeCordonedScan.incidentsResolved,
+    0,
+    'Ready yet cordoned node must stay investigated even when raw snapshot reports node up',
+  );
+  assert.equal(store.getIncident(nodeInc.id)!.status, 'investigated');
+
+  // Once live inspectNode returns ready=true, unschedulable=false + fresh sync -> scan() resolves!
+  liveNodeUnschedulable = false;
+  const nodeFresh2Iso = new Date(Date.parse(nodeInc.updatedAt) + 60_000).toISOString();
+  clockMs = Date.parse(nodeFresh2Iso) + 5_000;
+  platform.receive(connectorId, nodeUpSnap);
+  await platform.waitForMonitoringIdle();
+  const dbNode2 = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    dbNode2.prepare('UPDATE connectors SET last_success_at = ?, last_attempt_at = ?, last_error = NULL WHERE id = ?').run(
+      nodeFresh2Iso,
+      nodeFresh2Iso,
+      connectorId,
+    );
+  } finally {
+    dbNode2.close();
+  }
+
+  const nodeRecoveredScan = await platform.scanMonitoring();
+  assert.equal(nodeRecoveredScan.incidentsResolved, 1, 'Ready + schedulable node must resolve via live verification');
+  const resolvedNodeInc = store.getIncident(nodeInc.id)!;
+  assert.equal(resolvedNodeInc.status, 'resolved');
+  assert.equal(resolvedNodeInc.restored, true);
+
+  // (b) Degraded 1/2-ready Deployment where snapshot reports 'up' due to 1 ready pod
+  const wlDownSnap: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-api',
+        kind: 'workload',
+        name: 'api',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+  const wlUpSnap: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-api',
+        kind: 'workload',
+        name: 'api',
+        group: 'prod',
+        status: 'up',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+  currentSnapshot = wlDownSnap;
+  platform.receive(connectorId, wlDownSnap);
+  await platform.waitForMonitoringIdle();
+
+  const wlEntity = platform.topology().entities.find((e) => e.id === `${connectorId}:workload:dep-uid-api`)!;
+  assert.ok(wlEntity);
+  clockMs = Date.parse(store.get(connectorId)!.lastSuccessAt!) + 60_000;
+
+  currentInspection = makeWorkloadInspection({
+    name: 'api',
+    uid: 'dep-uid-api',
+    clusterUid: 'cluster-uid-test',
+    desiredReplicas: 2,
+    readyReplicas: 1,
+    updatedReplicas: 2,
+    availableReplicas: 1,
+    unavailableReplicas: 1,
+    failingReasons: ['CrashLoopBackOff'],
+    rolloutAt: new Date(clockMs - 5 * 60_000).toISOString(),
+  });
+  k8sOps = {
+    ...makeFakeK8sOps(() => currentInspection, k8sCalls),
+    async verifyWorkloadHealth(ns, name, kind) {
+      k8sCalls.push(`verifyWorkloadHealth:${ns}/${name}:${kind}`);
+      const ins = currentInspection;
+      const healthy =
+        ins.desiredReplicas > 0 &&
+        ins.readyReplicas >= ins.desiredReplicas &&
+        ins.availableReplicas >= ins.desiredReplicas &&
+        ins.updatedReplicas >= ins.desiredReplicas &&
+        ins.unavailableReplicas === 0 &&
+        ins.failingReasons.length === 0;
+      return {
+        healthy,
+        timedOut: !healthy,
+        observedGeneration: ins.observedGeneration ?? ins.generation ?? 2,
+        generation: ins.generation ?? 2,
+        readyReplicas: ins.readyReplicas,
+        updatedReplicas: ins.updatedReplicas,
+        desiredReplicas: ins.desiredReplicas,
+        resourceUid: ins.uid,
+        clusterUid: ins.clusterUid,
+        summary: healthy
+          ? `Deployment ${ns}/${name} verified healthy (${ins.readyReplicas}/${ins.desiredReplicas} ready)`
+          : `Deployment ${ns}/${name} degraded (${ins.readyReplicas}/${ins.desiredReplicas} ready, ${ins.unavailableReplicas} unavailable)`,
+        failingReasons: ins.failingReasons,
+      };
+    },
+  };
+
+  const wlDiagPb = platform.createPlaybook({
+    name: 'Workload Diagnostic R16 P1-3b',
+    description: 'Inspect degraded Deployment',
+    instructions: '',
+    enabled: true,
+    mode: 'dry_run',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['workload'], triggerStatus: ['down'] },
+    steps: [
+      { id: 'inspect-wl', action: 'k8s_inspect_workload', title: 'Inspect workload', continueOnError: true },
+      { id: 'rca', action: 'generate_rca', title: 'Generate RCA', continueOnError: true },
+    ],
+  });
+
+  const wlInc = await platform.triggerTroubleshooting({
+    entityId: wlEntity.id,
+    playbookId: wlDiagPb.id,
+    mode: 'dry_run',
+  });
+  assert.equal(wlInc.status, 'investigated', '1/2-ready degraded Deployment must end investigated');
+  assert.equal(wlInc.inspectedTarget?.resourceUid, 'dep-uid-api');
+  assert.equal(wlInc.inspectedTarget?.clusterUid, 'cluster-uid-test');
+
+  // Fresh snapshot reports workload:dep-uid-api as 'up' (1 ready pod), but live verifyWorkloadHealth sees 1/2 degraded -> MUST NOT resolve!
+  const wlFresh1Iso = new Date(Date.parse(wlInc.updatedAt) + 30_000).toISOString();
+  clockMs = Date.parse(wlFresh1Iso) + 5_000;
+  currentSnapshot = wlUpSnap;
+  platform.receive(connectorId, wlUpSnap);
+  await platform.waitForMonitoringIdle();
+  const dbWl1 = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    dbWl1.prepare('UPDATE connectors SET last_success_at = ?, last_attempt_at = ?, last_error = NULL WHERE id = ?').run(
+      wlFresh1Iso,
+      wlFresh1Iso,
+      connectorId,
+    );
+  } finally {
+    dbWl1.close();
+  }
+
+  const wlDegradedScan = await platform.scanMonitoring();
+  assert.equal(
+    wlDegradedScan.incidentsResolved,
+    0,
+    'degraded 1/2-ready Deployment must stay investigated even when snapshot reports workload up',
+  );
+  assert.equal(store.getIncident(wlInc.id)!.status, 'investigated');
+
+  // Once live inspection reaches 2/2 ready/available/updated, 0 unavailable + matching UID & clusterUid + fresh sync -> scan() resolves!
+  currentInspection = makeWorkloadInspection({
+    name: 'api',
+    uid: 'dep-uid-api',
+    clusterUid: 'cluster-uid-test',
+    desiredReplicas: 2,
+    readyReplicas: 2,
+    updatedReplicas: 2,
+    availableReplicas: 2,
+    unavailableReplicas: 0,
+    failingReasons: [],
+    rolloutAt: new Date(clockMs - 5 * 60_000).toISOString(),
+  });
+  const wlFresh2Iso = new Date(Date.parse(wlInc.updatedAt) + 60_000).toISOString();
+  clockMs = Date.parse(wlFresh2Iso) + 5_000;
+  platform.receive(connectorId, wlUpSnap);
+  await platform.waitForMonitoringIdle();
+  const dbWl2 = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    dbWl2.prepare('UPDATE connectors SET last_success_at = ?, last_attempt_at = ?, last_error = NULL WHERE id = ?').run(
+      wlFresh2Iso,
+      wlFresh2Iso,
+      connectorId,
+    );
+  } finally {
+    dbWl2.close();
+  }
+
+  const wlRecoveredScan = await platform.scanMonitoring();
+  assert.equal(
+    wlRecoveredScan.incidentsResolved,
+    1,
+    '2/2 healthy Deployment matching UID & clusterUid must resolve via live verification',
+  );
+  const resolvedWlInc = store.getIncident(wlInc.id)!;
+  assert.equal(resolvedWlInc.status, 'resolved');
+  assert.equal(resolvedWlInc.restored, true);
 });

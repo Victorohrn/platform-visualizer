@@ -671,7 +671,10 @@ export type RcaReport = z.infer<typeof rcaReportSchema>;
 
 export const inspectedTargetSchema = z.object({
   entityId: z.string().min(1),
+  sourceEntityId: z.string().min(1).optional(),
   connectorId: z.string().min(1).optional(),
+  connectorConfigHash: z.string().min(1).optional(),
+  clusterUid: z.string().min(1).optional(),
   resourceKind: z.enum(['Deployment', 'StatefulSet', 'DaemonSet', 'Node']).optional(),
   namespace: z.string().min(1).optional(),
   resourceName: z.string().min(1).optional(),
