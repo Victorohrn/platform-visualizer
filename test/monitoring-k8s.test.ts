@@ -3715,6 +3715,7 @@ test('Round 6 / Astra P0-1: cross-alias active remediated_unverified incident at
     entityId: entB.id,
     canonicalTargetKey: `k8s:api:${aliasUrl}:prod:Deployment:checkout`,
     reconciledBudgetKey: undefined,
+    inspectedTarget: undefined,
     connectorId: connB,
     status: 'awaiting_approval',
     plannedRemediations: [

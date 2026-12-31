@@ -30,6 +30,7 @@ import {
 import { remediationAuthPolicyError, type ActorContext, type AuthConfig } from '../auth.ts';
 import { messageOf, type Config, type Snapshot } from '../connectors/contract.ts';
 import { normalizeAddress } from '../net.ts';
+import { resolveSources, type ResolvedEntityMember } from '../resolve.ts';
 import {
   IncidentConflictError,
   type FailureStreakEntry,
@@ -42,6 +43,7 @@ import {
   MonitoringInputError,
   MonitoringNotFoundError,
   assessIncidentSeverity,
+  captureInitialInspectedTarget,
   computeCanonicalTargetKey,
   computeClusterKey,
   computeConnectorConfigHash,
@@ -1179,6 +1181,7 @@ export class MonitorEngine {
     }
 
     if (config.autoResolveOnRecovery) {
+      let resolvedMembersByEntity: Map<string, readonly ResolvedEntityMember[]> | undefined;
       const hasFailedSourceSync = (target: Entity): boolean => {
         for (const sourceId of target.sources) {
           const conn = connectorById.get(sourceId);
@@ -1228,11 +1231,10 @@ export class MonitorEngine {
             if (hasFailedSourceSync(entity)) {
               continue;
             }
-            const isK8sIncident =
+            const requiresK8sLiveVerify =
               Boolean(incident.inspectedTarget?.resourceKind) ||
-              incident.plannedRemediations.some((r) => r.executionPlan !== undefined) ||
-              entity.sources.some((s) => connectorById.get(s)?.type === 'kubernetes');
-            if (isK8sIncident) {
+              incident.plannedRemediations.some((r) => r.executionPlan !== undefined);
+            if (requiresK8sLiveVerify) {
               const inspected = incident.inspectedTarget;
               if (
                 !inspected ||
@@ -1291,6 +1293,53 @@ export class MonitorEngine {
               }
               remediatedVerifyQueue.push({ incident, targetKey, entityName: entity.name });
               continue;
+            }
+
+            const k8sSourceIds = entity.sources.filter(
+              (s) => connectorById.get(s)?.type === 'kubernetes',
+            );
+            if (k8sSourceIds.length > 0) {
+              resolvedMembersByEntity ??= resolveSources(snapshots).entityMembers;
+              let allK8sSourcesHealthy = true;
+              for (const connId of k8sSourceIds) {
+                const conn = connectorById.get(connId);
+                if (!conn || conn.type !== 'kubernetes' || !conn.enabled || Boolean(conn.lastError)) {
+                  allK8sSourcesHealthy = false;
+                  break;
+                }
+                const connSuccessMs = conn.lastSuccessAt ? Date.parse(conn.lastSuccessAt) : Number.NaN;
+                if (!Number.isFinite(connSuccessMs) || connSuccessMs <= referenceMs) {
+                  allK8sSourcesHealthy = false;
+                  break;
+                }
+                const snapEntry = snapshotByConnectorId.get(connId);
+                if (!snapEntry || snapEntry.stale) {
+                  allK8sSourcesHealthy = false;
+                  break;
+                }
+                const members = resolvedMembersByEntity.get(entity.id);
+                let rawRecordsUp = false;
+                if (members !== undefined) {
+                  const connMembers = members.filter((m) => m.connectorId === connId);
+                  if (connMembers.length > 0) {
+                    rawRecordsUp = connMembers.every((m) => {
+                      const raw = snapEntry.snapshot.entities.find((e) => e.id === m.foundId);
+                      return Boolean(raw && raw.status === 'up');
+                    });
+                  }
+                } else if (entity.id.startsWith(`${connId}:`)) {
+                  const rawId = entity.id.slice(connId.length + 1);
+                  const raw = snapEntry.snapshot.entities.find((e) => e.id === rawId);
+                  rawRecordsUp = Boolean(raw && raw.status === 'up');
+                }
+                if (!rawRecordsUp) {
+                  allK8sSourcesHealthy = false;
+                  break;
+                }
+              }
+              if (!allK8sSourcesHealthy) {
+                continue;
+              }
             }
           }
 
@@ -1911,6 +1960,12 @@ export class MonitorEngine {
       connectors.find((c) => c.type === 'kubernetes' && c.enabled && entity.sources.includes(c.id)) ??
       connectors.find((c) => c.enabled && entity.sources.includes(c.id)) ??
       connectors.find((c) => entity.sources.includes(c.id));
+    const initialInspectedTarget = captureInitialInspectedTarget(
+      entity,
+      topology,
+      connectors,
+      this.store,
+    );
 
     return {
       id: `inc-${crypto.randomUUID()}`,
@@ -1922,6 +1977,7 @@ export class MonitorEngine {
       entityKind: entity.kind,
       ...(entity.group !== undefined ? { group: entity.group } : {}),
       ...(matchingConnector ? { connectorId: matchingConnector.id, connectorType: matchingConnector.type } : {}),
+      ...(initialInspectedTarget ? { inspectedTarget: initialInspectedTarget } : {}),
       playbookId: playbook.id,
       playbookName: playbook.name,
       mode,
