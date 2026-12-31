@@ -1,6 +1,12 @@
 # Writing a connector
 
-Put a `.ts` or `.js` file in `data/connectors` and restart. It appears in the connector list with its own form. Only add code you trust, because it runs with the same rights as the server.
+Dynamic custom connector loading is disabled by default so writable data volumes cannot execute arbitrary code. To load custom `.ts`, `.js`, or `.mjs` connector modules, place them in a dedicated root-owned, read-only directory **outside** `DATA_DIR` (never group- or world-writable) and start the server with:
+
+```sh
+ENABLE_CUSTOM_CONNECTORS=true CUSTOM_CONNECTORS_DIR=/app/custom-connectors
+```
+
+In `PV_ENTERPRISE_MODE=true`, dynamic loading also requires `ALLOW_UNSIGNED_CUSTOM_CONNECTORS=true` for an operator-managed read-only plugin image. Only add code you trust, because custom connectors run with the same rights as the server.
 
 ```ts
 export default {

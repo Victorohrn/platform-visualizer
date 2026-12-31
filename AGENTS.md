@@ -10,7 +10,7 @@ pnpm dev         # server on 4680, web app with live reload on 4690
 pnpm typecheck
 pnpm test
 pnpm build
-PLATFORM_PASSWORD=change-me docker compose up -d --build --wait
+PLATFORM_PASSWORD="$(openssl rand -base64 24)" docker compose up -d --build --wait
 ```
 
 Run `pnpm typecheck`, `pnpm test`, and `pnpm build` before you commit. After a change to the interface, open the page in both themes and look at it.
@@ -27,7 +27,7 @@ Run `pnpm typecheck`, `pnpm test`, and `pnpm build` before you commit. After a c
 
 ## Conventions
 
-- Connectors only read. They never change the system they look at.
+- Discovery connectors are read-only by default. Explicitly gated exceptions are optional Docker live-connection probing (`docker exec cat /proc/net/tcp`, disabled in enterprise mode), the Linux connector's read-only SSH script (optional `sudo -n ss`), and optional Kubernetes remediation via a separate `remediationKubeconfig`.
 - Keep host names, ports, and variable names from a source. Never store the values of environment variables or Terraform outputs.
 - Outside loopback the app must refuse to start without a password or an auth proxy. `test/auth.test.ts` guards this.
 - `assets/demo.json` is the storyboard of the README GIF. After a change that the GIF shows, run `pnpm build` and rebuild the GIF with the `repo-standard` skill.

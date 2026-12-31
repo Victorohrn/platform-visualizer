@@ -14,10 +14,10 @@ One map of your applications, servers and networks, and what depends on what. Co
 
 ## Start
 
-With Docker:
+With Docker (single-user evaluation; generate a 16+ character password):
 
 ```sh
-PLATFORM_PASSWORD='change-me' docker compose up -d --build
+PLATFORM_PASSWORD="$(openssl rand -base64 24)" docker compose up -d --build
 ```
 
 Or from source (needs Node.js 24 or later and pnpm):
@@ -49,7 +49,7 @@ Open http://127.0.0.1:4680. The first page offers whatever it finds on this mach
 | Inventory file | Whatever you write down | YAML or JSON |
 | Push API | Whatever your scripts send | HTTP with a token |
 
-Every form says which access the connector needs. Read access is always enough.
+Every form states which access the connector needs. Discovery connectors use read-only APIs by default, with three explicitly gated exceptions: optional Docker live-connection probing (`connections: true`, which invokes `docker exec cat /proc/net/tcp` and is disabled in enterprise mode), the Linux connector (which runs a read-only inspection script over SSH, optionally with `sudo -n ss`), and optional Kubernetes remediation (which is off by default and uses a separate `remediationKubeconfig`).
 
 For anything else, use an [inventory file or the push API](docs/inventory.md), or [write a connector](docs/writing-connectors.md).
 
@@ -73,20 +73,27 @@ The audit shows what was given, not what is used, and no connector sees everythi
 
 ## Security
 
-- Locally it listens on `127.0.0.1` only. The container image listens on `0.0.0.0` and refuses to start unless `PLATFORM_PASSWORD` or `AUTH_MODE=proxy` is set. Put HTTPS in front of any non-local deployment. Anyone who can reach the app can add connectors, which can read files and use the SSH keys of the account it runs as.
-- Settings, secrets included, are stored unencrypted in `platform-visualizer.db` inside `DATA_DIR` (`data/` locally, `/data` in the container), readable by the owner only. To keep a secret out of it, enter `env:NAME` and set that environment variable.
-- The access audit shows who your administrators are. Everyone who can open the map can read it.
+- Locally it listens on `127.0.0.1` only. Non-loopback bindings refuse to start without authentication. Enterprise deployments run with `PV_ENTERPRISE_MODE=true` behind a dedicated OIDC authenticating reverse proxy (`AUTH_MODE=proxy`, `AUTH_PROXY_HEADER`, high-entropy `AUTH_PROXY_SHARED_SECRET`, and explicit `AUTH_PROXY_ROLE_MAP`). Shared `PLATFORM_PASSWORD` mode requires at least 16 characters, explicit opt-in off loopback (`AUTH_ALLOW_SHARED_PASSWORD=true`), and is disallowed in enterprise mode.
+- **Role-based access control (deny-by-default):** In proxy mode, unmapped authenticated users resolve to `none` (`403`). Only `admin` users can create, edit, or delete connectors; `/api/access` (IAM audit) is restricted to `auditor`, `operator`, `approver`, and `admin`; `/api/monitoring/audit` and integrity verification are restricted to `auditor` and `admin`.
+- **Encryption at rest & secret handling:** Set `PV_ENCRYPTION_KEY` (required in `PV_ENTERPRISE_MODE=true`) to encrypt connector secrets and AI keys in SQLite with AES-256-GCM (AAD-bound, rotatable via `PV_ENCRYPTION_KEY_PREVIOUS` and `POST /api/admin/keys/rotate`), or set `PV_REQUIRE_MANAGED_SECRETS=true` to accept only `env:PV_*` references (only `PV_*` environment variables may be referenced by connectors). Push API bearer tokens are stored as salted `scrypt` hashes.
+- **Host, network, and AI isolation:** Cloud metadata/link-local IPs, loopback egress, plaintext HTTP, insecure TLS overrides, local filesystem/Unix-socket/ambient-CLI access, kubeconfig `exec` plugins, kubeconfig file references, and dynamic custom connectors from `DATA_DIR` are all disabled by default. AI features are disabled in the reference Kubernetes and Docker auth-proxy stacks (`AI_DISABLED=true`); when enabled, `AI_ALLOWED_ORIGINS` gates endpoints and employee names/emails are pseudonymized before LLM egress.
+- **Tamper-evident audit logs:** Security and operational events are chained with `HMAC-SHA256` (`AUDIT_HMAC_KEY`), verified at startup, periodically, and via `GET /api/monitoring/audit/verify`, and emitted as structured JSON to `stdout` for external SIEM/WORM archival.
 - Environment variables of containers and Terraform state often hold passwords. Only host names, ports and variable names are kept from them.
-- `GET /healthz` returns `{"ok":true}` without user authentication for container health checks and Kubernetes probes.
+- `GET /healthz` returns `{"ok":true}` without user authentication for internal container health checks and Kubernetes probes (blocked externally in the reference auth-proxy).
+
+See [SECURITY.md](SECURITY.md), [docs/security-architecture.md](docs/security-architecture.md), and [docs/compliance.md](docs/compliance.md) for the vulnerability policy, threat model, framework mappings, and operational runbooks.
 
 | Variable | Default | |
 | --- | --- | --- |
 | `PORT` | `4680` | |
-| `HOST` | `127.0.0.1` (`0.0.0.0` in Docker) | Another address requires `PLATFORM_PASSWORD` or `AUTH_MODE=proxy` |
-| `AUTH_MODE` | inferred | `loopback`, `password`, or `proxy`. Defaults to `password` when `PLATFORM_PASSWORD` is set, `proxy` when `AUTH_PROXY_HEADER` is set, or `loopback` otherwise |
-| `PLATFORM_PASSWORD` | | Sign in with any user name and this password |
-| `AUTH_PROXY_HEADER` | | HTTP header that an auth proxy sets on authenticated requests, such as `X-Forwarded-User` or `X-Auth-Request-User` |
-| `DATA_DIR` | `data` (`/data` in Docker) | Settings, last results and your own connectors |
+| `HOST` | `127.0.0.1` (`0.0.0.0` in Docker) | Non-loopback hosts require `AUTH_MODE=proxy` (or `PLATFORM_PASSWORD` + `AUTH_ALLOW_SHARED_PASSWORD=true`) |
+| `PV_ENTERPRISE_MODE` | `false` (`true` in reference K8s/auth-proxy stacks) | Enforces OIDC proxy auth, RBAC role map, encryption at rest, keyed HMAC audit logs, SoD, and host/TLS/AI lockdown |
+| `AUTH_MODE` | inferred | `loopback`, `password`, or `proxy` |
+| `AUTH_PROXY_HEADER` | | Required in `proxy` mode; HTTP header identifying the authenticated user (e.g. `X-Auth-Request-User`) |
+| `AUTH_PROXY_SHARED_SECRET` | | Required in `proxy` mode (>= 32 safe chars) to authenticate proxy-to-app requests |
+| `PV_ENCRYPTION_KEY` | | 32-byte key (64 hex or base64) for AES-256-GCM encryption at rest (`PV_ENCRYPTION_KEY_FILE` also supported) |
+| `AUDIT_HMAC_KEY` | | >= 32-char secret for HMAC-SHA256 audit log chaining (`AUDIT_HMAC_KEY_FILE` also supported) |
+| `DATA_DIR` | `data` (`/data` in Docker) | SQLite database (`0700` dir, `0600` DB/WAL/SHM) |
 
 ## Deploy in production
 

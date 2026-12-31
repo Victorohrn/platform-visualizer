@@ -1,0 +1,105 @@
+# Enterprise Compliance & Operational Runbooks
+
+Platform Visualizer provides technical security controls aligned with major enterprise security frameworks. **Software alone does not grant compliance or certification.** Compliance (such as SOC 2 Type II, ISO 27001, PCI-DSS, HIPAA, GDPR, or FedRAMP) depends on how your organization deploys, operates, monitors, and audits the system within its own control environment.
+
+## Shared Responsibility Matrix
+
+| Control Area | Provided by Platform Visualizer | Deploying Organization Responsibility |
+| --- | --- | --- |
+| Identity & MFA | OIDC proxy integration (`AUTH_MODE=proxy`), `AUTH_PROXY_SHARED_SECRET`, deny-by-default RBAC (`none`/`viewer`/`auditor`/`operator`/`approver`/`admin`), auth rate limiting | Configure enterprise IdP with MFA, enforce 15m reauthentication, maintain IdP group membership reviews |
+| Encryption at Rest | AES-256-GCM envelope encryption (`PV_ENCRYPTION_KEY`) with AAD binding, `scrypt` push token hashing, `PV_REQUIRE_MANAGED_SECRETS=true` option, `0700`/`0600` file permissions | Store master keys in KMS/Vault/CSI Secrets Store, use encrypted Kubernetes StorageClass / disk volumes, encrypt volume backups |
+| Encryption in Transit | Native TLS 1.2+ / mTLS listener (`TLS_CERT_FILE`/`TLS_KEY_FILE`/`TLS_CA_FILE`), default-enforced outbound HTTPS/TLS verification, HSTS | Provision trusted TLS certificates, terminate TLS at Ingress, enable native mTLS or service mesh (Istio/Linkerd/Cilium) for east-west pod traffic |
+| Audit & SIEM | HMAC-SHA256 chained `audit_log` with head-truncation anchor, startup & periodic verification, forensic metadata (`clientIp`, `requestId`, `authMode`), field-level diffs, mandatory `stdout` JSON in enterprise mode | Collect container `stdout` logs into an external immutable SIEM / WORM archive, alert on `security_alert` events, enforce regulatory retention |
+| Change & Remediation Governance | Remediation disabled by default, separate discovery vs remediation K8s ServiceAccounts, four-eyes SoD (`MONITORING_REQUIRE_SEPARATE_APPROVER=true`), immutable protected namespaces, RFC 6902 UID/resourceVersion preconditions | Scope K8s remediation RoleBindings to approved namespaces only; apply admission policy (Kyverno/OPA) restricting patch paths; conduct change reviews |
+| Network & Host Isolation | Default-deny + scoped `NetworkPolicy`, IMDS/loopback BlockList, `PV_ALLOWED_EGRESS_HOSTS`, disabled local host access / kubeconfig exec / custom connectors in enterprise mode | Narrow `NetworkPolicy` egress CIDRs to cluster API server, IdP, and approved egress gateways; ensure cluster CNI enforces NetworkPolicy |
+| Supply Chain | Digest-pinned container images, root-owned `/app`, CI `pnpm audit`, CodeQL, Trivy image scan, SPDX SBOM, Cosign signing & SLSA provenance on releases | Verify Cosign signatures and digests via admission control (Kyverno/Sigstore Policy Controller) before cluster deployment |
+| Privacy & AI Governance | `AI_DISABLED=true` in reference manifests, `AI_ALLOWED_ORIGINS` allowlist, default PII pseudonymization before LLM egress, configurable TTL retention, `/api/admin/erasure` | Execute DPA/BAA before enabling any external AI provider; maintain Records of Processing Activities (ROPA); respond to data subject requests |
+
+## Framework Control Mapping
+
+| Framework | Key Controls Supported | Required Enterprise Settings & Prerequisites |
+| --- | --- | --- |
+| **SOC 2 Type II** | CC6.1/CC6.3 (SSO, RBAC, SoD), CC6.6/CC6.7 (TLS, encryption at rest, SSRF/egress controls), CC7.1/CC7.2 (CI scanning, HMAC audit logs, SIEM), CC8.1 (change approvals, separate credentials) | `PV_ENTERPRISE_MODE=true`, external SIEM archival, organizational access reviews & operating evidence over audit window |
+| **ISO/IEC 27001:2022** | A.5.3 (SoD), A.5.15/A.8.5 (deny-by-default RBAC, SSO), A.8.8 (Trivy/`pnpm audit`/CodeQL), A.8.10 (retention & erasure), A.8.15 (keyed audit logs), A.8.20/A.8.22 (TLS, NetworkPolicy), A.8.24 (AES-256-GCM, HMAC) | Integrate into organizational ISMS, risk register, and annual audit cycle |
+| **NIST CSF 2.0 / SP 800-53 Rev 5** | AC-3/AC-5/AC-6/AC-7, AU-2/AU-3/AU-9/AU-11, CM-3/CM-7, IA-2/IA-5, RA-5, SA-11, SC-5/SC-7/SC-8/SC-28, SI-7/SI-12 | `PV_ENTERPRISE_MODE=true`, `PV_ALLOWED_EGRESS_HOSTS`, narrowed K8s `NetworkPolicy`, mTLS/mesh, external SIEM |
+| **Zero Trust (NIST SP 800-207)** | Per-request proxy authentication (`AUTH_PROXY_SHARED_SECRET`), deny-by-default RBAC, least-privilege read scopes, native mTLS option, untrusted connector isolation | Enable native mTLS (`TLS_REQUIRE_CLIENT_CERT=true`) or service mesh mTLS between Ingress, auth-proxy, and app |
+| **OWASP ASVS / Top 10** | A01 (RBAC, SoD, CSRF), A02 (AES-256-GCM, scrypt, TLS 1.2+), A05 (strict CSP without inline scripts, HSTS, `no-store`), A06 (CI CVE/SBOM gates), A07 (SSO + rate limiting), A09 (HMAC audit + SIEM), A10 (IMDS/loopback BlockList + DNS lookup check) | Use reference auth-proxy and `PV_ENTERPRISE_MODE=true` |
+| **CIS Docker & Kubernetes Benchmarks** | Non-root UID 1000, read-only rootfs, root-owned `/app`, `cap_drop: ALL`, `no-new-privileges`, `seccompProfile: RuntimeDefault`, `automountServiceAccountToken: false`, `restricted` PodSecurity Namespace, CPU/memory/ephemeral limits, default-deny NetworkPolicy, digest-pinned images | Enforce PodSecurity admission and NetworkPolicy CNI; restrict host/volume mounts |
+| **PCI-DSS v4.0** | Req 3.5/8.3.2 (AES-256-GCM / managed secrets, hashed push tokens), Req 4.2.1 (TLS 1.2+ / mTLS), Req 6.3/6.4 (CI scans, SBOM, strict CSP), Req 7.2/7.3 (deny-by-default RBAC), Req 8.2/8.3 (individual SSO + MFA + lockout), Req 10.2/10.3/10.5 (HMAC audit + 12-month retention via SIEM) | **CDE Caveat:** Do not deploy inside a Cardholder Data Environment without QSA-scoped network segmentation, mTLS, external 12-month WORM SIEM retention, and `AI_DISABLED=true`. |
+| **GDPR** | Art. 5(1)(c)/(e) (data minimization, PII pseudonymization, TTL retention), Art. 17 (erasure endpoint), Art. 25 (deny-by-default), Art. 28/44 (AI origin allowlist / kill-switch), Art. 32 (encryption, access controls) | Keep `AI_DISABLED=true` or execute a DPA + SCCs with approved EU/region-pinned AI provider in `AI_ALLOWED_ORIGINS`; maintain ROPA using the Data Inventory below. |
+| **HIPAA Security Rule** | §164.312(a)(2)(i)/(iv) (unique IDs, encryption), §164.312(b) (audit controls), §164.312(e)(1) (transmission security), §164.316(b)(2) (retention via SIEM) | **ePHI Caveat:** Platform Visualizer is designed for infrastructure metadata, not ePHI. Keep `collectPodLogs: false` and `AI_DISABLED=true` if workloads process ePHI, execute BAAs with any external log/AI processors, and retain external audit logs for 6 years. |
+| **FedRAMP** | SC-8(1), SC-28(1), AU-9, AC-5, CM-7, SI-7 | **FIPS 140-3 Prerequisite:** Standard upstream Node.js images use non-FIPS OpenSSL. For FedRAMP or FIPS 140-3 mandates, rebuild from a FIPS-validated base image and run Node.js with `--force-fips`, enforce mTLS on every hop, use KMS-backed secrets (`PV_REQUIRE_MANAGED_SECRETS=true`), and complete an organizational ATO package. |
+
+## Data Inventory & Classification
+
+| Data Category | Storage Location | Contains Personal Data? | Protection & Retention |
+| --- | --- | --- | --- |
+| Connector credentials & AI keys | SQLite (`connectors.config`, `advisor_config`) | No (service credentials) | AES-256-GCM encrypted at rest (or `env:PV_*` only); never returned by API; dropped if connector endpoint changes |
+| Push API tokens | SQLite (`connectors.config`) | No | Salted `scrypt` hash (or `env:PV_*`) |
+| Topology snapshots | SQLite (`connectors.snapshot`) | Possibly (workstation/host names, user labels) | Overwritten on each sync; scrubbed via `POST /api/admin/erasure` |
+| IAM access snapshots | SQLite (`connectors.snapshot`) | Yes (employee/guest display names, corporate email addresses) | Restricted to `auditor`/`operator`/`approver`/`admin`; pseudonymized before AI egress; scrubbed via `POST /api/admin/erasure` |
+| Incidents & diagnostics | SQLite (`incidents`, `entity_changes`) | Minimal (operator usernames; pod logs off by default) | Centralized secret redaction; TTL pruning (`INCIDENT_RETENTION_DAYS`, default 365; `ENTITY_CHANGE_RETENTION_DAYS`, default 90); scrubbed via `POST /api/admin/erasure` |
+| AI Advisor reports | SQLite (`advisor_reports`) | Indirectly (recommendations referencing entities/identities) | TTL pruning (`ADVISOR_REPORT_RETENTION_DAYS`, default 90); clearable via `DELETE /api/advisor/report`; scrubbed via `POST /api/admin/erasure` |
+| Security audit events | SQLite (`audit_log`, `audit_denials`) + `stdout` SIEM | Yes (operator usernames, client IPs, User-Agents) | HMAC-SHA256 chained with head anchor; local TTL (`AUDIT_RETENTION_DAYS`, default 365); **never mutated by erasure** (preserves forensic integrity) |
+
+## Operational Runbooks
+
+### 1. Encryption Key Rotation Runbook
+
+Platform Visualizer supports zero-downtime rotation of `PV_ENCRYPTION_KEY`:
+
+1. Generate a new 32-byte key: `openssl rand -hex 32`.
+2. Update your secret manager / Kubernetes Secret (`platform-visualizer-crypto`):
+   - Move the existing `PV_ENCRYPTION_KEY` value into `PV_ENCRYPTION_KEY_PREVIOUS`.
+   - Store the new key in `PV_ENCRYPTION_KEY`.
+3. Restart the `platform-visualizer` pod/container (existing secrets decrypt transparently using the previous key).
+4. Trigger re-encryption as an `admin`:
+   ```sh
+   curl -X POST https://<host>/api/admin/keys/rotate \
+     -H "X-Requested-With: platform-visualizer"
+   ```
+5. Verify the JSON response reports `{ "connectorsUpdated": N, "advisorUpdated": true/false }` and check the audit log entry (`admin.keys.rotate`).
+6. Remove `PV_ENCRYPTION_KEY_PREVIOUS` from the secret and restart. Verify connectors sync cleanly.
+
+### 2. Retention Pruning & GDPR Data Subject Erasure Runbook
+
+Automatic retention pruning runs every 6 hours using `AUDIT_RETENTION_DAYS` (default `365`), `ADVISOR_REPORT_RETENTION_DAYS` (default `90`), `INCIDENT_RETENTION_DAYS` (default `365`), and `ENTITY_CHANGE_RETENTION_DAYS` (default `90`).
+
+- **Manual retention prune (`admin`):**
+  ```sh
+  curl -X POST https://<host>/api/admin/retention/prune \
+    -H "Content-Type: application/json" \
+    -H "X-Requested-With: platform-visualizer" \
+    -d '{"auditDays":365,"advisorDays":90,"incidentDays":365,"changeDays":90}'
+  ```
+- **Data subject erasure (`admin`):**
+  ```sh
+  curl -X POST https://<host>/api/admin/erasure \
+    -H "Content-Type: application/json" \
+    -H "X-Requested-With: platform-visualizer" \
+    -d '{"identifier":"former.employee@corp.example"}'
+  ```
+  This replaces matching references in stored connector snapshots, advisor reports, and incidents with `[ERASED]` while logging only a truncated SHA-256 hash of the identifier in the tamper-evident audit log. Remove the user from upstream identity sources (IdP/cloud IAM) first so subsequent connector syncs do not re-import the identity.
+
+### 3. Backup, Restore & Disaster Recovery Runbook
+
+Platform Visualizer stores all state in `/data/platform-visualizer.db` (SQLite WAL mode) and runs as a single replica (`replicas: 1`, `strategy.type: Recreate`).
+
+- **Backup:**
+  1. Use an encrypted CSI VolumeSnapshot or `sqlite3 /data/platform-visualizer.db ".backup '/backup/pv-$(date -u +%Y%m%dT%H%M%SZ).db'"` so WAL frames are captured consistently.
+  2. Encrypt backups at rest with an independently controlled KMS key. **Never store `PV_ENCRYPTION_KEY` or `AUDIT_HMAC_KEY` alongside database backups.**
+- **Restore & DR Verification:**
+  1. Scale `platform-visualizer` to `0` replicas (`kubectl -n platform-visualizer scale deployment/platform-visualizer --replicas=0`).
+  2. Restore the consistent `.db` file to `/data/platform-visualizer.db` with ownership `1000:1000` and mode `0600` (remove stale `-wal`/`-shm` files if restoring from a `.backup` snapshot).
+  3. Ensure matching `PV_ENCRYPTION_KEY` and `AUDIT_HMAC_KEY` secrets are present.
+  4. Scale back to `1` replica and verify startup succeeds and `GET /api/monitoring/audit/verify` returns `{"valid":true,"keyed":true,"denialsValid":true}`.
+  5. Exercise restore procedures at least quarterly to validate RPO/RTO targets.
+
+### 4. Audit Integrity Alert & Incident Response Runbook
+
+If startup fails with `startup_audit_chain_integrity_failure` or runtime emits a `security_alert` (`audit_chain_integrity_failure`) or `GET /api/monitoring/audit/verify` returns `valid: false`:
+
+1. **Contain:** Activate `emergencyStop: true` (or scale down `platform-visualizer` if compromise is suspected) and revoke connector/remediation credentials.
+2. **Preserve:** Snapshot `/data` and export raw external SIEM logs covering the same timeframe before making any modifications.
+3. **Investigate:** Compare `brokenAtId` and `anchor` against the immutable external SIEM stream (`type: "audit_event"`) to identify deleted or altered records.
+4. **Recover:** Rotate `PV_ENCRYPTION_KEY`, `AUDIT_HMAC_KEY`, `AUTH_PROXY_SHARED_SECRET`, and all connector credentials before bringing the service back online from a verified clean backup.

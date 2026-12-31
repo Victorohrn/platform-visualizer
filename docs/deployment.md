@@ -9,8 +9,8 @@ Configure request authentication with `AUTH_MODE`, `PLATFORM_PASSWORD`, and `AUT
 | `AUTH_MODE` | Required and optional variables | Behavior |
 | --- | --- | --- |
 | `loopback` | None | Allows requests only when the `Host` header is `localhost`, `127.0.0.1`, or `[::1]`. Startup fails if `HOST` is not a loopback address. |
-| `password` | `PLATFORM_PASSWORD` required | Requires HTTP Basic authentication with any user name and `PLATFORM_PASSWORD`. |
-| `proxy` | `AUTH_PROXY_HEADER`, `AUTH_PROXY_ROLE_HEADER`, `AUTH_PROXY_ROLE_MAP`, `AUTH_PROXY_SHARED_SECRET`, `AUTH_PROXY_SHARED_SECRET_HEADER` optional | Trusts an authenticating reverse proxy in front of the app. When `AUTH_PROXY_HEADER` is set, requests without a non-empty value in that header receive `401`. When `AUTH_PROXY_SHARED_SECRET` is set, requests without the matching secret header also receive `401`. |
+| `password` | `PLATFORM_PASSWORD` (>= 16 chars) required; `AUTH_ALLOW_SHARED_PASSWORD=true` required off loopback | Single-user evaluation only. Requires HTTP Basic auth (RFC 7617 `user:password`) with rate limiting. Disallowed in `PV_ENTERPRISE_MODE=true`. |
+| `proxy` | `AUTH_PROXY_HEADER` and `AUTH_PROXY_SHARED_SECRET` (>= 32 safe chars) required; `AUTH_PROXY_ROLE_HEADER`, `AUTH_PROXY_ROLE_MAP`, `AUTH_PROXY_SHARED_SECRET_HEADER` optional (RBAC + role map required in `PV_ENTERPRISE_MODE=true`) | Enterprise standard. Trusts an authenticating reverse proxy in front of the app, verifies the shared secret in constant time with rate limiting, and denies unmapped identities by default (`role: "none"`). |
 
 When `AUTH_MODE` is unset, Platform Visualizer picks `password` if `PLATFORM_PASSWORD` is set, `proxy` if `AUTH_PROXY_HEADER` is set, or `loopback` otherwise. Setting both `PLATFORM_PASSWORD` and `AUTH_PROXY_HEADER` fails at startup.
 
@@ -33,37 +33,53 @@ The container listens on `0.0.0.0:4680`, writes data to `/data`, and runs as use
 docker run -d \
   --name platform-visualizer \
   -p 127.0.0.1:4680:4680 \
-  -e PLATFORM_PASSWORD='change-me' \
+  -e AUTH_MODE=password \
+  -e AUTH_ALLOW_SHARED_PASSWORD=true \
+  -e PLATFORM_PASSWORD="$(openssl rand -base64 24)" \
+  -e PV_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
+  -e AUDIT_HMAC_KEY="$(openssl rand -hex 32)" \
   -v pv-data:/data \
   --read-only \
-  --tmpfs /tmp \
+  --tmpfs /tmp:size=64m,noexec,nosuid,nodev \
   --cap-drop ALL \
   --security-opt no-new-privileges:true \
+  --memory 512m --cpus 1.0 --pids-limit 256 \
   platform-visualizer:local
 ```
 
-The runtime image includes `ca-certificates` and `openssh-client` so connectors can reach HTTPS endpoints and SSH targets. Pass connector secrets with environment variables referenced as `env:NAME` in connector settings, or mount files such as SSH keys or kubeconfigs read-only so UID `1000` can read them.
+The runtime image includes `ca-certificates` and (unless built with `--build-arg INSTALL_SSH_CLIENT=false`) `openssh-client`. Application code under `/app` is owned by `root:root` (read-only to UID `1000`). Pass connector secrets with environment variables referenced as `env:PV_*` in connector settings, or encrypt inline secrets with `PV_ENCRYPTION_KEY`.
+
+### Native TLS and Mutual TLS (mTLS)
+
+To encrypt east-west traffic directly on port `4680` without a service mesh, mount TLS material read-only and set:
+
+- `TLS_CERT_FILE`: PEM server certificate chain.
+- `TLS_KEY_FILE`: PEM server private key.
+- `TLS_CA_FILE` and `TLS_REQUIRE_CLIENT_CERT=true` (optional): enforce mutual TLS (mTLS) so only the authenticating reverse proxy carrying a trusted client certificate can connect to `:4680`.
 
 ## Docker Compose
 
-### Standalone with a password
+### Standalone with a password (single-user evaluation)
 
 Start Platform Visualizer on `127.0.0.1:4680` using `compose.yaml`:
 
 ```sh
-PLATFORM_PASSWORD='change-me' docker compose up -d --build
+PLATFORM_PASSWORD="$(openssl rand -base64 24)" docker compose up -d --build
 ```
 
-Put a TLS-terminating reverse proxy in front of `127.0.0.1:4680` before exposing it on a network.
+Put a TLS-terminating reverse proxy in front of `127.0.0.1:4680` before exposing it on a network. For multi-user or regulated deployments, use `deploy/docker/compose.auth-proxy.yaml` or Kubernetes.
 
-### Behind oauth2-proxy
+### Behind oauth2-proxy + nginx (production Compose)
 
-`deploy/docker/compose.auth-proxy.yaml` runs Platform Visualizer on a private Docker bridge network with no published ports, behind `oauth2-proxy` listening on `127.0.0.1:4180`. Platform Visualizer uses `AUTH_MODE=proxy` and requires `X-Forwarded-User`.
+`deploy/docker/compose.auth-proxy.yaml` runs Platform Visualizer with `PV_ENTERPRISE_MODE=true` on a private Docker bridge network with no published ports, behind `oauth2-proxy` and an unprivileged `nginx` proxy (`deploy/docker/auth-proxy.conf.template`) listening on `127.0.0.1:4180`. It enforces `X-Auth-Request-User`, `X-Auth-Request-Groups`, `AUTH_PROXY_ROLE_MAP`, `AUTH_PROXY_SHARED_SECRET`, `PV_ENCRYPTION_KEY`, `AUDIT_HMAC_KEY`, and `AI_DISABLED=true`.
 
-Generate a 32-byte cookie secret:
+Generate the required secrets:
 
 ```sh
-openssl rand -base64 32 | tr '+/' '-_'
+export AUTH_PROXY_SHARED_SECRET="$(openssl rand -hex 32)"
+export PV_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+export AUDIT_HMAC_KEY="$(openssl rand -hex 32)"
+export OAUTH2_PROXY_COOKIE_SECRET="$(openssl rand -base64 32 | tr '+/' '-_')"
 ```
 
 Set the required variables in your shell or an `.env` file, then start the stack:
@@ -86,12 +102,13 @@ Put your TLS-terminating reverse proxy in front of `127.0.0.1:4180`. For local H
 
 The manifests in `deploy/k8s/` deploy into the `platform-visualizer` namespace (configured in `deploy/k8s/kustomization.yaml`) with a ServiceAccount, PersistentVolumeClaim, single-replica Deployment, ClusterIP Service, dedicated in-namespace reverse auth proxy (`deploy/k8s/auth-proxy.yaml`), and NetworkPolicy.
 
-1. Build and push the container image to your registry.
-2. Override the image name in `deploy/k8s/deployment.yaml` or in your own Kustomize overlay.
-3. Create the `platform-visualizer` namespace and the required secrets before applying:
-   - `platform-visualizer-proxy-secret` with key `shared-secret` (for example `openssl rand -hex 32`), shared between `platform-visualizer` and `platform-visualizer-auth-proxy`. Use hex or base64url characters only (no `"`, `$`, or trailing newline), because `nginx` interpolates the secret directly into its configuration template.
+1. Build, scan, sign, and push the container image to your registry.
+2. Override the digest-pinned image reference in `deploy/k8s/deployment.yaml` via your Kustomize overlay.
+3. Apply `deploy/k8s/namespace.yaml` (enforces `pod-security.kubernetes.io/enforce: restricted`) and create the required Secrets in `platform-visualizer` before applying the rest:
+   - `platform-visualizer-proxy-secret` with key `shared-secret` (`openssl rand -hex 32`, validated at proxy pod startup by an initContainer to match `^[A-Za-z0-9._~+-]{32,}$`).
+   - `platform-visualizer-crypto` with keys `encryption-key` (`openssl rand -hex 32` for AES-256-GCM at-rest encryption) and `audit-hmac-key` (`openssl rand -hex 32` for HMAC-SHA256 audit chaining).
    - `platform-visualizer-oauth2-proxy` with keys `oidc-issuer-url`, `client-id`, `client-secret`, `cookie-secret`, `redirect-url`, and `email-domains`.
-4. Apply the manifests:
+4. Configure an encrypted `storageClassName` in `deploy/k8s/pvc.yaml`, narrow `deploy/k8s/networkpolicy.yaml` egress CIDRs, and apply:
 
 ```sh
 kubectl apply -k deploy/k8s
@@ -103,8 +120,11 @@ The Deployment sets these defaults for production safety:
 - `serviceAccountName: platform-visualizer` with `automountServiceAccountToken: false`, non-root UID and GID `1000`, `fsGroup: 1000`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, and all Linux capabilities dropped. Because `automountServiceAccountToken` is `false`, Kubernetes connector discovery and remediation kubeconfigs must be supplied explicitly (via connector configuration, mounted secret files, or `env:PV_*`) rather than relying on an auto-mounted pod token.
 - A PersistentVolumeClaim mounted at `/data` and an `emptyDir` mounted at `/tmp`.
 - Liveness and readiness probes on `GET /healthz`.
-- `AUTH_MODE=proxy`, `AUTH_PROXY_HEADER=X-Auth-Request-User`, `AUTH_PROXY_ROLE_HEADER=X-Auth-Request-Groups`, `AUTH_PROXY_SHARED_SECRET` (from `platform-visualizer-proxy-secret`), and `AUTH_PROXY_ROLE_MAP` (`pv-admins=admin,pv-approvers=approver,pv-operators=operator,pv-viewers=viewer`) all enabled by default.
-- Structured JSON audit logs emitted to `stdout` (`AUDIT_LOG_STDOUT`, enabled by default). Ship container `stdout` logs to an external SIEM or WORM archive as the tamper-evidence anchor against SQLite database pruning, truncation, or local file replacement.
+- `PV_ENTERPRISE_MODE=true`, `AUTH_MODE=proxy`, `AUTH_PROXY_HEADER=X-Auth-Request-User`, `AUTH_PROXY_ROLE_HEADER=X-Auth-Request-Groups`, `AUTH_PROXY_SHARED_SECRET` (from `platform-visualizer-proxy-secret`), `AUTH_PROXY_ROLE_MAP` (`pv-admins=admin,pv-approvers=approver,pv-operators=operator,pv-auditors=auditor,pv-viewers=viewer`), `PV_ENCRYPTION_KEY`, `AUDIT_HMAC_KEY`, and `AI_DISABLED=true` all enabled by default.
+- Structured JSON audit logs emitted to `stdout` (mandatory in `PV_ENTERPRISE_MODE=true`). Ship container `stdout` logs to an external SIEM or WORM archive as the tamper-evidence anchor against SQLite database pruning, truncation, or local file replacement.
+- For east-west encryption between Ingress, `auth-proxy`, and `platform-visualizer`, enable a cluster service mesh (Istio/Linkerd/Cilium mTLS) or native TLS/mTLS (`TLS_CERT_FILE`, `TLS_KEY_FILE`, `TLS_CA_FILE`, `TLS_REQUIRE_CLIENT_CERT=true`).
+
+See [SECURITY.md](../SECURITY.md), [docs/security-architecture.md](security-architecture.md), and [docs/compliance.md](compliance.md) for the threat model, framework mappings, and operational runbooks.
 
 Both discovery and remediation Kubernetes credentials must include `get` permission on `namespaces/kube-system` (provided by the `platform-visualizer-cluster-identity` `ClusterRole` in `deploy/k8s/rbac-remediation.yaml`) so mandatory cluster-identity verification succeeds without granting broader cluster-wide access.
 
