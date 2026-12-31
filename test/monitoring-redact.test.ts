@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   isSensitiveKey,
+  MAX_REDACT_INPUT_CHARS,
   redactRecord,
   redactText,
   sha256Hex,
@@ -532,4 +533,194 @@ test('Round 6 / Fable P2-1: Set-Cookie regex is bounded on repeated headers with
   const elapsedMs = performance.now() - start;
   assert.ok(elapsedMs < 50, `expected 5000x Set-Cookie to finish in <50ms, took ${elapsedMs.toFixed(2)}ms`);
   assert.ok(out.startsWith('Set-Cookie:'));
+});
+
+test('Carbon Round 21 P1-1: redacts nested backslash-escaped JSON secret fields across layers while preserving non-secrets and valid JSON', () => {
+  // Vector 1: single-layer nested JSON.stringify
+  const nested = JSON.stringify({
+    msg:
+      'oauth failed: ' +
+      JSON.stringify({
+        client_secret: 'cs-live-987654321',
+        password: 'my "quoted" \\ password',
+        apiKey: 'ak-secret-111222',
+        refresh_token: 'rt-secret-333444',
+        pin: 9876,
+        secretFlag: true,
+        authToken: null,
+        status: 'keep-me',
+        authMode: 'proxy',
+        author: 'alice',
+      }),
+  });
+  const redacted = redactText(nested);
+  assert.ok(redacted.includes('\\"client_secret\\":\\"[REDACTED]\\"'));
+  assert.ok(!redacted.includes('cs-live-987654321'));
+  assert.ok(!redacted.includes('quoted'));
+  assert.ok(!redacted.includes('ak-secret-111222'));
+  assert.ok(!redacted.includes('rt-secret-333444'));
+  assert.ok(!redacted.includes('9876'));
+
+  const outerParsed = JSON.parse(redacted) as { msg: string };
+  assert.ok(outerParsed.msg.startsWith('oauth failed: '));
+  const innerParsed = JSON.parse(outerParsed.msg.slice('oauth failed: '.length)) as Record<string, unknown>;
+  assert.deepEqual(innerParsed, {
+    client_secret: '[REDACTED]',
+    password: '[REDACTED]',
+    apiKey: '[REDACTED]',
+    refresh_token: '[REDACTED]',
+    pin: '[REDACTED]',
+    secretFlag: '[REDACTED]',
+    authToken: '[REDACTED]',
+    status: 'keep-me',
+    authMode: 'proxy',
+    author: 'alice',
+  });
+  assert.equal(redactText(redacted), redacted, 'nested escaped JSON redaction must be idempotent');
+
+  // Double-nested JSON.stringify (layer 2) and pretty-printed escaped JSON
+  const doubleNested = JSON.stringify({
+    outer: JSON.stringify({
+      inner: JSON.stringify({
+        client_secret: 'deep-secret-xyz',
+        pin: 4321,
+        service: 'keep-deep',
+      }),
+    }),
+  });
+  const redactedDouble = redactText(doubleNested);
+  assert.ok(!redactedDouble.includes('deep-secret-xyz'));
+  assert.ok(!redactedDouble.includes('4321'));
+  const d0 = JSON.parse(redactedDouble) as { outer: string };
+  const d1 = JSON.parse(d0.outer) as { inner: string };
+  const d2 = JSON.parse(d1.inner) as Record<string, unknown>;
+  assert.deepEqual(d2, {
+    client_secret: '[REDACTED]',
+    pin: '[REDACTED]',
+    service: 'keep-deep',
+  });
+  assert.equal(redactText(redactedDouble), redactedDouble);
+
+  const prettyNested = JSON.stringify({
+    msg: JSON.stringify({ client_secret: 'pretty-secret', pin: 2468, service: 'ok' }, null, 2),
+  });
+  const redactedPretty = redactText(prettyNested);
+  const prettyInner = JSON.parse((JSON.parse(redactedPretty) as { msg: string }).msg) as Record<string, unknown>;
+  assert.deepEqual(prettyInner, {
+    client_secret: '[REDACTED]',
+    pin: '[REDACTED]',
+    service: 'ok',
+  });
+  assert.equal(redactText(redactedPretty), redactedPretty);
+
+  // Truncated escaped JSON ending in trailing backslash inside valid outer JSON
+  const truncatedInnerWrapped = JSON.stringify({
+    msg: '{"client_secret":"top-secret-12345\\',
+  });
+  const redactedWrapped = redactText(truncatedInnerWrapped);
+  assert.ok(!redactedWrapped.includes('top-secret-12345'));
+  assert.equal((JSON.parse(redactedWrapped) as { msg: string }).msg, '{"client_secret":"[REDACTED]"');
+  assert.equal(redactText(redactedWrapped), redactedWrapped);
+});
+
+test('Carbon Round 21 P1-2: redacts quoted secrets truncated right after a trailing backslash at cap and 4096-char boundary', () => {
+  const truncSuffixLen = '...[TRUNCATED_FOR_REDACTION]'.length;
+  const cutLen = MAX_REDACT_INPUT_CHARS - truncSuffixLen;
+
+  // Truncation landing right after '\' at MAX_REDACT_INPUT_CHARS - suffix.length (unescaped JSON)
+  const prefix = '{"client_secret":"top-secret-12345';
+  const padLen = cutLen - prefix.length - 1;
+  const overCapJson = `${prefix}${'a'.repeat(padLen)}\\${'x'.repeat(64)}"}`;
+  assert.ok(overCapJson.length > MAX_REDACT_INPUT_CHARS);
+  assert.equal(overCapJson.charAt(cutLen - 1), '\\');
+  const redactedOverCap = redactText(overCapJson);
+  assert.ok(!redactedOverCap.includes('top-secret-12345'));
+  assert.equal(redactedOverCap, '{"client_secret":"[REDACTED]"...[TRUNCATED_FOR_REDACTION]');
+
+  // Truncation landing right after '\' at MAX_REDACT_INPUT_CHARS - suffix.length (escaped JSON)
+  const escPrefix = '{"msg":"{\\"client_secret\\":\\"top-secret-esc-99';
+  const escPadLen = cutLen - escPrefix.length - 1;
+  const overCapEscaped = `${escPrefix}${'b'.repeat(escPadLen)}\\${'y'.repeat(64)}\\"}"}`;
+  assert.ok(overCapEscaped.length > MAX_REDACT_INPUT_CHARS);
+  assert.equal(overCapEscaped.charAt(cutLen - 1), '\\');
+  const redactedOverCapEscaped = redactText(overCapEscaped);
+  assert.ok(!redactedOverCapEscaped.includes('top-secret-esc-99'));
+  assert.equal(
+    redactedOverCapEscaped,
+    '{"msg":"{\\"client_secret\\":\\"[REDACTED]\\"...[TRUNCATED_FOR_REDACTION]',
+  );
+
+  // 4096-char field truncation landing right after '\'
+  const fieldPrefix = '{"client_secret":"top-secret-12345';
+  const truncated4096 = `${fieldPrefix}${'z'.repeat(4096 - fieldPrefix.length - 1)}\\`;
+  assert.equal(truncated4096.length, 4096);
+  const redacted4096 = redactText(truncated4096);
+  assert.ok(!redacted4096.includes('top-secret-12345'));
+  assert.equal(redacted4096, '{"client_secret":"[REDACTED]"');
+
+  // Short truncated JSON ending directly in '\'
+  const shortTruncated = '{"client_secret":"top-secret-12345\\';
+  assert.equal(redactText(shortTruncated), '{"client_secret":"[REDACTED]"');
+});
+
+test('Carbon Round 21 P1-3: redacts multiline shell/env, CLI, space-env, and Azure quoted secrets with trailing backslash', () => {
+  const envDouble = 'API_SECRET="super-secret-line1\\\nline2"';
+  const redactedEnvDouble = redactText(envDouble);
+  assert.ok(!redactedEnvDouble.includes('super-secret-line1'));
+  assert.equal(redactedEnvDouble, 'API_SECRET=[REDACTED]\nline2"');
+
+  const envSingle = "API_SECRET='super-secret-line1\\\nline2'";
+  const redactedEnvSingle = redactText(envSingle);
+  assert.ok(!redactedEnvSingle.includes('super-secret-line1'));
+  assert.equal(redactedEnvSingle, "API_SECRET=[REDACTED]\nline2'");
+
+  const cliSpaceDouble = 'CLI --token "secret-cli-val\\\nnext"';
+  const redactedCliSpace = redactText(cliSpaceDouble);
+  assert.ok(!redactedCliSpace.includes('secret-cli-val'));
+  assert.equal(redactedCliSpace, 'CLI --token [REDACTED]\nnext"');
+
+  const cliEqSingle = "CLI --token='secret-cli-single\\\nnext'";
+  const redactedCliEq = redactText(cliEqSingle);
+  assert.ok(!redactedCliEq.includes('secret-cli-single'));
+  assert.equal(redactedCliEq, "CLI --token=[REDACTED]\nnext'");
+
+  const spaceEnvDouble = 'API_SECRET "secret-space-val\\\nnext"';
+  const redactedSpaceEnv = redactText(spaceEnvDouble);
+  assert.ok(!redactedSpaceEnv.includes('secret-space-val'));
+  assert.equal(redactedSpaceEnv, 'API_SECRET [REDACTED]\nnext"');
+
+  const azureDouble = 'AccountKey="secret-azure-key\\';
+  const redactedAzure = redactText(azureDouble);
+  assert.ok(!redactedAzure.includes('secret-azure-key'));
+  assert.equal(redactedAzure, 'AccountKey=[REDACTED]');
+
+  const azureSingle = "SharedAccessKey='secret-sas-key\\\n";
+  const redactedSas = redactText(azureSingle);
+  assert.ok(!redactedSas.includes('secret-sas-key'));
+  assert.equal(redactedSas, 'SharedAccessKey=[REDACTED]\n');
+});
+
+test('Carbon Round 21 P1-4: linear-time ReDoS check on 64KB adversarial escaped-quote and trailing-backslash inputs', () => {
+  // Warm up JIT/regex caches
+  redactText('{"msg":"{\\"client_secret\\":\\"warmup\\"}"} API_SECRET="w\\"');
+
+  const adversarialVectors: { name: string; input: string }[] = [
+    { name: '10000x escaped quotes', input: '\\"'.repeat(10_000) },
+    { name: '30000x escaped quotes', input: '\\"'.repeat(30_000) },
+    { name: '30000x backslashes', input: '\\'.repeat(30_000) },
+    { name: 'SPACE_ENV quoted escaped quotes + failed lookahead', input: `API_SECRET "${'\\"'.repeat(10_000)}"=x` },
+    { name: 'SPACE_ENV quoted backslashes + failed lookahead', input: `API_SECRET "${'\\'.repeat(30_000)}"=x` },
+    { name: 'JSON_KV unclosed escaped quotes', input: `{"client_secret":"${'\\"'.repeat(10_000)}` },
+    { name: 'JSON_KV unclosed backslashes', input: `{"client_secret":"${'\\'.repeat(30_000)}` },
+    { name: 'Escaped JSON nested escaped quotes', input: `{"msg":"{\\"password\\":\\"${'\\\\\\"'.repeat(10_000)}` },
+    { name: 'Repeated escaped sensitive keys + spaces', input: `${'\\"password\\"'.repeat(3_000)}${' '.repeat(20_000)}` },
+  ];
+
+  for (const vec of adversarialVectors) {
+    const start = performance.now();
+    const out = redactText(vec.input);
+    const elapsedMs = performance.now() - start;
+    assert.ok(elapsedMs < 50, `expected ${vec.name} to finish in <50ms, took ${elapsedMs.toFixed(2)}ms`);
+    assert.ok(typeof out === 'string');
+  }
 });

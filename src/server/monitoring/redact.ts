@@ -32,7 +32,7 @@ const VENDOR_TOKEN_RE =
   /(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gl(?:pat|rt|dt)-[A-Za-z0-9_-]{16,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})(?![A-Za-z0-9_-])/g;
 
 const AZURE_ACCOUNT_KEY_RE =
-  /(?<![A-Za-z0-9_.-])((?:AccountKey|SharedAccessKey)[ \t]*=[ \t]*)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*(?:"|(?=\r|\n|$))|'(?:\\.|[^'\\\r\n])*(?:'|(?=\r|\n|$))|[^\s&,;'"}\]]+)/gi;
+  /(?<![A-Za-z0-9_.-])((?:AccountKey|SharedAccessKey)[ \t]*=[ \t]*)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*(?:"|\\?(?=\r|\n|$))|'(?:\\.|[^'\\\r\n])*(?:'|\\?(?=\r|\n|$))|[^\s&,;'"}\]]+)/gi;
 
 const SET_COOKIE_HEADER_RE =
   /(?<![A-Za-z0-9-])(Set-Cookie[ \t]*:[ \t]*)([^=;\r\n \t][^=;\r\n]{0,255})=([^;\r\n]+)/gi;
@@ -50,19 +50,19 @@ const CLI_TOOL_HINT_RE = /\b(?:mysql(?:dump|admin)?|redis-cli|curl)\b/i;
 const REDACTED_TOKEN_STICKY_RE = /\[REDACTED(?:_[A-Z0-9_]+)?\]/y;
 
 const CLI_LONG_FLAG_RE =
-  /(?<!\S)(--[A-Za-z0-9][A-Za-z0-9_-]{1,64})(?:(=)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*(?:"|(?=\r|\n|$))|'(?:\\.|[^'\\\r\n])*(?:'|(?=\r|\n|$))|[^\s,;'"}\]]+)|([ \t]+)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*(?:"|(?=\r|\n|$))|'(?:\\.|[^'\\\r\n])*(?:'|(?=\r|\n|$))|[^\s-,;'"}\]][^\s,;'"}\]]*))/g;
+  /(?<!\S)(--[A-Za-z0-9][A-Za-z0-9_-]{1,64})(?:(=)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*(?:"|\\?(?=\r|\n|$))|'(?:\\.|[^'\\\r\n])*(?:'|\\?(?=\r|\n|$))|[^\s,;'"}\]]+)|([ \t]+)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*(?:"|\\?(?=\r|\n|$))|'(?:\\.|[^'\\\r\n])*(?:'|\\?(?=\r|\n|$))|[^\s-,;'"}\]][^\s,;'"}\]]*))/g;
 
 const JSON_KV_RE =
-  /("(?:\\.|[^"\\\r\n]){1,128}")(\s*:\s*)(?:"((?:\\.|[^"\\\r\n])*)(?:"|(?=\r|\n|$))|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)|(\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s,}\][{"']+))/g;
+  /("(?:\\.|[^"\\\r\n]){1,128}")(\s*:\s*)(?:"((?:\\.|[^"\\\r\n])*(?:\\(?=\r|\n|$))?)(?:"|(?=\r|\n|$))|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)|(\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s,}\][{"']+))/g;
 
 const PASSWORD_KEY_SEP_RE =
   /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}(?:password|passwd|passphrase)[A-Za-z0-9_.-]{0,64})([ \t]*=[ \t]*|:(?!\/\/)[ \t]*)/gi;
 
 const ASSIGNMENT_KV_RE =
-  /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{2,128})([ \t]*=[ \t]*|:(?!\/\/)[ \t]*)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*(?:"|(?=\r|\n|$))|'(?:\\.|[^'\\\r\n])*(?:'|(?=\r|\n|$))|(?:[^\s&,;'"}\]\[]|\[REDACTED(?:_[A-Z0-9_]+)?\]|\[(?!REDACTED(?:_[A-Z0-9_]+)?\]))+)/g;
+  /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{2,128})([ \t]*=[ \t]*|:(?!\/\/)[ \t]*)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*(?:"|\\?(?=\r|\n|$))|'(?:\\.|[^'\\\r\n])*(?:'|\\?(?=\r|\n|$))|(?:[^\s&,;'"}\]\[]|\[REDACTED(?:_[A-Z0-9_]+)?\]|\[(?!REDACTED(?:_[A-Z0-9_]+)?\]))+)/g;
 
 const SPACE_ENV_RE =
-  /(?<![A-Za-z0-9_.-])([A-Z][A-Z0-9_]{2,127})([ \t]+)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*(?:"|(?=\r|\n|$))|'(?:\\.|[^'\\\r\n])*(?:'|(?=\r|\n|$))|[^\s&,;'"}\]=]+)(?=$|[\s&,;'"}\]])(?![ \t]*=)/g;
+  /(?<![A-Za-z0-9_.-])([A-Z][A-Z0-9_]{2,127})([ \t]+)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*(?:"|\\?(?=\r|\n|$))|'(?:\\.|[^'\\\r\n])*(?:'|\\?(?=\r|\n|$))|[^\s&,;'"}\]=]+)(?=$|[\s&,;'"}\]])(?![ \t]*=)/g;
 
 const ENV_ENGLISH_STOPWORDS = new Set([
   'is',
@@ -530,8 +530,11 @@ function readTruncatedJsonString(
     const ch = text.charCodeAt(p);
     if (ch === 34 || ch === 10 || ch === 13) break;
     if (ch === 92 && p + 1 < len) {
-      p += 2;
-      continue;
+      const next = text.charCodeAt(p + 1);
+      if (next !== 10 && next !== 13) {
+        p += 2;
+        continue;
+      }
     }
     p += 1;
   }
@@ -710,6 +713,229 @@ function redactSerializedJsonEnvPairs(text: string): string {
   return unescapedPass.includes('\\"') ? redactJsonEnvObjects(unescapedPass, true) : unescapedPass;
 }
 
+const MAX_ESCAPED_JSON_KEY_CHARS = 128;
+const MAX_ESCAPED_QUOTE_BACKSLASHES = 15;
+
+function isEscapedJsonValueDelimiter(text: string, index: number): boolean {
+  if (index >= text.length) return true;
+  const ch = text.charCodeAt(index);
+  return (
+    ch === 32 ||
+    ch === 9 ||
+    ch === 10 ||
+    ch === 13 ||
+    ch === 44 ||
+    ch === 125 ||
+    ch === 93 ||
+    ch === 34 ||
+    ch === 92
+  );
+}
+
+function isEscapedUnquotedStopChar(ch: number): boolean {
+  return (
+    ch === 32 ||
+    ch === 9 ||
+    ch === 10 ||
+    ch === 13 ||
+    ch === 44 ||
+    ch === 125 ||
+    ch === 93 ||
+    ch === 91 ||
+    ch === 123 ||
+    ch === 34 ||
+    ch === 39 ||
+    ch === 92
+  );
+}
+
+function readEscapedJsonKey(
+  text: string,
+  contentStart: number,
+  bsCount: number,
+): { end: number; content: string } | undefined {
+  const len = text.length;
+  const maxEnd = Math.min(len, contentStart + MAX_ESCAPED_JSON_KEY_CHARS + bsCount + 1);
+  let p = contentStart;
+  let backslashRun = 0;
+
+  while (p < maxEnd) {
+    const ch = text.charCodeAt(p);
+    if (ch === 10 || ch === 13) return undefined;
+    if (ch === 34) {
+      const quoteBs = (backslashRun ^ (backslashRun + 1)) >>> 1;
+      if (quoteBs === bsCount) {
+        const contentEnd = p - bsCount;
+        const contentLen = contentEnd - contentStart;
+        if (contentLen < 1 || contentLen > MAX_ESCAPED_JSON_KEY_CHARS) return undefined;
+        return { end: p + 1, content: text.slice(contentStart, contentEnd) };
+      }
+      if (quoteBs < bsCount) {
+        return undefined;
+      }
+      backslashRun = 0;
+      p += 1;
+      continue;
+    }
+    if (ch === 92) {
+      backslashRun += 1;
+    } else {
+      backslashRun = 0;
+    }
+    p += 1;
+  }
+  return undefined;
+}
+
+function readEscapedJsonStringValue(
+  text: string,
+  valStart: number,
+  bsCount: number,
+): { end: number; content: string } | undefined {
+  const len = text.length;
+  const openEnd = valStart + bsCount + 1;
+  if (openEnd > len || text.charCodeAt(openEnd - 1) !== 34) return undefined;
+  for (let i = valStart; i < valStart + bsCount; i += 1) {
+    if (text.charCodeAt(i) !== 92) return undefined;
+  }
+
+  let p = openEnd;
+  let backslashRun = 0;
+  while (p < len) {
+    const ch = text.charCodeAt(p);
+    if (ch === 10 || ch === 13) {
+      return { end: p, content: text.slice(openEnd, p) };
+    }
+    if (ch === 34) {
+      const quoteBs = (backslashRun ^ (backslashRun + 1)) >>> 1;
+      if (quoteBs === bsCount) {
+        return { end: p + 1, content: text.slice(openEnd, p - bsCount) };
+      }
+      if (quoteBs < bsCount) {
+        const truncEnd = p - quoteBs;
+        return { end: truncEnd, content: text.slice(openEnd, truncEnd) };
+      }
+      backslashRun = 0;
+      p += 1;
+      continue;
+    }
+    if (ch === 92) {
+      backslashRun += 1;
+    } else {
+      backslashRun = 0;
+    }
+    p += 1;
+  }
+  return { end: len, content: text.slice(openEnd, len) };
+}
+
+function redactEscapedJsonKvPairs(text: string): string {
+  if (!text.includes('\\"') || !text.includes(':')) return text;
+
+  const len = text.length;
+  const replacements: { start: number; end: number; value: string }[] = [];
+  let pos = 0;
+
+  while (pos < len) {
+    const idx = text.indexOf('\\"', pos);
+    if (idx === -1) break;
+
+    let bsStart = idx;
+    while (bsStart > 0 && text.charCodeAt(bsStart - 1) === 92) {
+      bsStart -= 1;
+    }
+    const quotePos = idx + 1;
+    const bsCount = quotePos - bsStart;
+
+    if (bsCount > MAX_ESCAPED_QUOTE_BACKSLASHES || (bsCount & (bsCount + 1)) !== 0) {
+      pos = quotePos + 1;
+      continue;
+    }
+
+    const keyToken = readEscapedJsonKey(text, quotePos + 1, bsCount);
+    if (!keyToken || !isSensitiveKey(keyToken.content)) {
+      pos = quotePos + 1;
+      continue;
+    }
+
+    const colonPos = skipWs(text, keyToken.end);
+    if (colonPos >= len || text.charCodeAt(colonPos) !== 58) {
+      pos = quotePos + 1;
+      continue;
+    }
+
+    const valStart = skipWs(text, colonPos + 1);
+    if (valStart >= len) {
+      break;
+    }
+
+    const quoteDelim = text.slice(bsStart, quotePos + 1);
+    const replacement = `${quoteDelim}${REDACTED}${quoteDelim}`;
+
+    const strVal = readEscapedJsonStringValue(text, valStart, bsCount);
+    if (strVal) {
+      if (strVal.content.length > 0 && !isAlreadyRedacted(strVal.content)) {
+        replacements.push({ start: valStart, end: strVal.end, value: replacement });
+      }
+      pos = strVal.end;
+      continue;
+    }
+
+    let primEnd = -1;
+    if (text.startsWith('true', valStart) && isEscapedJsonValueDelimiter(text, valStart + 4)) {
+      primEnd = valStart + 4;
+    } else if (text.startsWith('false', valStart) && isEscapedJsonValueDelimiter(text, valStart + 5)) {
+      primEnd = valStart + 5;
+    } else if (text.startsWith('null', valStart) && isEscapedJsonValueDelimiter(text, valStart + 4)) {
+      primEnd = valStart + 4;
+    } else {
+      const firstCh = text.charCodeAt(valStart);
+      if (firstCh === 45 || (firstCh >= 48 && firstCh <= 57)) {
+        JSON_NUMBER_STICKY_RE.lastIndex = valStart;
+        const m = JSON_NUMBER_STICKY_RE.exec(text);
+        if (m && isEscapedJsonValueDelimiter(text, valStart + m[0].length)) {
+          primEnd = valStart + m[0].length;
+        }
+      }
+    }
+
+    if (primEnd !== -1) {
+      replacements.push({ start: valStart, end: primEnd, value: replacement });
+      pos = primEnd;
+      continue;
+    }
+
+    REDACTED_TOKEN_STICKY_RE.lastIndex = valStart;
+    const redMatch = REDACTED_TOKEN_STICKY_RE.exec(text);
+    if (redMatch) {
+      pos = valStart + redMatch[0].length;
+      continue;
+    }
+
+    let unquotedEnd = valStart;
+    while (unquotedEnd < len && !isEscapedUnquotedStopChar(text.charCodeAt(unquotedEnd))) {
+      unquotedEnd += 1;
+    }
+    if (unquotedEnd > valStart) {
+      replacements.push({ start: valStart, end: unquotedEnd, value: replacement });
+      pos = unquotedEnd;
+      continue;
+    }
+
+    pos = valStart;
+  }
+
+  if (replacements.length === 0) return text;
+  let out = '';
+  let last = 0;
+  for (const rep of replacements) {
+    out += text.slice(last, rep.start) + rep.value;
+    last = rep.end;
+  }
+  out += text.slice(last);
+  return out;
+}
+
 function normalizeKey(key: string): string {
   return key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
 }
@@ -824,6 +1050,10 @@ export function redactText(text: string): string {
       return `${quotedKey}${sep}"${REDACTED}"`;
     },
   );
+
+  if (result.includes('\\"')) {
+    result = redactEscapedJsonKvPairs(result);
+  }
 
   result = redactMultiwordPasswords(result);
 
