@@ -8,6 +8,10 @@ import { createApp } from '../src/server/app.ts';
 import { kubernetes } from '../src/server/connectors/kubernetes.ts';
 import type { ConnectorDefinition, Snapshot } from '../src/server/connectors/contract.ts';
 import {
+  computeConnectorConfigHash,
+  computePlaybookFingerprint,
+} from '../src/server/monitoring/agent.ts';
+import {
   KubernetesClientError,
   type KubernetesOperations,
   type VerifyHealthResult,
@@ -3797,4 +3801,299 @@ test('Round 6 / Astra P1-7: outbound AI prompt excludes approver skip notes and 
   assert.deepEqual(failPayload.deterministicFindings.restorationActions, [
     '[failed] k8s_rollback_deployment on prod/api',
   ]);
+});
+
+test('Round 6 / Astra P1-4: startup reconcileInterruptedIncidents preserves already-executed ledger rows without downgrading to uncertain or emitting contradictory audit', () => {
+  const opId = 'op-already-executed-1';
+  const budgetKey = 'k8s:uid-p14:deployment:dep-uid-api';
+
+  store.saveIncident({
+    id: 'inc-already-exec',
+    version: 1,
+    entityId: 'workload:api',
+    canonicalTargetKey: `k8s:conn:${connectorId}:prod:Deployment:api`,
+    reconciledBudgetKey: budgetKey,
+    correlatedEntityIds: [],
+    entityName: 'api',
+    entityKind: 'workload',
+    connectorId,
+    connectorType: 'kubernetes',
+    playbookId: BUILTIN_PLAYBOOKS[0]!.id,
+    playbookName: BUILTIN_PLAYBOOKS[0]!.name,
+    mode: 'autonomous',
+    status: 'remediating',
+    severity: 'high',
+    triggerReason: 'Outage',
+    attemptCount: 1,
+    openedAt: '2026-12-30T18:00:00Z',
+    updatedAt: '2026-12-30T18:01:00Z',
+    restored: false,
+    timeline: [],
+    plannedRemediations: [
+      {
+        stepId: 'rollback-deployment',
+        action: 'k8s_rollback_deployment',
+        title: 'Rollback deployment',
+        target: 'prod/api',
+        rationale: 'Bad rollout',
+        status: 'executing',
+        executionPlan: {
+          operationId: opId,
+          clusterName: 'Prod Cluster',
+          connectorId,
+          namespace: 'prod',
+          resourceKind: 'Deployment',
+          resourceName: 'api',
+          resourceUid: 'dep-uid-api',
+          expectedResourceVersion: '100',
+          restoredImages: ['api:v1'],
+          diffSummary: [],
+          capturedAt: '2026-12-30T18:00:00Z',
+          expiresAt: '2026-12-30T19:00:00Z',
+          playbookId: BUILTIN_PLAYBOOKS[0]!.id,
+        },
+      },
+    ],
+  });
+
+  store.recordRemediationAttempt({
+    id: 'led-already-exec',
+    timestamp: '2026-12-30T18:01:00Z',
+    canonicalTargetKey: budgetKey,
+    entityId: 'workload:api',
+    incidentId: 'inc-already-exec',
+    operationId: opId,
+    action: 'k8s_rollback_deployment',
+    outcome: 'executed',
+  });
+  store.appendAuditEvent({
+    id: 'aud-already-exec',
+    timestamp: '2026-12-30T18:01:00Z',
+    actor: 'autonomous-policy',
+    role: 'admin',
+    action: 'monitoring.remediation.outcome',
+    targetType: 'deployment',
+    targetId: 'prod/api',
+    outcome: 'succeeded',
+    detail: 'Rolled back prod/api',
+    metadata: { operationId: opId, incidentId: 'inc-already-exec', remediationStatus: 'executed', uncertain: false },
+  });
+
+  platform.start();
+
+  const recovered = store.getIncident('inc-already-exec')!;
+  assert.equal(recovered.status, 'remediated_unverified');
+  assert.equal(
+    recovered.plannedRemediations[0]!.status,
+    'executed',
+    'already-executed ledger entry must preserve remediation status as executed (never downgrade to uncertain)',
+  );
+  assert.equal(store.getRemediationLedgerOutcome(opId), 'executed');
+
+  const outcomeAudits = store
+    .listAuditEvents(50)
+    .filter((e) => e.action === 'monitoring.remediation.outcome' && e.metadata?.operationId === opId);
+  assert.equal(outcomeAudits.length, 1, 'must NOT emit contradictory uncertain audit when ledger is already executed');
+  assert.equal(outcomeAudits[0]!.outcome, 'succeeded');
+  assert.equal(store.verifyAuditLogChain().valid, true);
+});
+
+test('Round 6 / Astra P1-6: awaiting_approval k8s_uncordon_node is NOT auto-resolved by topology up while node is still unschedulable, and resolves once live inspectNode confirms Ready && !unschedulable', async () => {
+  enableRemediation({ autoResolveOnRecovery: true });
+  currentSnapshot = {
+    entities: [{ id: 'node:worker-1', kind: 'server', name: 'worker-1', status: 'up' }],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+  const nodeEntity = platform.topology().entities.find((e) => e.name === 'worker-1')!;
+
+  let liveReady = true;
+  let liveUnschedulable = true;
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async inspectNode(nodeName) {
+      k8sCalls.push(`inspectNode:${nodeName}`);
+      return {
+        name: nodeName,
+        uid: 'node-uid-worker-1',
+        clusterUid: 'cluster-uid-test',
+        resourceVersion: '10',
+        ready: liveReady,
+        unschedulable: liveUnschedulable,
+        cordonedByPlatformVisualizer: liveUnschedulable,
+        isControlPlane: false,
+        conditions: [{ type: 'Ready', status: liveReady ? 'True' : 'False' }],
+        failingConditions: [],
+        taints: [],
+        capacity: {},
+        allocatable: {},
+        pods: [],
+        scheduledPods: 0,
+        unhealthyPods: 0,
+        summary: `Node ${nodeName} Ready=${liveReady} unschedulable=${liveUnschedulable}`,
+      };
+    },
+  };
+
+  const storedConn = store.get(connectorId)!;
+  const pb = BUILTIN_PLAYBOOKS[2]!;
+  store.saveIncident({
+    id: 'inc-pending-uncordon',
+    version: 1,
+    entityId: nodeEntity.id,
+    canonicalTargetKey: `k8s:conn:${connectorId}:node:worker-1`,
+    correlatedEntityIds: [],
+    entityName: 'worker-1',
+    entityKind: 'server',
+    connectorId,
+    connectorType: 'kubernetes',
+    playbookId: pb.id,
+    playbookName: pb.name,
+    mode: 'approval_required',
+    status: 'awaiting_approval',
+    severity: 'high',
+    triggerReason: 'Cordoned node awaiting uncordon approval',
+    attemptCount: 0,
+    openedAt: new Date(clockMs).toISOString(),
+    updatedAt: new Date(clockMs).toISOString(),
+    restored: false,
+    timeline: [],
+    plannedRemediations: [
+      {
+        stepId: 'uncordon-node',
+        action: 'k8s_uncordon_node',
+        title: 'Uncordon node',
+        target: 'worker-1',
+        rationale: 'Node is Ready and cordoned',
+        status: 'pending_approval',
+        executionPlan: {
+          operationId: 'op-pending-uncordon-1',
+          clusterName: storedConn.name,
+          clusterUid: 'cluster-uid-test',
+          connectorId,
+          resourceKind: 'Node',
+          resourceName: 'worker-1',
+          resourceUid: 'node-uid-worker-1',
+          expectedResourceVersion: '10',
+          restoredImages: [],
+          diffSummary: [],
+          capturedAt: new Date(clockMs).toISOString(),
+          expiresAt: new Date(clockMs + 60 * 60_000).toISOString(),
+          playbookId: pb.id,
+          connectorConfigHash: computeConnectorConfigHash(storedConn),
+          playbookFingerprint: computePlaybookFingerprint(pb),
+        },
+      },
+    ],
+  });
+
+  // 1. Topology reports status='up', live node is Ready=true BUT unschedulable=true -> MUST stay awaiting_approval!
+  const scan1 = await platform.scanMonitoring();
+  assert.equal(scan1.incidentsResolved, 0, 'Ready yet still cordoned node must NOT auto-resolve');
+  assert.equal(store.getIncident('inc-pending-uncordon')!.status, 'awaiting_approval');
+  assert.equal(store.getIncident('inc-pending-uncordon')!.plannedRemediations[0]!.status, 'pending_approval');
+  assert.ok(k8sCalls.includes('inspectNode:worker-1'));
+
+  // 2. Once live node becomes Ready=true AND unschedulable=false -> scan() resolves via live verification!
+  liveUnschedulable = false;
+  const scan2 = await platform.scanMonitoring();
+  assert.equal(scan2.incidentsResolved, 1, 'Ready + schedulable node must resolve via live verification');
+  const resolved = store.getIncident('inc-pending-uncordon')!;
+  assert.equal(resolved.status, 'resolved');
+  assert.equal(resolved.restored, true);
+  assert.equal(resolved.plannedRemediations[0]!.status, 'skipped');
+});
+
+test('Round 6 / Astra P1-9: persisted legacy awaiting_approval plans missing connectorConfigHash or playbookFingerprint fail revalidation as stale (409)', async () => {
+  enableRemediation();
+  currentSnapshot = {
+    entities: [{ id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } }],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+  const wlEntity = platform.topology().entities.find((e) => e.name === 'api')!;
+  const storedConn = store.get(connectorId)!;
+  const pb = BUILTIN_PLAYBOOKS[0]!;
+
+  const makeLegacyIncident = (
+    id: string,
+    omit: 'connectorConfigHash' | 'playbookFingerprint',
+  ): Incident => ({
+    id,
+    version: 1,
+    entityId: wlEntity.id,
+    canonicalTargetKey: `k8s:conn:${connectorId}:prod:Deployment:api`,
+    correlatedEntityIds: [],
+    entityName: 'api',
+    entityKind: 'workload',
+    group: 'prod',
+    connectorId,
+    connectorType: 'kubernetes',
+    playbookId: pb.id,
+    playbookName: pb.name,
+    mode: 'approval_required',
+    status: 'awaiting_approval',
+    severity: 'high',
+    triggerReason: 'Legacy plan persisted before fingerprints',
+    attemptCount: 0,
+    openedAt: new Date(clockMs).toISOString(),
+    updatedAt: new Date(clockMs).toISOString(),
+    restored: false,
+    timeline: [],
+    plannedRemediations: [
+      {
+        stepId: 'rollback-deployment',
+        action: 'k8s_rollback_deployment',
+        title: 'Rollback deployment',
+        target: 'prod/api',
+        rationale: 'Bad rollout',
+        status: 'pending_approval',
+        executionPlan: {
+          operationId: `op-${id}`,
+          clusterName: storedConn.name,
+          clusterUid: 'cluster-uid-test',
+          connectorId,
+          namespace: 'prod',
+          resourceKind: 'Deployment',
+          resourceName: 'api',
+          resourceUid: 'dep-uid-api',
+          expectedGeneration: 2,
+          expectedResourceVersion: '100',
+          currentRevision: 2,
+          targetRevision: 1,
+          targetReplicaSetUid: 'rs-1',
+          targetTemplateHash: 'hash-rev-1',
+          restoredImages: ['api:v1'],
+          diffSummary: [],
+          capturedAt: new Date(clockMs).toISOString(),
+          expiresAt: new Date(clockMs + 60 * 60_000).toISOString(),
+          playbookId: pb.id,
+          ...(omit === 'connectorConfigHash'
+            ? { playbookFingerprint: computePlaybookFingerprint(pb) }
+            : { connectorConfigHash: computeConnectorConfigHash(storedConn) }),
+        },
+      },
+    ],
+  });
+
+  // Case 1: Missing connectorConfigHash -> HTTP 409 stale, zero PATCHes
+  store.saveIncident(makeLegacyIncident('inc-legacy-no-conn-hash', 'connectorConfigHash'));
+  const res1 = await api('incidents/inc-legacy-no-conn-hash/approve', 'POST', { decision: 'approve' });
+  assert.equal(res1.status, 409);
+  assert.match(await res1.text(), /integrity fingerprints/i);
+  const after1 = store.getIncident('inc-legacy-no-conn-hash')!;
+  assert.equal(after1.status, 'failed');
+  assert.equal(after1.plannedRemediations[0]!.status, 'stale');
+
+  // Case 2: Missing playbookFingerprint -> HTTP 409 stale, zero PATCHes
+  store.saveIncident(makeLegacyIncident('inc-legacy-no-pb-fp', 'playbookFingerprint'));
+  const res2 = await api('incidents/inc-legacy-no-pb-fp/approve', 'POST', { decision: 'approve' });
+  assert.equal(res2.status, 409);
+  assert.match(await res2.text(), /integrity fingerprints/i);
+  const after2 = store.getIncident('inc-legacy-no-pb-fp')!;
+  assert.equal(after2.status, 'failed');
+  assert.equal(after2.plannedRemediations[0]!.status, 'stale');
+
+  assert.ok(!k8sCalls.some((c) => c.startsWith('rollbackDeployment') || c.startsWith('restartWorkload')));
 });

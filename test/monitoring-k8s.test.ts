@@ -50,6 +50,7 @@ interface MockClusterState {
   alwaysContinuePaths?: Set<string>;
   delayMsByPath?: Record<string, number>;
   onGet?: (path: string) => void | Promise<void>;
+  getStatusOverride?: (path: string) => number | undefined;
   onPatch?: (path: string) => void | Promise<void>;
   nodePatchConflictCount?: number;
   kubeSystemUid?: string;
@@ -388,6 +389,16 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
       if (state.onGet) {
         await state.onGet(path);
         if (res.destroyed || res.writableEnded) return;
+      }
+      const overrideStatus = state.getStatusOverride?.(path);
+      if (overrideStatus !== undefined) {
+        sendJson(overrideStatus, {
+          kind: 'Status',
+          status: 'Failure',
+          message: `Injected HTTP ${overrideStatus} on ${path}`,
+          code: overrideStatus,
+        });
+        return;
       }
       if (
         path ===
@@ -3576,4 +3587,296 @@ test('Round 6 / Astra P1-5: DaemonSet and StatefulSet verification fails closed 
     expectedUid: 'sts-uid-403',
   });
   assert.equal(stsPass.healthy, true);
+});
+
+test('Round 6 / Astra P0-1: cross-alias active remediated_unverified incident atomically blocks second URL-alias connector with 409 even when budget remains', async () => {
+  const state = createBadImageRolloutState();
+  state.kubeSystemUid = 'uid-1';
+  state.deployment.metadata.uid = 'dep-1';
+  for (const rs of state.replicaSets) {
+    rs.metadata.ownerReferences[0].uid = 'dep-1';
+  }
+  state.rolloutMode = 'stuck';
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const aliasUrl = url.replace('127.0.0.1', 'localhost');
+  assert.notEqual(aliasUrl, url);
+
+  const kube1Path = join(directory, 'kube-p01-alias-1.yaml');
+  const kube2Path = join(directory, 'kube-p01-alias-2.yaml');
+  writeFileSync(kube1Path, makeKubeconfig(url));
+  writeFileSync(kube2Path, makeKubeconfig(aliasUrl));
+
+  const snap1: Snapshot = {
+    entities: [
+      { id: 'cluster:alias-1', kind: 'cluster', name: 'Prod A', status: 'up', attributes: { 'API server': url } },
+      { id: 'workload:alias-1:checkout', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+    ],
+    links: [{ from: 'workload:alias-1:checkout', to: 'cluster:alias-1', relation: 'part_of' }],
+  };
+  const snap2: Snapshot = {
+    entities: [
+      { id: 'cluster:alias-2', kind: 'cluster', name: 'Prod B', status: 'up', attributes: { 'API server': aliasUrl } },
+      { id: 'workload:alias-2:checkout', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+    ],
+    links: [{ from: 'workload:alias-2:checkout', to: 'cluster:alias-2', relation: 'part_of' }],
+  };
+
+  const staticK8sConnector: ConnectorDefinition = {
+    ...kubernetes,
+    collect: async () => snap1,
+  };
+
+  const platform = new Platform(store, new Map([['kubernetes', staticK8sConnector]]), {
+    monitoring: {
+      now: () => new Date('2026-12-30T19:00:00Z'),
+      verifyOptions: { timeoutMs: 80, pollIntervalMs: 10 },
+    },
+  });
+
+  const connA = store.create({
+    type: 'kubernetes',
+    name: 'Cluster Alias A',
+    enabled: true,
+    intervalMinutes: 15,
+    config: { path: kube1Path, kubeconfig: '', context: 'test-cluster', exclude: '' },
+  });
+  const connB = store.create({
+    type: 'kubernetes',
+    name: 'Cluster Alias B',
+    enabled: true,
+    intervalMinutes: 15,
+    config: { path: kube2Path, kubeconfig: '', context: 'test-cluster', exclude: '' },
+  });
+  store.recordSuccess(connA, snap1, []);
+  store.recordSuccess(connB, snap2, []);
+
+  // Ample budget (maxAttemptsPerEntity=5) so budget alone would NOT block Connector B!
+  store.saveMonitoringConfig({
+    ...DEFAULT_MONITORING_CONFIG,
+    remediationEnabled: true,
+    maxAttemptsPerEntity: 5,
+    maxMutationsPerHour: 20,
+  });
+
+  const entities = platform.topology().entities.filter((e) => e.kind === 'workload');
+  const entA = entities.find((e) => e.sources.includes(connA))!;
+  const entB = entities.find((e) => e.sources.includes(connB))!;
+
+  // 1. Connector A runs approval -> PATCH succeeds, stuck rollout leaves active remediated_unverified incident claiming k8s:uid-1:deployment:dep-1
+  const pausedA = await platform.triggerTroubleshooting({ entityId: entA.id, mode: 'approval_required' });
+  assert.equal(pausedA.status, 'awaiting_approval');
+  const incA = await platform.approveRemediation(pausedA.id, { decision: 'approve' });
+  assert.equal(incA.status, 'remediated_unverified');
+  assert.equal(incA.reconciledBudgetKey, 'k8s:uid-1:deployment:dep-1');
+  assert.equal(state.patches.length, 1);
+
+  // Reset deployment to bad-image state for Connector B attempt
+  const freshBad = createBadImageRolloutState();
+  freshBad.deployment.metadata.uid = 'dep-1';
+  for (const rs of freshBad.replicaSets) {
+    rs.metadata.ownerReferences[0].uid = 'dep-1';
+  }
+  state.deployment = freshBad.deployment;
+  state.replicaSets = freshBad.replicaSets;
+  state.pods = freshBad.pods;
+  state.rolloutMode = 'immediate_healthy';
+
+  // 2. Connector B (different URL alias to same cluster UID uid-1) opens approval and tries to mutate dep-1 -> blocked with 409 active_incident_conflict and ZERO second PATCH!
+  const pausedB = await platform.triggerTroubleshooting({ entityId: entB.id, mode: 'approval_required' });
+  assert.equal(pausedB.status, 'awaiting_approval');
+
+  await assert.rejects(
+    () => platform.approveRemediation(pausedB.id, { decision: 'approve' }),
+    (err) => err instanceof Error && /Another active incident .* already claims target k8s:uid-1:deployment:dep-1/i.test(err.message),
+  );
+  assert.equal(state.patches.length, 1, 'second alias connector must NOT send a second PATCH while active incident claims UID');
+  assert.equal(store.getIncident(pausedB.id)?.status, 'awaiting_approval', 'conflict must leave Connector B incident unmutated');
+  const ledger = store.listRemediationAttempts('k8s:uid-1:deployment:dep-1', 10);
+  assert.equal(ledger.length, 1, 'blocked cross-alias conflict must NOT consume budget or add ledger row');
+  await platform.stop();
+});
+
+test('Round 6 / Astra P1-3 & Fable minor: pre-PATCH conflict, HPA refusal, and preparatory GET 503 record skipped in ledger without consuming budget or marking uncertain; no-op uncordon records patchDispatched=false', async () => {
+  const state = createBadImageRolloutState();
+  state.kubeSystemUid = 'uid-p13';
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig-p13.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+
+  const snapshot: Snapshot = {
+    entities: [
+      { id: 'workload:dep-uid-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'node:worker-1', kind: 'server', name: 'worker-1', status: 'down' },
+    ],
+    links: [],
+  };
+
+  const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot, { autonomousPlaybook: false });
+  store.saveMonitoringConfig({
+    ...DEFAULT_MONITORING_CONFIG,
+    remediationEnabled: true,
+    maxAttemptsPerEntity: 1,
+    maxMutationsPerHour: 10,
+  });
+
+  const wlEntityId = platform.topology().entities.find((e) => e.kind === 'workload')!.id;
+  const nodeEntityId = platform.topology().entities.find((e) => e.kind === 'server')!.id;
+  const targetBudgetKey = 'k8s:uid-p13:deployment:dep-uid-1';
+
+  // Case 1: Write-side KubernetesConflictError BEFORE beforeDispatch (UID drifts during rollbackDeployment's preparatory GET)
+  const paused1 = await platform.triggerTroubleshooting({ entityId: wlEntityId, mode: 'approval_required' });
+  assert.equal(paused1.status, 'awaiting_approval');
+  let depGets = 0;
+  state.onGet = (path) => {
+    if (path.endsWith('/deployments/checkout')) {
+      depGets += 1;
+      // 1st GET = revalidateExecutionPlan, 2nd GET = rollbackDeployment preparatory GET before beforeDispatch
+      if (depGets === 2) {
+        state.deployment.metadata.uid = 'dep-uid-drifted';
+      }
+    }
+  };
+  await assert.rejects(() => platform.approveRemediation(paused1.id, { decision: 'approve' }), /UID/i);
+  state.onGet = undefined;
+  state.deployment.metadata.uid = 'dep-uid-1';
+
+  const inc1 = store.getIncident(paused1.id)!;
+  assert.equal(inc1.status, 'failed');
+  assert.equal(inc1.plannedRemediations[0]!.status, 'stale');
+  assert.equal(state.patches.length, 0);
+  const op1 = inc1.plannedRemediations[0]!.executionPlan!.operationId;
+  assert.equal(store.getRemediationLedgerOutcome(op1), 'skipped', 'pre-PATCH KubernetesConflictError must record skipped in ledger');
+  assert.equal(store.countRecentRemediations('2026-12-30T18:00:00Z', targetBudgetKey), 0, 'budget must not be consumed');
+
+  // Case 2: HPA refusal KubernetesClientError BEFORE beforeDispatch
+  const scalePb = platform.createPlaybook({
+    name: 'Scale Deployment',
+    description: 'Scale unhealthy deployment',
+    instructions: '',
+    enabled: true,
+    mode: 'approval_required',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['workload'], triggerStatus: ['down'] },
+    steps: [
+      { id: 's1', action: 'k8s_inspect_workload', title: 'Inspect', continueOnError: true },
+      { id: 's2', action: 'k8s_scale_replicas', title: 'Scale', continueOnError: true, params: { replicas: 3 } },
+    ],
+  });
+  state.hpas = [
+    {
+      metadata: { name: 'checkout-hpa', namespace: 'prod' },
+      spec: { scaleTargetRef: { kind: 'Deployment', name: 'checkout' } },
+    },
+  ];
+  const paused2 = await platform.triggerTroubleshooting({
+    entityId: wlEntityId,
+    playbookId: scalePb.id,
+    mode: 'approval_required',
+  });
+  assert.equal(paused2.status, 'awaiting_approval');
+  const res2 = await platform.approveRemediation(paused2.id, { decision: 'approve' });
+  state.hpas = [];
+  assert.equal(res2.status, 'failed');
+  assert.equal(res2.plannedRemediations[0]!.status, 'failed');
+  assert.equal(state.patches.length, 0);
+  const op2 = res2.plannedRemediations[0]!.executionPlan!.operationId;
+  assert.equal(store.getRemediationLedgerOutcome(op2), 'skipped', 'pre-PATCH HPA refusal must record skipped in ledger');
+  assert.equal(store.countRecentRemediations('2026-12-30T18:00:00Z', targetBudgetKey), 0, 'budget must not be consumed');
+  platform.deletePlaybook(scalePb.id);
+
+  // Case 3: Preparatory GET HTTP 503 BEFORE beforeDispatch -> status 'failed' (NOT 'uncertain'), ledger 'skipped'!
+  const paused3 = await platform.triggerTroubleshooting({
+    entityId: wlEntityId,
+    playbookId: 'builtin-k8s-workload-recovery',
+    mode: 'approval_required',
+  });
+  assert.equal(paused3.status, 'awaiting_approval');
+  let rsGets = 0;
+  state.getStatusOverride = (path) => {
+    if (path.endsWith('/replicasets')) {
+      rsGets += 1;
+      // 1st GET = revalidateExecutionPlan, 2nd GET = rollbackDeployment preparatory GET before beforeDispatch
+      if (rsGets === 2) return 503;
+    }
+    return undefined;
+  };
+  const res3 = await platform.approveRemediation(paused3.id, { decision: 'approve' });
+  state.getStatusOverride = undefined;
+  assert.equal(res3.status, 'failed', 'confirmed pre-PATCH 503 must end failed, NEVER remediated_unverified');
+  assert.equal(res3.plannedRemediations[0]!.status, 'failed', 'confirmed pre-PATCH 503 must NOT mark remediation uncertain');
+  assert.equal(state.patches.length, 0);
+  const op3 = res3.plannedRemediations[0]!.executionPlan!.operationId;
+  assert.equal(store.getRemediationLedgerOutcome(op3), 'skipped', 'pre-PATCH GET 503 must record skipped in ledger');
+  assert.equal(store.countRecentRemediations('2026-12-30T18:00:00Z', targetBudgetKey), 0, 'budget must remain 0/1 after all pre-PATCH failures');
+  const audit3 = store
+    .listAuditEvents(50)
+    .find((e) => e.action === 'monitoring.remediation.outcome' && e.metadata?.operationId === op3);
+  assert.equal(audit3?.metadata?.patchDispatched, false);
+  assert.equal(audit3?.metadata?.uncertain, false);
+
+  // Case 4: Budget is still available (0/1) so a real rollback now succeeds!
+  const paused4 = await platform.triggerTroubleshooting({ entityId: wlEntityId, mode: 'approval_required' });
+  const res4 = await platform.approveRemediation(paused4.id, { decision: 'approve' });
+  assert.equal(res4.status, 'resolved');
+  assert.equal(state.patches.length, 1);
+
+  // Case 5 (Fable minor): No-op uncordon ("already schedulable") where beforeDispatch is never reached records ledger 'skipped' & audit patchDispatched: false
+  state.nodes = [
+    {
+      metadata: {
+        name: 'worker-1',
+        uid: 'node-uid-w1',
+        resourceVersion: '20',
+        annotations: {
+          'platform-visualizer/cordoned-at': '2026-12-30T18:00:00Z',
+          'platform-visualizer/operation-id': 'op-cordon-prior',
+        },
+      },
+      spec: { unschedulable: true },
+      status: { conditions: [{ type: 'Ready', status: 'True' }] },
+    },
+  ];
+  const uncordonPb = platform.createPlaybook({
+    name: 'Uncordon Node',
+    description: 'Uncordon cordoned Ready node',
+    instructions: '',
+    enabled: true,
+    mode: 'approval_required',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['server'], triggerStatus: ['down'] },
+    steps: [
+      { id: 's1', action: 'k8s_inspect_node', title: 'Inspect node', continueOnError: true },
+      { id: 's2', action: 'k8s_uncordon_node', title: 'Uncordon node', continueOnError: true },
+    ],
+  });
+  const pausedNode = await platform.triggerTroubleshooting({
+    entityId: nodeEntityId,
+    playbookId: uncordonPb.id,
+    mode: 'approval_required',
+  });
+  assert.equal(pausedNode.status, 'awaiting_approval');
+
+  let nodeGets = 0;
+  state.onGet = (path) => {
+    if (path === '/api/v1/nodes/worker-1') {
+      nodeGets += 1;
+      // 1st GET = revalidateExecutionPlan (still unschedulable=true), 2nd GET = uncordonNode preparatory GET (already schedulable!)
+      if (nodeGets === 2) {
+        state.nodes[0]!.spec.unschedulable = false;
+      }
+    }
+  };
+  const patchesBeforeNoop = state.patches.length;
+  const noopRes = await platform.approveRemediation(pausedNode.id, { decision: 'approve' });
+  state.onGet = undefined;
+  assert.equal(noopRes.status, 'resolved');
+  assert.equal(state.patches.length, patchesBeforeNoop, 'already-schedulable no-op must send zero PATCHes');
+  const opNoop = noopRes.plannedRemediations[0]!.executionPlan!.operationId;
+  assert.equal(store.getRemediationLedgerOutcome(opNoop), 'skipped', 'no-op uncordon must record skipped in ledger');
+  const noopAudit = store
+    .listAuditEvents(50)
+    .find((e) => e.action === 'monitoring.remediation.outcome' && e.metadata?.operationId === opNoop);
+  assert.equal(noopAudit?.metadata?.patchDispatched, false, 'no-op uncordon audit must record patchDispatched=false');
+  await platform.stop();
 });

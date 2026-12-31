@@ -20,6 +20,7 @@ import {
   type MonitoringConfigInput,
   type NormalizedPlaybookInput,
   type ObservedEntityState,
+  type PlannedRemediation,
   type Playbook,
   type PlaybookMode,
   type ScanResponse,
@@ -413,16 +414,22 @@ export class MonitorEngine {
         affectedRemediations.length > 0 &&
         canTransitionIncident(incident.status, 'remediated_unverified')
       ) {
-        const interruptedRemediations = [];
+        const interruptedRemediations: PlannedRemediation[] = [];
         for (const rem of incident.plannedRemediations) {
           if (rem.status === 'executing') {
-            rem.status = 'uncertain';
-            rem.result =
-              'Interrupted by server restart while PATCH was executing; verify cluster state before retrying.';
-            if (rem.executionPlan?.operationId) {
-              this.store.updateRemediationLedgerOutcome(rem.executionPlan.operationId, 'uncertain');
+            const opId = rem.executionPlan?.operationId;
+            const ledgerOutcome = opId ? this.store.getRemediationLedgerOutcome(opId) : undefined;
+            if (ledgerOutcome === 'executed') {
+              rem.status = 'executed';
+              rem.result =
+                rem.result ??
+                'Remediation completed before server restart; post-remediation verification was interrupted.';
+            } else {
+              rem.status = 'uncertain';
+              rem.result =
+                'Interrupted by server restart while PATCH was executing; verify cluster state before retrying.';
+              interruptedRemediations.push(rem);
             }
-            interruptedRemediations.push(rem);
           }
         }
         const opIds = affectedRemediations
@@ -443,33 +450,58 @@ export class MonitorEngine {
               ? `Server restarted while remediation operation(s) ${opIds.join(', ')} were executing or verifying. Marked remediated_unverified so cluster state is verified before any retry.`
               : 'Server restarted while remediation or verification was in progress. Marked remediated_unverified so cluster state is verified before any retry.',
         });
-        this.store.saveIncident(incident, incident.version);
-        for (const rem of interruptedRemediations) {
-          const plan = rem.executionPlan;
-          const targetType = plan ? plan.resourceKind.toLowerCase() : incident.entityKind;
-          const targetId = plan
-            ? (plan.namespace ? `${plan.namespace}/${plan.resourceName}` : plan.resourceName)
-            : rem.target;
-          this.recordAudit(
-            SYSTEM_ACTOR,
-            'monitoring.remediation.outcome',
-            targetType,
-            targetId,
-            'failed',
-            rem.result ?? 'Interrupted by server restart while PATCH was executing.',
-            {
-              remediationStatus: 'uncertain',
-              uncertain: true,
-              operationId: plan?.operationId ?? null,
-              incidentId: incident.id,
-              action: rem.action,
-              mode: incident.mode,
-              clusterUid: plan?.clusterUid ?? null,
-              resourceUid: plan?.resourceUid ?? null,
-              reason: 'server_restart',
-              detail: rem.result ?? 'Interrupted by server restart while PATCH was executing.',
-            },
-          );
+
+        if (interruptedRemediations.length > 0) {
+          const outcomeEntries = interruptedRemediations.map((rem) => {
+            const plan = rem.executionPlan;
+            const targetType = plan ? plan.resourceKind.toLowerCase() : incident.entityKind;
+            const targetId = plan
+              ? (plan.namespace ? `${plan.namespace}/${plan.resourceName}` : plan.resourceName)
+              : rem.target;
+            const detail =
+              rem.result ?? 'Interrupted by server restart while PATCH was executing.';
+            const auditEvent: AuditEvent = {
+              id: crypto.randomUUID(),
+              timestamp: now,
+              actor: SYSTEM_ACTOR.actor,
+              role: SYSTEM_ACTOR.role,
+              action: 'monitoring.remediation.outcome',
+              targetType,
+              targetId,
+              outcome: 'failed',
+              detail: redactText(detail),
+              metadata: {
+                remediationStatus: 'uncertain',
+                uncertain: true,
+                operationId: plan?.operationId ?? null,
+                incidentId: incident.id,
+                action: rem.action,
+                mode: incident.mode,
+                clusterUid: plan?.clusterUid ?? null,
+                resourceUid: plan?.resourceUid ?? null,
+                reason: 'server_restart',
+                detail: redactText(detail),
+              },
+            };
+            return {
+              operationId: plan?.operationId ?? '',
+              ledgerOutcome: 'uncertain' as const,
+              auditEvent,
+              onlyIfLedgerExecuting: true,
+            };
+          });
+          const [first, ...rest] = outcomeEntries;
+          this.store.commitRemediationOutcome({
+            incident,
+            expectedVersion: incident.version,
+            operationId: first!.operationId,
+            ledgerOutcome: first!.ledgerOutcome,
+            auditEvent: first!.auditEvent,
+            onlyIfLedgerExecuting: first!.onlyIfLedgerExecuting,
+            ...(rest.length > 0 ? { additionalOutcomes: rest } : {}),
+          });
+        } else {
+          this.store.saveIncident(incident, incident.version);
         }
         changed = true;
         continue;
@@ -490,8 +522,30 @@ export class MonitorEngine {
       this.store.saveIncident(incident, incident.version);
       changed = true;
     }
-    this.store.markExecutingLedgerEntriesUncertain();
-    if (changed) this.host.onChange();
+    const reconciledOrphans = this.store.reconcileOrphanedExecutingLedgerEntries((row) => ({
+      id: crypto.randomUUID(),
+      timestamp: now,
+      actor: SYSTEM_ACTOR.actor,
+      role: SYSTEM_ACTOR.role,
+      action: 'monitoring.remediation.outcome',
+      targetType: 'remediation',
+      targetId: row.canonicalTargetKey,
+      outcome: 'failed',
+      detail: redactText(
+        `Orphaned executing remediation ${row.operationId} (${row.action}) marked uncertain on server restart.`,
+      ),
+      metadata: {
+        remediationStatus: 'uncertain',
+        uncertain: true,
+        operationId: row.operationId,
+        incidentId: row.incidentId,
+        action: row.action,
+        entityId: row.entityId,
+        canonicalTargetKey: row.canonicalTargetKey,
+        reason: 'orphaned_ledger_server_restart',
+      },
+    }));
+    if (changed || reconciledOrphans > 0) this.host.onChange();
   }
 
   getConfig(): MonitoringConfig {
@@ -902,6 +956,17 @@ export class MonitorEngine {
           continue;
         }
 
+        // Never blindly auto-resolve pending k8s_uncordon_node approvals from topology 'up' (a Ready cordoned node reports 'up').
+        const hasPendingUncordonApproval =
+          incident.status === 'awaiting_approval' &&
+          incident.plannedRemediations.some(
+            (r) => r.action === 'k8s_uncordon_node' && r.status === 'pending_approval',
+          );
+        if (hasPendingUncordonApproval) {
+          remediatedVerifyQueue.push({ incident, targetKey, entityName: entity.name });
+          continue;
+        }
+
         for (const rem of incident.plannedRemediations) {
           if (rem.status === 'pending_approval') {
             rem.status = 'skipped';
@@ -1156,7 +1221,7 @@ export class MonitorEngine {
       const results = await Promise.all(
         remediatedVerifyQueue.map((item) =>
           this.runSerialized(item.targetKey, () =>
-            this.verifyRemediatedUnverifiedIncident(item.incident.id, item.entityName),
+            this.verifyUnverifiedIncidentRecovery(item.incident.id, item.entityName),
           ),
         ),
       );
@@ -1618,7 +1683,7 @@ export class MonitorEngine {
     return { countsByScope, aliasesByScope };
   }
 
-  private async verifyRemediatedUnverifiedIncident(
+  private async verifyUnverifiedIncidentRecovery(
     incidentId: string,
     entityName: string,
   ): Promise<Incident | undefined> {
@@ -1626,15 +1691,27 @@ export class MonitorEngine {
       return undefined;
     }
     const fresh = this.store.getIncident(incidentId);
-    if (!fresh || fresh.status !== 'remediated_unverified' || fresh.cancelled) {
+    if (!fresh || fresh.cancelled) {
+      return undefined;
+    }
+    const isPendingUncordonApproval =
+      fresh.status === 'awaiting_approval' &&
+      fresh.plannedRemediations.some(
+        (r) => r.action === 'k8s_uncordon_node' && r.status === 'pending_approval',
+      );
+    if (fresh.status !== 'remediated_unverified' && !isPendingUncordonApproval) {
       return undefined;
     }
     const config = this.store.getMonitoringConfig();
     if (!config.autoResolveOnRecovery) return undefined;
 
-    const targetRem = [...fresh.plannedRemediations]
-      .reverse()
-      .find((r) => (r.status === 'executed' || r.status === 'uncertain') && r.executionPlan);
+    const targetRem = isPendingUncordonApproval
+      ? [...fresh.plannedRemediations]
+          .reverse()
+          .find((r) => r.action === 'k8s_uncordon_node' && r.status === 'pending_approval' && r.executionPlan)
+      : [...fresh.plannedRemediations]
+          .reverse()
+          .find((r) => (r.status === 'executed' || r.status === 'uncertain') && r.executionPlan);
     const plan = targetRem?.executionPlan;
     if (!plan) {
       return undefined;
@@ -1713,7 +1790,7 @@ export class MonitorEngine {
       }
 
       const latest = this.store.getIncident(incidentId);
-      if (!latest || latest.status !== 'remediated_unverified' || latest.cancelled) {
+      if (!latest || latest.status !== fresh.status || latest.cancelled) {
         return undefined;
       }
       if (!canTransitionIncident(latest.status, 'resolved')) {
@@ -1721,6 +1798,14 @@ export class MonitorEngine {
       }
 
       const now = this.nowFn().toISOString();
+      if (latest.status === 'awaiting_approval') {
+        for (const rem of latest.plannedRemediations) {
+          if (rem.status === 'pending_approval') {
+            rem.status = 'skipped';
+            rem.result = 'Node is Ready and schedulable before remediation';
+          }
+        }
+      }
       latest.status = 'resolved';
       latest.restored = true;
       latest.recoveredAt = now;
@@ -1741,7 +1826,7 @@ export class MonitorEngine {
         'incident',
         saved.id,
         'succeeded',
-        `Auto-resolved remediated_unverified incident ${saved.id} (${entityName}) after live Kubernetes verification succeeded`,
+        `Auto-resolved ${fresh.status} incident ${saved.id} (${entityName}) after live Kubernetes verification succeeded`,
       );
       this.host.onChange();
       return saved;
@@ -1833,6 +1918,18 @@ export class MonitorEngine {
         const saved = this.store.saveIncident(incident, incident.version);
         this.host.onChange();
         return saved;
+      },
+      commitRemediationOutcome: ({ incident, operationId, ledgerOutcome, auditEvent, onlyIfLedgerExecuting }) => {
+        const res = this.store.commitRemediationOutcome({
+          incident,
+          expectedVersion: incident.version,
+          operationId,
+          ledgerOutcome,
+          ...(auditEvent ? { auditEvent } : {}),
+          ...(onlyIfLedgerExecuting !== undefined ? { onlyIfLedgerExecuting } : {}),
+        });
+        this.host.onChange();
+        return res;
       },
       getPlaybook: (id) => this.getPlaybook(id),
       isCancelled: (id) => this.cancelledIncidents.has(id),

@@ -7,6 +7,7 @@ import {
   canTransitionIncident,
   isNamespaceAllowed,
   type ApproveRemediationInput,
+  type AuditEvent,
   type AuditOutcome,
   type ChangeCorrelation,
   type EntityChange,
@@ -22,6 +23,7 @@ import {
   type RcaConfidence,
   type RcaHypothesis,
   type RcaReport,
+  type RemediationLedgerEntry,
   type TimelineEntry,
   type TimelinePhase,
   type TimelineStatus,
@@ -79,6 +81,13 @@ export interface AgentDependencies {
   k8sClientFactory: K8sClientFactory;
   fetchImpl: typeof fetch;
   onPersist(incident: Incident): Incident;
+  commitRemediationOutcome?(params: {
+    incident: Incident;
+    operationId: string;
+    ledgerOutcome: RemediationLedgerEntry['outcome'];
+    auditEvent?: AuditEvent;
+    onlyIfLedgerExecuting?: boolean;
+  }): { incident: Incident; auditRecorded: boolean };
   getPlaybook?(id: string): Playbook | undefined;
   isCancelled?(incidentId: string): boolean;
   isMassOutageActive?(scopeKey?: string, fallbackScopeKeys?: readonly string[]): boolean;
@@ -412,6 +421,69 @@ function appendTimeline(
 function persistIncident(incident: Incident, deps: AgentDependencies): void {
   const saved = deps.onPersist(incident);
   incident.version = saved.version;
+}
+
+function commitRemediationTerminalOutcome(
+  incident: Incident,
+  operationId: string,
+  ledgerOutcome: RemediationLedgerEntry['outcome'],
+  audit: {
+    targetType: string;
+    targetId: string;
+    outcome: AuditOutcome;
+    detail: string;
+    metadata: Record<string, unknown>;
+  },
+  deps: AgentDependencies,
+): void {
+  const auditEvent: AuditEvent = {
+    id: crypto.randomUUID(),
+    timestamp: deps.now().toISOString(),
+    actor: deps.actor?.actor ?? incident.approvedBy ?? 'autonomous-policy',
+    role: deps.actor?.role ?? 'admin',
+    action: 'monitoring.remediation.outcome',
+    targetType: audit.targetType,
+    targetId: audit.targetId,
+    outcome: audit.outcome,
+    detail: redactText(audit.detail),
+    metadata: audit.metadata,
+  };
+  if (deps.commitRemediationOutcome) {
+    const committed = deps.commitRemediationOutcome({
+      incident,
+      operationId,
+      ledgerOutcome,
+      auditEvent,
+    });
+    incident.version = committed.incident.version;
+    return;
+  }
+  const committed = deps.store.commitRemediationOutcome({
+    incident,
+    expectedVersion: incident.version,
+    operationId,
+    ledgerOutcome,
+    auditEvent,
+  });
+  incident.version = committed.incident.version;
+}
+
+async function withOrderedLocks<T>(
+  withLock: (<R>(key: string, fn: () => Promise<R>) => Promise<R>) | undefined,
+  keys: readonly string[],
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (!withLock || keys.length === 0) {
+    return fn();
+  }
+  const uniqueSorted = [...new Set(keys)].sort();
+  const runAt = (index: number): Promise<T> => {
+    if (index >= uniqueSorted.length) {
+      return fn();
+    }
+    return withLock(uniqueSorted[index]!, () => runAt(index + 1));
+  };
+  return runAt(0);
 }
 
 function hydrateDiagnosticState(incident: Incident, deps: AgentDependencies): DiagnosticState {
@@ -2425,6 +2497,17 @@ async function revalidateExecutionPlan(
       deps,
     );
   }
+  if (!plan.connectorConfigHash || !plan.playbookFingerprint) {
+    failStaleOrExpiredIncident(
+      incident,
+      remediation,
+      'stale',
+      'Execution plan missing integrity fingerprints',
+      `Execution plan ${plan.operationId} is missing required connectorConfigHash or playbookFingerprint; re-run troubleshooting to capture a fresh plan.`,
+      'Execution plan is missing required connector/playbook integrity fingerprints; re-run troubleshooting.',
+      deps,
+    );
+  }
 
   // Unconditionally re-check live connector state (deleted, disabled, or config modified after plan capture).
   const liveConnector = deps.connectors().find((c) => c.id === plan.connectorId);
@@ -2450,7 +2533,7 @@ async function revalidateExecutionPlan(
       deps,
     );
   }
-  if (plan.connectorConfigHash && computeConnectorConfigHash(liveConnector) !== plan.connectorConfigHash) {
+  if (computeConnectorConfigHash(liveConnector) !== plan.connectorConfigHash) {
     failStaleOrExpiredIncident(
       incident,
       remediation,
@@ -2500,7 +2583,7 @@ async function revalidateExecutionPlan(
     }
     if (
       (plan.playbookUpdatedAt ?? null) !== (livePlaybook.updatedAt ?? null) ||
-      (plan.playbookFingerprint && computePlaybookFingerprint(livePlaybook) !== plan.playbookFingerprint)
+      computePlaybookFingerprint(livePlaybook) !== plan.playbookFingerprint
     ) {
       failStaleOrExpiredIncident(
         incident,
@@ -2888,6 +2971,12 @@ function assertDispatchAuthorized(
     );
   }
 
+  if (!plan.connectorConfigHash || !plan.playbookFingerprint) {
+    throw new MonitoringConflictError(
+      'Execution plan is missing required connector/playbook integrity fingerprints; re-run troubleshooting.',
+    );
+  }
+
   const liveConnector = deps.connectors().find((c) => c.id === plan.connectorId);
   if (!liveConnector) {
     throw new MonitoringConflictError(
@@ -2899,7 +2988,7 @@ function assertDispatchAuthorized(
       `Connector "${liveConnector.name}" is disabled; dispatch blocked before PATCH.`,
     );
   }
-  if (plan.connectorConfigHash && computeConnectorConfigHash(liveConnector) !== plan.connectorConfigHash) {
+  if (computeConnectorConfigHash(liveConnector) !== plan.connectorConfigHash) {
     throw new MonitoringConflictError(
       `Connector "${liveConnector.name}" configuration changed before dispatch; re-run troubleshooting.`,
     );
@@ -2918,7 +3007,7 @@ function assertDispatchAuthorized(
     }
     if (
       (plan.playbookUpdatedAt ?? null) !== (livePlaybook.updatedAt ?? null) ||
-      (plan.playbookFingerprint && computePlaybookFingerprint(livePlaybook) !== plan.playbookFingerprint)
+      computePlaybookFingerprint(livePlaybook) !== plan.playbookFingerprint
     ) {
       throw new MonitoringConflictError(`Playbook "${livePlaybook.name}" changed before dispatch; re-run troubleshooting.`);
     }
@@ -3303,453 +3392,518 @@ async function executeRemediationsAndConclude(
       });
     }
 
-    if (deps.isCancelled?.(incident.id) || deps.signal?.aborted) {
-      throw new Error('Playbook run was cancelled');
-    }
-
-    // Re-check live authorization gates right before reserving budget & transitioning to remediating
-    // so any block while awaiting_approval cleanly rolls back approval state without consuming budget.
-    for (const { remediation, plan, expectedClusterUid } of validated) {
-      assertDispatchAuthorized(plan, remediation, incident, deps, expectedClusterUid);
-    }
-
-    // Atomically reserve SQLite remediation budget for each validated operation BEFORE transitioning to remediating.
-    const reserveConfig = deps.store.getMonitoringConfig();
-    const reserveNow = deps.now();
-    const reserveNowIso = reserveNow.toISOString();
-    const oneHourAgo = new Date(reserveNow.getTime() - 60 * 60_000).toISOString();
-    const reservedOperationIds: string[] = [];
-    const releaseReservations = (outcome: 'skipped' | 'failed' = 'skipped'): void => {
-      for (const opId of reservedOperationIds) {
-        deps.store.updateRemediationLedgerOutcome(opId, outcome);
-      }
-      reservedOperationIds.length = 0;
-    };
-
+    // Acquire deterministic sorted locks on all reconciled live UID targets (plus cluster lock for node actions)
+    // so concurrent URL-alias connectors pointing at the same cluster/workload serialize cleanly without deadlocks.
+    const lockKeys: string[] = [];
     for (const item of validated) {
-      const reservation = deps.store.reserveRemediationBudget(
-        {
-          id: crypto.randomUUID(),
-          timestamp: reserveNowIso,
-          canonicalTargetKey: item.reconciledTargetKey,
-          entityId: incident.entityId,
-          incidentId: incident.id,
-          operationId: item.plan.operationId,
-          action: item.remediation.action,
-          outcome: 'executing',
-        },
-        {
-          sinceIso: oneHourAgo,
-          maxAttemptsPerEntity: reserveConfig.maxAttemptsPerEntity,
-          maxMutationsPerHour: reserveConfig.maxMutationsPerHour,
-        },
-      );
-      if (!reservation.ok) {
-        releaseReservations('skipped');
-        if (reservation.reason === 'entity_limit') {
-          throw new MonitoringConflictError(
-            `Per-entity remediation budget exceeded (${reservation.count}/${reservation.limit} attempts in the last hour for ${item.reconciledTargetKey}).`,
-          );
-        }
-        throw new MonitoringConflictError(
-          `Cluster-wide hourly remediation budget exceeded (${reservation.count}/${reservation.limit} mutations in the last hour).`,
-        );
+      lockKeys.push(item.reconciledTargetKey);
+      const isClusterNodeAction =
+        item.remediation.action === 'k8s_cordon_node' || item.remediation.action === 'k8s_uncordon_node';
+      if (isClusterNodeAction && item.clusterLockKey !== item.reconciledTargetKey) {
+        lockKeys.push(item.clusterLockKey);
       }
-      reservedOperationIds.push(item.plan.operationId);
     }
 
-    const primaryReconciledKey = validated[0]?.reconciledTargetKey;
-    if (primaryReconciledKey && incident.reconciledBudgetKey !== primaryReconciledKey) {
-      incident.reconciledBudgetKey = primaryReconciledKey;
-    }
-
-    try {
-      transitionIncident(incident, 'remediating', deps.now().toISOString());
-      persistIncident(incident, deps);
-    } catch (error) {
-      releaseReservations('skipped');
-      throw error;
-    }
-
-    for (let idx = 0; idx < validated.length; idx++) {
-      const {
-        remediation,
-        plan,
-        liveResourceVersion,
-        expectedClusterUid,
-        reconciledTargetKey,
-        clusterLockKey,
-        readK8s,
-        writeK8s,
-      } = validated[idx]!;
-      const remainingOpIds = validated.slice(idx).map((item) => item.plan.operationId);
-      const targetType = plan.resourceKind.toLowerCase();
-      const targetLabel = plan.namespace ? `${plan.namespace}/${plan.resourceName}` : plan.resourceName;
-      const auditBaseMetadata: Record<string, unknown> = {
-        operationId: plan.operationId,
-        incidentId: incident.id,
-        action: remediation.action,
-        mode: incident.mode,
-        actor: actorName,
-        clusterUid: expectedClusterUid ?? plan.clusterUid ?? null,
-        resourceKind: plan.resourceKind,
-        namespace: plan.namespace ?? null,
-        resourceName: plan.resourceName,
-        resourceUid: plan.resourceUid,
-        reconciledBudgetKey: reconciledTargetKey,
-      };
-
+    await withOrderedLocks(deps.withClusterLock, lockKeys, async () => {
       if (deps.isCancelled?.(incident.id) || deps.signal?.aborted) {
-        for (const opId of remainingOpIds) {
-          deps.store.updateRemediationLedgerOutcome(opId, 'skipped');
-        }
-        remediation.status = 'skipped';
-        remediation.result = 'Cancelled before Kubernetes PATCH was dispatched.';
-        persistIncident(incident, deps);
         throw new Error('Playbook run was cancelled');
       }
 
-      const preDispatchConfig = deps.store.getMonitoringConfig();
-      // Durable intent BEFORE sending any K8s PATCH!
-      remediation.status = 'executing';
-      incident.attemptCount += 1;
+      // Re-check live authorization gates right before claiming target & reserving budget
+      // so any block while awaiting_approval cleanly rolls back approval state without consuming budget.
+      for (const { remediation, plan, expectedClusterUid } of validated) {
+        assertDispatchAuthorized(plan, remediation, incident, deps, expectedClusterUid);
+      }
+
+      // Atomically claim the reconciled live UID target AND reserve SQLite remediation budget BEFORE transitioning to remediating.
+      const reserveConfig = deps.store.getMonitoringConfig();
+      const reserveNow = deps.now();
+      const reserveNowIso = reserveNow.toISOString();
+      const oneHourAgo = new Date(reserveNow.getTime() - 60 * 60_000).toISOString();
+      const reservedOperationIds: string[] = [];
+      const releaseReservations = (outcome: 'skipped' | 'failed' = 'skipped'): void => {
+        for (const opId of reservedOperationIds) {
+          deps.store.updateRemediationLedgerOutcome(opId, outcome);
+        }
+        reservedOperationIds.length = 0;
+      };
+
+      for (const item of validated) {
+        const reservation = deps.store.reserveRemediationBudget(
+          {
+            id: crypto.randomUUID(),
+            timestamp: reserveNowIso,
+            canonicalTargetKey: item.reconciledTargetKey,
+            entityId: incident.entityId,
+            incidentId: incident.id,
+            operationId: item.plan.operationId,
+            action: item.remediation.action,
+            outcome: 'executing',
+          },
+          {
+            sinceIso: oneHourAgo,
+            maxAttemptsPerEntity: reserveConfig.maxAttemptsPerEntity,
+            maxMutationsPerHour: reserveConfig.maxMutationsPerHour,
+            claimTarget: {
+              incidentId: incident.id,
+              reconciledBudgetKey: item.reconciledTargetKey,
+            },
+          },
+        );
+        if (!reservation.ok) {
+          releaseReservations('skipped');
+          switch (reservation.reason) {
+            case 'active_incident_conflict':
+              throw new MonitoringConflictError(
+                `Another active incident (${reservation.conflictingIncidentId}, status=${reservation.conflictingStatus}) already claims target ${item.reconciledTargetKey}.`,
+              );
+            case 'entity_limit':
+              throw new MonitoringConflictError(
+                `Per-entity remediation budget exceeded (${reservation.count}/${reservation.limit} attempts in the last hour for ${item.reconciledTargetKey}).`,
+              );
+            case 'global_limit':
+              throw new MonitoringConflictError(
+                `Cluster-wide hourly remediation budget exceeded (${reservation.count}/${reservation.limit} mutations in the last hour).`,
+              );
+            default: {
+              const _exhaustive: never = reservation;
+              throw new MonitoringConflictError(
+                `Remediation reservation blocked: ${String(_exhaustive)}`,
+              );
+            }
+          }
+        }
+        reservedOperationIds.push(item.plan.operationId);
+      }
+
+      const primaryReconciledKey = validated[0]?.reconciledTargetKey;
+      if (primaryReconciledKey && incident.reconciledBudgetKey !== primaryReconciledKey) {
+        incident.reconciledBudgetKey = primaryReconciledKey;
+      }
+
       try {
+        transitionIncident(incident, 'remediating', deps.now().toISOString());
         persistIncident(incident, deps);
       } catch (error) {
-        for (const opId of remainingOpIds) {
-          deps.store.updateRemediationLedgerOutcome(opId, 'skipped');
-        }
+        releaseReservations('skipped');
         throw error;
       }
 
-      deps.recordAudit?.(
-        'monitoring.remediation.intent',
-        targetType,
-        targetLabel,
-        'allowed',
-        `Starting ${remediation.action} on ${plan.resourceKind} ${targetLabel} (operation=${plan.operationId}, mode=${incident.mode})`,
-        auditBaseMetadata,
-      );
-
-      let beforeDispatchHookInvoked = false;
-      let patchDispatched = false;
-      let enteredExecutePlanned = false;
-
-      const beforeDispatch = () => {
-        beforeDispatchHookInvoked = true;
-        assertDispatchAuthorized(plan, remediation, incident, deps, expectedClusterUid);
-        patchDispatched = true;
-      };
-
-      const runDispatch = async () => {
-        assertDispatchAuthorized(plan, remediation, incident, deps, expectedClusterUid);
-        enteredExecutePlanned = true;
-        return executePlannedRemediation(
+      for (let idx = 0; idx < validated.length; idx++) {
+        const {
           remediation,
           plan,
           liveResourceVersion,
-          writeK8s,
-          incident,
-          preDispatchConfig,
-          actorName,
           expectedClusterUid,
-          deps.signal,
-          beforeDispatch,
-        );
-      };
-
-      try {
-        const isClusterNodeAction =
-          remediation.action === 'k8s_cordon_node' || remediation.action === 'k8s_uncordon_node';
-        const result =
-          isClusterNodeAction && deps.withClusterLock
-            ? await deps.withClusterLock(clusterLockKey, runDispatch)
-            : await runDispatch();
-
-        remediation.status = 'executed';
-        remediation.result = result.summary;
-        deps.store.updateRemediationLedgerOutcome(plan.operationId, 'executed');
-        deps.recordAudit?.(
-          'monitoring.remediation.outcome',
-          targetType,
-          targetLabel,
-          'succeeded',
-          result.summary,
-          {
-            ...auditBaseMetadata,
-            remediationStatus: 'executed',
-            uncertain: false,
-            patchDispatched: true,
-            detail: redactText(result.summary),
-          },
-        );
-        anyExecuted = true;
-        if (plan.resourceKind !== 'Node') {
-          executedWorkloadPlan = plan;
-          if (result.patchedGeneration !== undefined) {
-            lastPatchedGeneration = result.patchedGeneration;
-          }
-        } else {
-          executedNodePlan = plan;
-          if (remediation.action === 'k8s_cordon_node' || remediation.action === 'k8s_uncordon_node') {
-            executedNodeAction = remediation.action;
-          }
-        }
-        appendTimeline(incident, deps.now().toISOString(), {
-          stepId: remediation.stepId,
+          reconciledTargetKey,
+          readK8s,
+          writeK8s,
+        } = validated[idx]!;
+        const remainingOpIds = validated.slice(idx).map((item) => item.plan.operationId);
+        const targetType = plan.resourceKind.toLowerCase();
+        const targetLabel = plan.namespace ? `${plan.namespace}/${plan.resourceName}` : plan.resourceName;
+        const auditBaseMetadata: Record<string, unknown> = {
+          operationId: plan.operationId,
+          incidentId: incident.id,
           action: remediation.action,
-          phase: 'remediation',
-          status: 'ok',
-          title: remediation.title,
-          detail: result.summary,
-        });
-      } catch (error) {
-        const isCancelled = Boolean(
-          deps.isCancelled?.(incident.id) ||
-            deps.signal?.aborted ||
-            (error instanceof Error && error.name === 'AbortError'),
-        );
-        const wasPatchDispatched = writeK8s.supportsBeforeDispatchHook
-          ? patchDispatched
-          : beforeDispatchHookInvoked
-            ? patchDispatched
-            : enteredExecutePlanned;
+          mode: incident.mode,
+          actor: actorName,
+          clusterUid: expectedClusterUid ?? plan.clusterUid ?? null,
+          resourceKind: plan.resourceKind,
+          namespace: plan.namespace ?? null,
+          resourceName: plan.resourceName,
+          resourceUid: plan.resourceUid,
+          reconciledBudgetKey: reconciledTargetKey,
+        };
 
-        if (isCancelled) {
+        if (deps.isCancelled?.(incident.id) || deps.signal?.aborted) {
           for (const opId of validated.slice(idx + 1).map((item) => item.plan.operationId)) {
             deps.store.updateRemediationLedgerOutcome(opId, 'skipped');
           }
-          const cancelNow = deps.now().toISOString();
-          if (!wasPatchDispatched) {
-            remediation.status = 'skipped';
-            remediation.result = 'Cancelled before Kubernetes PATCH was dispatched.';
-            deps.store.updateRemediationLedgerOutcome(plan.operationId, 'skipped');
-            deps.recordAudit?.(
-              'monitoring.remediation.outcome',
+          remediation.status = 'skipped';
+          remediation.result = 'Cancelled before Kubernetes PATCH was dispatched.';
+          commitRemediationTerminalOutcome(
+            incident,
+            plan.operationId,
+            'skipped',
+            {
               targetType,
-              targetLabel,
-              'failed',
-              remediation.result,
-              {
+              targetId: targetLabel,
+              outcome: 'failed',
+              detail: remediation.result,
+              metadata: {
                 ...auditBaseMetadata,
                 remediationStatus: 'skipped',
                 uncertain: false,
                 patchDispatched: false,
                 detail: redactText(remediation.result),
               },
-            );
-            appendTimeline(incident, cancelNow, {
-              stepId: remediation.stepId,
-              action: remediation.action,
-              phase: 'remediation',
-              status: 'warning',
-              title: `${remediation.title} cancelled before dispatch`,
-              detail: remediation.result,
-            });
-            persistIncident(incident, deps);
-          } else {
-            remediation.status = 'uncertain';
-            remediation.result =
-              'Cancelled while Kubernetes PATCH was in flight; cluster state is uncertain and must be verified before retrying.';
-            deps.store.updateRemediationLedgerOutcome(plan.operationId, 'uncertain');
-            deps.recordAudit?.(
-              'monitoring.remediation.outcome',
-              targetType,
-              targetLabel,
-              'failed',
-              remediation.result,
-              {
-                ...auditBaseMetadata,
-                remediationStatus: 'uncertain',
-                uncertain: true,
-                patchDispatched: true,
-                detail: redactText(remediation.result),
-              },
-            );
-            incident.restored = false;
-            incident.lastError = remediation.result;
-            appendTimeline(incident, cancelNow, {
-              stepId: remediation.stepId,
-              action: remediation.action,
-              phase: 'remediation',
-              status: 'warning',
-              title: `${remediation.title} cancelled mid-PATCH (uncertain)`,
-              detail: remediation.result,
-            });
-            if (canTransitionIncident(incident.status, 'remediated_unverified')) {
-              transitionIncident(incident, 'remediated_unverified', cancelNow);
-            }
-            persistIncident(incident, deps);
+            },
+            deps,
+          );
+          throw new Error('Playbook run was cancelled');
+        }
+
+        const preDispatchConfig = deps.store.getMonitoringConfig();
+        // Durable intent BEFORE sending any K8s PATCH!
+        remediation.status = 'executing';
+        incident.attemptCount += 1;
+        try {
+          persistIncident(incident, deps);
+        } catch (error) {
+          for (const opId of remainingOpIds) {
+            deps.store.updateRemediationLedgerOutcome(opId, 'skipped');
           }
           throw error;
         }
 
-        const errMsg = redactText(messageOf(error));
-        if (!wasPatchDispatched && (error instanceof MonitoringConflictError || error instanceof MonitoringForbiddenError)) {
-          for (const opId of validated.slice(idx + 1).map((item) => item.plan.operationId)) {
-            deps.store.updateRemediationLedgerOutcome(opId, 'skipped');
-          }
-          const blockNow = deps.now().toISOString();
-          remediation.status = 'skipped';
-          remediation.result = errMsg;
-          incident.lastError = errMsg;
-          deps.store.updateRemediationLedgerOutcome(plan.operationId, 'skipped');
-          deps.recordAudit?.(
-            'monitoring.remediation.outcome',
-            targetType,
-            targetLabel,
-            'failed',
-            errMsg,
-            {
-              ...auditBaseMetadata,
-              remediationStatus: 'skipped',
-              uncertain: false,
-              patchDispatched: false,
-              detail: errMsg,
-            },
-          );
-          appendTimeline(incident, blockNow, {
-            stepId: remediation.stepId,
-            action: remediation.action,
-            phase: 'remediation',
-            status: 'warning',
-            title: `${remediation.title} blocked before dispatch`,
-            detail: errMsg,
-          });
-          if (canTransitionIncident(incident.status, 'failed')) {
-            transitionIncident(incident, 'failed', blockNow);
-          }
-          persistIncident(incident, deps);
-          throw error;
-        }
+        deps.recordAudit?.(
+          'monitoring.remediation.intent',
+          targetType,
+          targetLabel,
+          'allowed',
+          `Starting ${remediation.action} on ${plan.resourceKind} ${targetLabel} (operation=${plan.operationId}, mode=${incident.mode})`,
+          auditBaseMetadata,
+        );
 
-        if (error instanceof KubernetesConflictError) {
-          for (const opId of validated.slice(idx + 1).map((item) => item.plan.operationId)) {
-            deps.store.updateRemediationLedgerOutcome(opId, 'skipped');
-          }
-          const conflictNow = deps.now().toISOString();
-          remediation.status = 'stale';
-          remediation.result = errMsg;
-          incident.lastError = errMsg;
-          deps.store.updateRemediationLedgerOutcome(plan.operationId, 'failed');
-          deps.recordAudit?.(
-            'monitoring.remediation.outcome',
-            targetType,
-            targetLabel,
-            'failed',
-            errMsg,
-            {
-              ...auditBaseMetadata,
-              remediationStatus: 'stale',
-              uncertain: false,
-              patchDispatched: wasPatchDispatched,
-              detail: errMsg,
-            },
-          );
-          appendTimeline(incident, conflictNow, {
-            stepId: remediation.stepId,
-            action: remediation.action,
-            phase: 'remediation',
-            status: 'warning',
-            title: `${remediation.title} conflict`,
-            detail: errMsg,
-          });
-          if (canTransitionIncident(incident.status, 'failed')) {
-            transitionIncident(incident, 'failed', conflictNow);
-          }
-          persistIncident(incident, deps);
-          throw new MonitoringConflictError(errMsg);
-        }
+        let beforeDispatchHookInvoked = false;
+        let patchDispatched = false;
+        let enteredExecutePlanned = false;
 
-        if (isDefinitiveClientFailure(error)) {
-          remediation.status = 'failed';
-          remediation.result = errMsg;
-          incident.lastError = errMsg;
-          deps.store.updateRemediationLedgerOutcome(plan.operationId, 'failed');
-          deps.recordAudit?.(
-            'monitoring.remediation.outcome',
-            targetType,
-            targetLabel,
-            'failed',
-            errMsg,
-            {
-              ...auditBaseMetadata,
-              remediationStatus: 'failed',
-              uncertain: false,
-              patchDispatched: wasPatchDispatched,
-              detail: errMsg,
-            },
+        const beforeDispatch = () => {
+          beforeDispatchHookInvoked = true;
+          assertDispatchAuthorized(plan, remediation, incident, deps, expectedClusterUid);
+          patchDispatched = true;
+        };
+
+        try {
+          assertDispatchAuthorized(plan, remediation, incident, deps, expectedClusterUid);
+          enteredExecutePlanned = true;
+          const result = await executePlannedRemediation(
+            remediation,
+            plan,
+            liveResourceVersion,
+            writeK8s,
+            incident,
+            preDispatchConfig,
+            actorName,
+            expectedClusterUid,
+            deps.signal,
+            beforeDispatch,
           );
-          anyFailed = true;
+
+          const actualPatchDispatched = writeK8s.supportsBeforeDispatchHook === true ? patchDispatched : true;
+          const ledgerOutcome: RemediationLedgerEntry['outcome'] = actualPatchDispatched ? 'executed' : 'skipped';
+
+          remediation.status = 'executed';
+          remediation.result = result.summary;
           appendTimeline(incident, deps.now().toISOString(), {
             stepId: remediation.stepId,
             action: remediation.action,
             phase: 'remediation',
-            status: 'error',
+            status: 'ok',
             title: remediation.title,
-            detail: errMsg,
+            detail: result.summary,
           });
-        } else {
-          // Ambiguous outcome (network drop, timeout, or HTTP 5xx): server MAY have applied the PATCH!
-          remediation.status = 'uncertain';
-          deps.store.updateRemediationLedgerOutcome(plan.operationId, 'uncertain');
-          anyUncertain = true;
-
-          let reconcileNote = 'Live reconciliation check could not confirm whether the cluster applied the patch.';
-          try {
-            if (plan.resourceKind === 'Node') {
-              const liveNode = await readK8s.inspectNode(plan.resourceName, deps.signal);
-              if (liveNode.lastOperationId === plan.operationId) {
-                reconcileNote = `Live reconciliation confirmed operation ${plan.operationId} IS present on Node ${plan.resourceName}.`;
-              } else {
-                reconcileNote = `Live reconciliation did not find operation ${plan.operationId} on Node ${plan.resourceName}; verify cluster state manually before retrying.`;
-              }
-            } else if (plan.namespace) {
-              const liveWl = await readK8s.inspectWorkload(
-                plan.namespace,
-                plan.resourceName,
-                plan.resourceKind,
-                deps.signal,
-              );
-              if (liveWl.lastOperationId === plan.operationId) {
-                reconcileNote = `Live reconciliation confirmed operation ${plan.operationId} IS present on ${plan.resourceKind} ${plan.namespace}/${plan.resourceName}.`;
-              } else {
-                reconcileNote = `Live reconciliation did not find operation ${plan.operationId} on ${plan.resourceKind} ${plan.namespace}/${plan.resourceName}; verify cluster state manually before retrying.`;
-              }
+          commitRemediationTerminalOutcome(
+            incident,
+            plan.operationId,
+            ledgerOutcome,
+            {
+              targetType,
+              targetId: targetLabel,
+              outcome: 'succeeded',
+              detail: result.summary,
+              metadata: {
+                ...auditBaseMetadata,
+                remediationStatus: 'executed',
+                uncertain: false,
+                patchDispatched: actualPatchDispatched,
+                detail: redactText(result.summary),
+              },
+            },
+            deps,
+          );
+          anyExecuted = true;
+          if (plan.resourceKind !== 'Node') {
+            executedWorkloadPlan = plan;
+            if (result.patchedGeneration !== undefined) {
+              lastPatchedGeneration = result.patchedGeneration;
             }
-          } catch {
-            // Reconciliation read failed as well; keep conservative note.
+          } else {
+            executedNodePlan = plan;
+            if (remediation.action === 'k8s_cordon_node' || remediation.action === 'k8s_uncordon_node') {
+              executedNodeAction = remediation.action;
+            }
+          }
+        } catch (error) {
+          const isCancelled = Boolean(
+            deps.isCancelled?.(incident.id) ||
+              deps.signal?.aborted ||
+              (error instanceof Error && error.name === 'AbortError'),
+          );
+          const confirmedPrePatch =
+            !enteredExecutePlanned ||
+            (writeK8s.supportsBeforeDispatchHook === true && !patchDispatched) ||
+            (beforeDispatchHookInvoked && !patchDispatched);
+
+          if (isCancelled) {
+            for (const opId of validated.slice(idx + 1).map((item) => item.plan.operationId)) {
+              deps.store.updateRemediationLedgerOutcome(opId, 'skipped');
+            }
+            const cancelNow = deps.now().toISOString();
+            if (confirmedPrePatch) {
+              remediation.status = 'skipped';
+              remediation.result = 'Cancelled before Kubernetes PATCH was dispatched.';
+              appendTimeline(incident, cancelNow, {
+                stepId: remediation.stepId,
+                action: remediation.action,
+                phase: 'remediation',
+                status: 'warning',
+                title: `${remediation.title} cancelled before dispatch`,
+                detail: remediation.result,
+              });
+              commitRemediationTerminalOutcome(
+                incident,
+                plan.operationId,
+                'skipped',
+                {
+                  targetType,
+                  targetId: targetLabel,
+                  outcome: 'failed',
+                  detail: remediation.result,
+                  metadata: {
+                    ...auditBaseMetadata,
+                    remediationStatus: 'skipped',
+                    uncertain: false,
+                    patchDispatched: false,
+                    detail: redactText(remediation.result),
+                  },
+                },
+                deps,
+              );
+            } else {
+              remediation.status = 'uncertain';
+              remediation.result =
+                'Cancelled while Kubernetes PATCH was in flight; cluster state is uncertain and must be verified before retrying.';
+              incident.restored = false;
+              incident.lastError = remediation.result;
+              appendTimeline(incident, cancelNow, {
+                stepId: remediation.stepId,
+                action: remediation.action,
+                phase: 'remediation',
+                status: 'warning',
+                title: `${remediation.title} cancelled mid-PATCH (uncertain)`,
+                detail: remediation.result,
+              });
+              if (canTransitionIncident(incident.status, 'remediated_unverified')) {
+                transitionIncident(incident, 'remediated_unverified', cancelNow);
+              }
+              commitRemediationTerminalOutcome(
+                incident,
+                plan.operationId,
+                'uncertain',
+                {
+                  targetType,
+                  targetId: targetLabel,
+                  outcome: 'failed',
+                  detail: remediation.result,
+                  metadata: {
+                    ...auditBaseMetadata,
+                    remediationStatus: 'uncertain',
+                    uncertain: true,
+                    patchDispatched: true,
+                    detail: redactText(remediation.result),
+                  },
+                },
+                deps,
+              );
+            }
+            throw error;
           }
 
-          const uncertainDetail = `Ambiguous PATCH outcome (${errMsg}). ${reconcileNote}`;
-          remediation.result = uncertainDetail;
-          incident.lastError = uncertainDetail;
-          deps.recordAudit?.(
-            'monitoring.remediation.outcome',
-            targetType,
-            targetLabel,
-            'failed',
-            uncertainDetail,
-            {
-              ...auditBaseMetadata,
-              remediationStatus: 'uncertain',
-              uncertain: true,
-              patchDispatched: wasPatchDispatched,
-              detail: redactText(uncertainDetail),
-            },
-          );
-          appendTimeline(incident, deps.now().toISOString(), {
-            stepId: remediation.stepId,
-            action: remediation.action,
-            phase: 'remediation',
-            status: 'warning',
-            title: `${remediation.title} outcome uncertain`,
-            detail: uncertainDetail,
-          });
+          const errMsg = redactText(messageOf(error));
+          if (confirmedPrePatch && (error instanceof MonitoringConflictError || error instanceof MonitoringForbiddenError)) {
+            for (const opId of validated.slice(idx + 1).map((item) => item.plan.operationId)) {
+              deps.store.updateRemediationLedgerOutcome(opId, 'skipped');
+            }
+            const blockNow = deps.now().toISOString();
+            remediation.status = 'skipped';
+            remediation.result = errMsg;
+            incident.lastError = errMsg;
+            appendTimeline(incident, blockNow, {
+              stepId: remediation.stepId,
+              action: remediation.action,
+              phase: 'remediation',
+              status: 'warning',
+              title: `${remediation.title} blocked before dispatch`,
+              detail: errMsg,
+            });
+            if (canTransitionIncident(incident.status, 'failed')) {
+              transitionIncident(incident, 'failed', blockNow);
+            }
+            commitRemediationTerminalOutcome(
+              incident,
+              plan.operationId,
+              'skipped',
+              {
+                targetType,
+                targetId: targetLabel,
+                outcome: 'failed',
+                detail: errMsg,
+                metadata: {
+                  ...auditBaseMetadata,
+                  remediationStatus: 'skipped',
+                  uncertain: false,
+                  patchDispatched: false,
+                  detail: errMsg,
+                },
+              },
+              deps,
+            );
+            throw error;
+          }
+
+          if (error instanceof KubernetesConflictError) {
+            for (const opId of validated.slice(idx + 1).map((item) => item.plan.operationId)) {
+              deps.store.updateRemediationLedgerOutcome(opId, 'skipped');
+            }
+            const conflictNow = deps.now().toISOString();
+            const ledgerOutcome: RemediationLedgerEntry['outcome'] = confirmedPrePatch ? 'skipped' : 'failed';
+            remediation.status = 'stale';
+            remediation.result = errMsg;
+            incident.lastError = errMsg;
+            appendTimeline(incident, conflictNow, {
+              stepId: remediation.stepId,
+              action: remediation.action,
+              phase: 'remediation',
+              status: 'warning',
+              title: `${remediation.title} conflict`,
+              detail: errMsg,
+            });
+            if (canTransitionIncident(incident.status, 'failed')) {
+              transitionIncident(incident, 'failed', conflictNow);
+            }
+            commitRemediationTerminalOutcome(
+              incident,
+              plan.operationId,
+              ledgerOutcome,
+              {
+                targetType,
+                targetId: targetLabel,
+                outcome: 'failed',
+                detail: errMsg,
+                metadata: {
+                  ...auditBaseMetadata,
+                  remediationStatus: 'stale',
+                  uncertain: false,
+                  patchDispatched: !confirmedPrePatch,
+                  detail: errMsg,
+                },
+              },
+              deps,
+            );
+            throw new MonitoringConflictError(errMsg);
+          }
+
+          if (confirmedPrePatch || isDefinitiveClientFailure(error)) {
+            const ledgerOutcome: RemediationLedgerEntry['outcome'] = confirmedPrePatch ? 'skipped' : 'failed';
+            remediation.status = 'failed';
+            remediation.result = errMsg;
+            incident.lastError = errMsg;
+            anyFailed = true;
+            appendTimeline(incident, deps.now().toISOString(), {
+              stepId: remediation.stepId,
+              action: remediation.action,
+              phase: 'remediation',
+              status: 'error',
+              title: remediation.title,
+              detail: errMsg,
+            });
+            commitRemediationTerminalOutcome(
+              incident,
+              plan.operationId,
+              ledgerOutcome,
+              {
+                targetType,
+                targetId: targetLabel,
+                outcome: 'failed',
+                detail: errMsg,
+                metadata: {
+                  ...auditBaseMetadata,
+                  remediationStatus: 'failed',
+                  uncertain: false,
+                  patchDispatched: !confirmedPrePatch,
+                  detail: errMsg,
+                },
+              },
+              deps,
+            );
+          } else {
+            // Ambiguous post-PATCH outcome (network drop, timeout, or HTTP 5xx): server MAY have applied the PATCH!
+            remediation.status = 'uncertain';
+            anyUncertain = true;
+
+            let reconcileNote = 'Live reconciliation check could not confirm whether the cluster applied the patch.';
+            try {
+              if (plan.resourceKind === 'Node') {
+                const liveNode = await readK8s.inspectNode(plan.resourceName, deps.signal);
+                if (liveNode.lastOperationId === plan.operationId) {
+                  reconcileNote = `Live reconciliation confirmed operation ${plan.operationId} IS present on Node ${plan.resourceName}.`;
+                } else {
+                  reconcileNote = `Live reconciliation did not find operation ${plan.operationId} on Node ${plan.resourceName}; verify cluster state manually before retrying.`;
+                }
+              } else if (plan.namespace) {
+                const liveWl = await readK8s.inspectWorkload(
+                  plan.namespace,
+                  plan.resourceName,
+                  plan.resourceKind,
+                  deps.signal,
+                );
+                if (liveWl.lastOperationId === plan.operationId) {
+                  reconcileNote = `Live reconciliation confirmed operation ${plan.operationId} IS present on ${plan.resourceKind} ${plan.namespace}/${plan.resourceName}.`;
+                } else {
+                  reconcileNote = `Live reconciliation did not find operation ${plan.operationId} on ${plan.resourceKind} ${plan.namespace}/${plan.resourceName}; verify cluster state manually before retrying.`;
+                }
+              }
+            } catch {
+              // Reconciliation read failed as well; keep conservative note.
+            }
+
+            const uncertainDetail = `Ambiguous PATCH outcome (${errMsg}). ${reconcileNote}`;
+            remediation.result = uncertainDetail;
+            incident.lastError = uncertainDetail;
+            appendTimeline(incident, deps.now().toISOString(), {
+              stepId: remediation.stepId,
+              action: remediation.action,
+              phase: 'remediation',
+              status: 'warning',
+              title: `${remediation.title} outcome uncertain`,
+              detail: uncertainDetail,
+            });
+            commitRemediationTerminalOutcome(
+              incident,
+              plan.operationId,
+              'uncertain',
+              {
+                targetType,
+                targetId: targetLabel,
+                outcome: 'failed',
+                detail: uncertainDetail,
+                metadata: {
+                  ...auditBaseMetadata,
+                  remediationStatus: 'uncertain',
+                  uncertain: true,
+                  patchDispatched: true,
+                  detail: redactText(uncertainDetail),
+                },
+              },
+              deps,
+            );
+          }
         }
       }
-      persistIncident(incident, deps);
-    }
+    });
   }
 
   let verifiedUnhealthy = false;

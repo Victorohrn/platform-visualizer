@@ -46,11 +46,39 @@ export interface ReserveRemediationBudgetOptions {
   maxAttemptsPerEntity: number;
   maxMutationsPerHour: number;
   maxRows?: number;
+  claimTarget?: {
+    incidentId: string;
+    reconciledBudgetKey: string;
+  };
 }
 
 export type ReserveRemediationBudgetResult =
   | { ok: true }
-  | { ok: false; reason: 'entity_limit' | 'global_limit'; count: number; limit: number };
+  | { ok: false; reason: 'entity_limit' | 'global_limit'; count: number; limit: number }
+  | {
+      ok: false;
+      reason: 'active_incident_conflict';
+      conflictingIncidentId: string;
+      conflictingStatus: string;
+    };
+
+export interface CommitRemediationOutcomeItem {
+  operationId: string;
+  ledgerOutcome: RemediationLedgerEntry['outcome'];
+  auditEvent?: AuditEvent;
+  onlyIfLedgerExecuting?: boolean;
+}
+
+export interface CommitRemediationOutcomeParams extends CommitRemediationOutcomeItem {
+  incident: Incident;
+  expectedVersion: number;
+  additionalOutcomes?: readonly CommitRemediationOutcomeItem[];
+}
+
+export interface CommitRemediationOutcomeResult {
+  incident: Incident;
+  auditRecorded: boolean;
+}
 
 const failureStreakEntriesSchema = z.record(z.string(), failureStreakEntrySchema);
 const failureStreaksStorageSchema = z.record(
@@ -789,6 +817,47 @@ export class Store {
     }
   }
 
+  private insertAuditLogInTransaction(validated: AuditEvent, maxRows = MAX_AUDIT_LOG_ROWS): AuditEvent {
+    const latestRow = this.db
+      .prepare('SELECT entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1')
+      .get() as Row | undefined;
+    const prevHash =
+      latestRow && typeof latestRow.entry_hash === 'string' && latestRow.entry_hash.length > 0
+        ? latestRow.entry_hash
+        : 'genesis';
+    const entryHash = computeAuditEntryHash(prevHash, validated);
+
+    this.db
+      .prepare(
+        'INSERT INTO audit_log (id, timestamp, actor, role, action, target_type, target_id, outcome, detail, metadata, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(
+        validated.id,
+        validated.timestamp,
+        validated.actor,
+        validated.role,
+        validated.action,
+        validated.targetType,
+        validated.targetId,
+        validated.outcome,
+        validated.detail,
+        validated.metadata !== undefined ? JSON.stringify(validated.metadata) : null,
+        prevHash,
+        entryHash,
+      );
+    if (maxRows >= 0) {
+      const countRow = this.db.prepare('SELECT COUNT(*) AS count FROM audit_log').get() as Row | undefined;
+      if (Number(countRow?.count ?? 0) > maxRows) {
+        this.db
+          .prepare(
+            'DELETE FROM audit_log WHERE seq IN (SELECT seq FROM audit_log ORDER BY seq DESC LIMIT -1 OFFSET ?)',
+          )
+          .run(maxRows);
+      }
+    }
+    return { ...validated, prevHash, entryHash };
+  }
+
   appendAuditEvent(
     event: AuditEvent,
     maxRows = MAX_AUDIT_LOG_ROWS,
@@ -901,45 +970,8 @@ export class Store {
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const latestRow = this.db
-        .prepare('SELECT entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1')
-        .get() as Row | undefined;
-      const prevHash =
-        latestRow && typeof latestRow.entry_hash === 'string' && latestRow.entry_hash.length > 0
-          ? latestRow.entry_hash
-          : 'genesis';
-      const entryHash = computeAuditEntryHash(prevHash, validated);
-
-      this.db
-        .prepare(
-          'INSERT INTO audit_log (id, timestamp, actor, role, action, target_type, target_id, outcome, detail, metadata, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        )
-        .run(
-          validated.id,
-          validated.timestamp,
-          validated.actor,
-          validated.role,
-          validated.action,
-          validated.targetType,
-          validated.targetId,
-          validated.outcome,
-          validated.detail,
-          validated.metadata !== undefined ? JSON.stringify(validated.metadata) : null,
-          prevHash,
-          entryHash,
-        );
-      if (maxRows >= 0) {
-        const countRow = this.db.prepare('SELECT COUNT(*) AS count FROM audit_log').get() as Row | undefined;
-        if (Number(countRow?.count ?? 0) > maxRows) {
-          this.db
-            .prepare(
-              'DELETE FROM audit_log WHERE seq IN (SELECT seq FROM audit_log ORDER BY seq DESC LIMIT -1 OFFSET ?)',
-            )
-            .run(maxRows);
-        }
-      }
+      emittedEvent = this.insertAuditLogInTransaction(validated, maxRows);
       this.db.exec('COMMIT');
-      emittedEvent = { ...validated, prevHash, entryHash };
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
@@ -1091,6 +1123,27 @@ export class Store {
     const maxRows = options.maxRows ?? MAX_REMEDIATION_LEDGER_ROWS;
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      if (options.claimTarget) {
+        const conflictRow = this.db
+          .prepare(
+            "SELECT id, status FROM incidents WHERE id != ? AND status IN ('open', 'investigating', 'awaiting_approval', 'remediating', 'verifying', 'remediated_unverified', 'investigated') AND (reconciled_budget_key = ? OR canonical_target_key = ?) LIMIT 1",
+          )
+          .get(
+            options.claimTarget.incidentId,
+            options.claimTarget.reconciledBudgetKey,
+            options.claimTarget.reconciledBudgetKey,
+          ) as Row | undefined;
+        if (conflictRow) {
+          this.db.exec('ROLLBACK');
+          return {
+            ok: false,
+            reason: 'active_incident_conflict',
+            conflictingIncidentId: String(conflictRow.id),
+            conflictingStatus: String(conflictRow.status),
+          };
+        }
+      }
+
       const entityRow = this.db
         .prepare(
           "SELECT COUNT(*) AS count FROM remediation_ledger WHERE timestamp >= ? AND canonical_target_key = ? AND outcome IN ('executing', 'executed', 'failed', 'uncertain')",
@@ -1121,6 +1174,18 @@ export class Store {
           count: globalCount,
           limit: options.maxMutationsPerHour,
         };
+      }
+
+      if (options.claimTarget) {
+        this.db
+          .prepare(
+            "UPDATE incidents SET reconciled_budget_key = ?, incident = json_set(incident, '$.reconciledBudgetKey', ?) WHERE id = ?",
+          )
+          .run(
+            options.claimTarget.reconciledBudgetKey,
+            options.claimTarget.reconciledBudgetKey,
+            options.claimTarget.incidentId,
+          );
       }
 
       this.db
@@ -1159,6 +1224,180 @@ export class Store {
       }
       throw error;
     }
+  }
+
+  commitRemediationOutcome(params: CommitRemediationOutcomeParams): CommitRemediationOutcomeResult {
+    const parsedIncident = incidentSchema.parse(params.incident);
+    const nextVersion = params.expectedVersion + 1;
+    const updatedIncident: Incident = { ...parsedIncident, version: nextVersion };
+
+    const items = [
+      {
+        operationId: params.operationId,
+        ledgerOutcome: remediationLedgerEntrySchema.shape.outcome.parse(params.ledgerOutcome),
+        auditEvent: params.auditEvent ? auditEventSchema.parse(params.auditEvent) : undefined,
+        onlyIfLedgerExecuting: params.onlyIfLedgerExecuting ?? false,
+      },
+      ...(params.additionalOutcomes ?? []).map((item) => ({
+        operationId: item.operationId,
+        ledgerOutcome: remediationLedgerEntrySchema.shape.outcome.parse(item.ledgerOutcome),
+        auditEvent: item.auditEvent ? auditEventSchema.parse(item.auditEvent) : undefined,
+        onlyIfLedgerExecuting: item.onlyIfLedgerExecuting ?? false,
+      })),
+    ];
+
+    const emittedEvents: AuditEvent[] = [];
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = this.db
+        .prepare(
+          'UPDATE incidents SET entity_id = ?, canonical_target_key = ?, reconciled_budget_key = ?, status = ?, opened_at = ?, updated_at = ?, version = ?, has_protected_remediation = ?, incident = ? WHERE id = ? AND version = ?',
+        )
+        .run(
+          updatedIncident.entityId,
+          updatedIncident.canonicalTargetKey ?? null,
+          updatedIncident.reconciledBudgetKey ?? null,
+          updatedIncident.status,
+          updatedIncident.openedAt,
+          updatedIncident.updatedAt,
+          nextVersion,
+          hasProtectedRemediation(updatedIncident),
+          JSON.stringify(updatedIncident),
+          updatedIncident.id,
+          params.expectedVersion,
+        );
+      if (Number(result.changes) === 0) {
+        throw new IncidentConflictError(
+          `Incident ${updatedIncident.id} was modified concurrently (expected version ${params.expectedVersion}).`,
+        );
+      }
+
+      const checkOutcomeAudit = this.db.prepare(
+        "SELECT 1 FROM audit_log WHERE action = 'monitoring.remediation.outcome' AND json_extract(metadata, '$.operationId') = ? LIMIT 1",
+      );
+
+      for (const item of items) {
+        if (item.operationId) {
+          if (item.onlyIfLedgerExecuting) {
+            this.db
+              .prepare("UPDATE remediation_ledger SET outcome = ? WHERE operation_id = ? AND outcome = 'executing'")
+              .run(item.ledgerOutcome, item.operationId);
+          } else {
+            this.db
+              .prepare('UPDATE remediation_ledger SET outcome = ? WHERE operation_id = ?')
+              .run(item.ledgerOutcome, item.operationId);
+          }
+        }
+
+        if (item.auditEvent) {
+          const rawMetaOpId = item.auditEvent.metadata?.operationId;
+          const auditOpId =
+            typeof rawMetaOpId === 'string' && rawMetaOpId.length > 0
+              ? rawMetaOpId
+              : item.operationId;
+          const alreadyLogged = auditOpId.length > 0 ? checkOutcomeAudit.get(auditOpId) : undefined;
+          if (!alreadyLogged) {
+            const inserted = this.insertAuditLogInTransaction(item.auditEvent, MAX_AUDIT_LOG_ROWS);
+            emittedEvents.push(inserted);
+          }
+        }
+      }
+
+      this.pruneTerminalIncidents();
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Already rolled back.
+      }
+      throw error;
+    }
+
+    for (const event of emittedEvents) {
+      this.emitAuditStdout(event);
+    }
+
+    return {
+      incident: updatedIncident,
+      auditRecorded: emittedEvents.length > 0,
+    };
+  }
+
+  getRemediationLedgerOutcome(operationId: string): RemediationLedgerEntry['outcome'] | undefined {
+    const row = this.db
+      .prepare('SELECT outcome FROM remediation_ledger WHERE operation_id = ? ORDER BY seq DESC LIMIT 1')
+      .get(operationId) as Row | undefined;
+    if (!row) return undefined;
+    const parsed = remediationLedgerEntrySchema.shape.outcome.safeParse(String(row.outcome));
+    return parsed.success ? parsed.data : undefined;
+  }
+
+  reconcileOrphanedExecutingLedgerEntries(auditFactory: (row: RemediationLedgerEntry) => AuditEvent): number {
+    const emittedEvents: AuditEvent[] = [];
+    let updatedCount = 0;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const rows = this.db
+        .prepare(
+          "SELECT id, timestamp, canonical_target_key, entity_id, incident_id, operation_id, action, outcome FROM remediation_ledger WHERE outcome = 'executing' ORDER BY seq ASC",
+        )
+        .all() as Row[];
+
+      if (rows.length > 0) {
+        const updateRow = this.db.prepare(
+          "UPDATE remediation_ledger SET outcome = 'uncertain' WHERE id = ? AND outcome = 'executing'",
+        );
+        const checkOutcomeAudit = this.db.prepare(
+          "SELECT 1 FROM audit_log WHERE action = 'monitoring.remediation.outcome' AND json_extract(metadata, '$.operationId') = ? LIMIT 1",
+        );
+
+        for (const row of rows) {
+          const parsed = remediationLedgerEntrySchema.safeParse({
+            id: String(row.id),
+            timestamp: String(row.timestamp),
+            canonicalTargetKey: String(row.canonical_target_key),
+            entityId: String(row.entity_id),
+            incidentId: String(row.incident_id),
+            operationId: String(row.operation_id),
+            action: String(row.action),
+            outcome: String(row.outcome),
+          });
+          const res = updateRow.run(String(row.id));
+          updatedCount += Number(res.changes);
+          if (!parsed.success) continue;
+
+          const auditEvent = auditEventSchema.parse(auditFactory(parsed.data));
+          const rawMetaOpId = auditEvent.metadata?.operationId;
+          const auditOpId =
+            typeof rawMetaOpId === 'string' && rawMetaOpId.length > 0
+              ? rawMetaOpId
+              : parsed.data.operationId;
+          const alreadyLogged = auditOpId.length > 0 ? checkOutcomeAudit.get(auditOpId) : undefined;
+          if (!alreadyLogged) {
+            const inserted = this.insertAuditLogInTransaction(auditEvent, MAX_AUDIT_LOG_ROWS);
+            emittedEvents.push(inserted);
+          }
+        }
+      }
+
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Already rolled back.
+      }
+      throw error;
+    }
+
+    for (const event of emittedEvents) {
+      this.emitAuditStdout(event);
+    }
+
+    return updatedCount;
   }
 
   markExecutingLedgerEntriesUncertain(): number {

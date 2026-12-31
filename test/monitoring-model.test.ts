@@ -1408,3 +1408,202 @@ test('io.request enforces maxBytes limit on incoming responses', async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('Round 6 / Astra P0-1 & P1-4: atomic UID claim in reserveRemediationBudget, atomic commitRemediationOutcome with idempotent audit & rollback, and orphaned ledger reconciliation', () => {
+  // 1. Atomic cross-alias active-incident UID claim in reserveRemediationBudget
+  const incA = makeIncident({
+    id: 'inc-claim-a',
+    entityId: 'connA:dep-1',
+    canonicalTargetKey: 'k8s:api:https://alias-a:prod:Deployment:api',
+    status: 'remediating',
+    version: 1,
+  });
+  const incB = makeIncident({
+    id: 'inc-claim-b',
+    entityId: 'connB:dep-1',
+    canonicalTargetKey: 'k8s:api:https://alias-b:prod:Deployment:api',
+    status: 'awaiting_approval',
+    version: 1,
+  });
+  store.createIncident(incA);
+  store.createIncident(incB);
+
+  const claimKey = 'k8s:uid-1:deployment:dep-1';
+  const rA = store.reserveRemediationBudget(
+    {
+      id: 'led-claim-a',
+      timestamp: '2026-12-30T18:00:00.000Z',
+      canonicalTargetKey: claimKey,
+      entityId: incA.entityId,
+      incidentId: incA.id,
+      operationId: 'op-claim-a',
+      action: 'k8s_rollback_deployment',
+      outcome: 'executing',
+    },
+    {
+      sinceIso: '2026-12-30T17:00:00.000Z',
+      maxAttemptsPerEntity: 5,
+      maxMutationsPerHour: 20,
+      claimTarget: { incidentId: incA.id, reconciledBudgetKey: claimKey },
+    },
+  );
+  assert.deepEqual(rA, { ok: true });
+  assert.equal(store.getIncident(incA.id)?.reconciledBudgetKey, claimKey);
+  assert.equal(store.getRemediationLedgerOutcome('op-claim-a'), 'executing');
+
+  // Move incA to remediated_unverified via commitRemediationOutcome (atomic incident + ledger + chained audit)
+  const commitA = store.commitRemediationOutcome({
+    incident: {
+      ...store.getIncident(incA.id)!,
+      status: 'remediated_unverified',
+      updatedAt: '2026-12-30T18:01:00.000Z',
+    },
+    expectedVersion: 1,
+    operationId: 'op-claim-a',
+    ledgerOutcome: 'executed',
+    auditEvent: {
+      id: 'aud-op-claim-a-1',
+      timestamp: '2026-12-30T18:01:00.000Z',
+      actor: 'alice',
+      role: 'approver',
+      action: 'monitoring.remediation.outcome',
+      targetType: 'deployment',
+      targetId: 'prod/api',
+      outcome: 'succeeded',
+      detail: 'Rolled back api',
+      metadata: { operationId: 'op-claim-a', incidentId: incA.id, remediationStatus: 'executed' },
+    },
+  });
+  assert.equal(commitA.incident.version, 2);
+  assert.equal(commitA.incident.status, 'remediated_unverified');
+  assert.equal(commitA.auditRecorded, true);
+  assert.equal(store.getRemediationLedgerOutcome('op-claim-a'), 'executed');
+  assert.equal(store.verifyAuditLogChain().valid, true);
+
+  // Idempotency: committing another outcome audit for the same operationId does NOT write a duplicate audit row
+  const commitADup = store.commitRemediationOutcome({
+    incident: {
+      ...commitA.incident,
+      updatedAt: '2026-12-30T18:01:05.000Z',
+    },
+    expectedVersion: 2,
+    operationId: 'op-claim-a',
+    ledgerOutcome: 'executed',
+    auditEvent: {
+      id: 'aud-op-claim-a-dup',
+      timestamp: '2026-12-30T18:01:05.000Z',
+      actor: 'alice',
+      role: 'approver',
+      action: 'monitoring.remediation.outcome',
+      targetType: 'deployment',
+      targetId: 'prod/api',
+      outcome: 'failed',
+      detail: 'Duplicate outcome should be suppressed',
+      metadata: { operationId: 'op-claim-a', incidentId: incA.id, remediationStatus: 'uncertain' },
+    },
+  });
+  assert.equal(commitADup.auditRecorded, false);
+  const opAAudits = store
+    .listAuditEvents(50)
+    .filter((e) => e.action === 'monitoring.remediation.outcome' && e.metadata?.operationId === 'op-claim-a');
+  assert.equal(opAAudits.length, 1, 'terminal outcome audit must be idempotent per operationId');
+  assert.equal(opAAudits[0]?.id, 'aud-op-claim-a-1');
+
+  // Connector B attempting to claim the same live UID while incA is active (remediated_unverified) -> blocked atomically!
+  const rB = store.reserveRemediationBudget(
+    {
+      id: 'led-claim-b',
+      timestamp: '2026-12-30T18:02:00.000Z',
+      canonicalTargetKey: claimKey,
+      entityId: incB.entityId,
+      incidentId: incB.id,
+      operationId: 'op-claim-b',
+      action: 'k8s_rollback_deployment',
+      outcome: 'executing',
+    },
+    {
+      sinceIso: '2026-12-30T17:00:00.000Z',
+      maxAttemptsPerEntity: 5,
+      maxMutationsPerHour: 20,
+      claimTarget: { incidentId: incB.id, reconciledBudgetKey: claimKey },
+    },
+  );
+  assert.deepEqual(rB, {
+    ok: false,
+    reason: 'active_incident_conflict',
+    conflictingIncidentId: incA.id,
+    conflictingStatus: 'remediated_unverified',
+  });
+  assert.equal(store.getRemediationLedgerOutcome('op-claim-b'), undefined, 'conflict must not insert a ledger row');
+  assert.equal(store.getIncident(incB.id)?.reconciledBudgetKey, undefined, 'conflict must not mutate incB claim');
+
+  // 2. Atomic rollback on IncidentConflictError: stale expectedVersion rolls back incident, ledger, AND audit!
+  const incC = makeIncident({
+    id: 'inc-atomic-rollback',
+    entityId: 'connA:dep-c',
+    status: 'remediating',
+    version: 3,
+  });
+  store.createIncident(incC);
+  store.recordRemediationAttempt({
+    id: 'led-rollback-c',
+    timestamp: '2026-12-30T18:03:00.000Z',
+    canonicalTargetKey: 'k8s:uid-1:deployment:dep-c',
+    entityId: incC.entityId,
+    incidentId: incC.id,
+    operationId: 'op-rollback-c',
+    action: 'k8s_restart_workload',
+    outcome: 'executing',
+  });
+
+  assert.throws(
+    () =>
+      store.commitRemediationOutcome({
+        incident: { ...incC, status: 'failed' },
+        expectedVersion: 1, // stale (DB has version 3)
+        operationId: 'op-rollback-c',
+        ledgerOutcome: 'failed',
+        auditEvent: {
+          id: 'aud-rollback-c',
+          timestamp: '2026-12-30T18:03:05.000Z',
+          actor: 'alice',
+          role: 'admin',
+          action: 'monitoring.remediation.outcome',
+          targetType: 'deployment',
+          targetId: 'prod/c',
+          outcome: 'failed',
+          detail: 'Should roll back',
+          metadata: { operationId: 'op-rollback-c', incidentId: incC.id },
+        },
+      }),
+    IncidentConflictError,
+  );
+  assert.equal(store.getIncident(incC.id)?.status, 'remediating', 'stale commit must roll back incident');
+  assert.equal(store.getRemediationLedgerOutcome('op-rollback-c'), 'executing', 'stale commit must roll back ledger');
+  assert.equal(
+    store.listAuditEvents(50).some((e) => e.metadata?.operationId === 'op-rollback-c'),
+    false,
+    'stale commit must roll back audit_log insert',
+  );
+
+  // 3. reconcileOrphanedExecutingLedgerEntries updates remaining 'executing' rows to 'uncertain' and writes idempotent chained audits
+  const reconciled = store.reconcileOrphanedExecutingLedgerEntries((row) => ({
+    id: `aud-orphan-${row.operationId}`,
+    timestamp: '2026-12-30T18:05:00.000Z',
+    actor: 'system-monitor',
+    role: 'admin',
+    action: 'monitoring.remediation.outcome',
+    targetType: 'remediation',
+    targetId: row.canonicalTargetKey,
+    outcome: 'failed',
+    detail: `Orphaned ${row.operationId}`,
+    metadata: { operationId: row.operationId, incidentId: row.incidentId, remediationStatus: 'uncertain' },
+  }));
+  assert.equal(reconciled, 1);
+  assert.equal(store.getRemediationLedgerOutcome('op-rollback-c'), 'uncertain');
+  const orphanAudits = store
+    .listAuditEvents(50)
+    .filter((e) => e.action === 'monitoring.remediation.outcome' && e.metadata?.operationId === 'op-rollback-c');
+  assert.equal(orphanAudits.length, 1);
+  assert.equal(store.verifyAuditLogChain().valid, true);
+});
