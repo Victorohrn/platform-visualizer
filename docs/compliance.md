@@ -37,27 +37,33 @@ Platform Visualizer provides technical security controls aligned with major ente
 | Connector credentials & AI keys | SQLite (`connectors.config`, `advisor_config`) | No (service credentials) | AES-256-GCM encrypted at rest (or `env:PV_*` only); never returned by API; dropped if connector endpoint changes |
 | Push API tokens | SQLite (`connectors.config`) | No | Salted `scrypt` hash (or `env:PV_*`) |
 | Topology snapshots & connector diagnostics | SQLite (`connectors.snapshot`, `connectors.last_error`, `connectors.warnings`) | Possibly (workstation/host names, user labels) | Overwritten on each sync; scrubbed via `POST /api/admin/erasure` |
-| IAM access snapshots | SQLite (`connectors.snapshot`) | Yes (employee/guest display names, corporate email addresses) | Restricted to `auditor`/`operator`/`approver`/`admin`; IAM names/IDs pseudonymized via keyed HMAC-SHA256 before AI egress; scrubbed via `POST /api/admin/erasure` |
+| IAM access snapshots | SQLite (`connectors.snapshot`) | Yes (employee/guest display names, corporate email addresses, identity IDs) | Restricted to `auditor`/`operator`/`approver`/`admin`; IAM names/IDs pseudonymized via HKDF-derived HMAC-SHA256 before AI egress; `POST /api/admin/erasure` rekeys matching identity IDs across `identities`/`memberOf`/`grants` to opaque `erased:<hash>` IDs and removes matched `email` fields |
 | Incidents, entity changes & states | SQLite (`incidents`, `entity_changes`, `entity_states`) | Minimal (operator usernames; pod logs off by default) | Centralized secret redaction; TTL pruning (`INCIDENT_RETENTION_DAYS`, default 365; `ENTITY_CHANGE_RETENTION_DAYS`, default 90); prose/names scrubbed via `POST /api/admin/erasure` (active incidents and SoD attribution fields `triggeredBy`/`approvedBy`/`resolvedBy`/`playbookUpdatedBy`/`configUpdatedBy` are retained to preserve change-control accountability under GDPR Art. 17(3)(b)/(e)) |
 | Playbooks & monitoring configuration | SQLite (`playbooks`, `monitoring_config`) | Minimal (`updatedBy` operator identifier) | Retained as SoD accountability metadata (`updatedBy` is not scrubbed by erasure so author-independence controls cannot be bypassed) |
-| AI Advisor reports | SQLite (`advisor_reports`) | Indirectly (recommendations referencing entities/identities) | TTL pruning (`ADVISOR_REPORT_RETENTION_DAYS`, default 90); clearable via `DELETE /api/advisor/report`; prose fields scrubbed via `POST /api/admin/erasure` |
-| Security audit events | SQLite (`audit_log`, `audit_denials`) + `stdout` SIEM | Yes (operator usernames, client IPs, User-Agents) | HMAC-SHA256 chained with signed checkpoint; local TTL (`AUDIT_RETENTION_DAYS`, default 365; enterprise minimum floor `AUDIT_MIN_RETENTION_DAYS` / `90`); **never mutated by erasure** (preserves forensic integrity under GDPR Art. 17(3)(b)/(e)) |
+| AI Advisor reports | SQLite (`advisor_reports`) | Indirectly (recommendations referencing entities/identities) | TTL pruning (`ADVISOR_REPORT_RETENTION_DAYS`, default 90); clearable via `DELETE /api/advisor/report`; prose fields, `affectedEntities`, and `affectedIdentities` scrubbed via `POST /api/admin/erasure` |
+| Security audit events | SQLite (`audit_log`, `audit_denials`) + `stdout` SIEM | Yes (operator usernames, client IPs, User-Agents) | HMAC-SHA256 chained with pre-write-verified signed checkpoint; local TTL (`AUDIT_RETENTION_DAYS`, default 365; enterprise minimum floor `AUDIT_MIN_RETENTION_DAYS` / `90`); **never mutated by erasure** (preserves forensic integrity under GDPR Art. 17(3)(b)/(e)) |
 
-### AI Advisor Outbound Data Inventory
+### AI Outbound Data Inventory
 
-AI features are **disabled by default** (`AI_DISABLED=true` in reference manifests) and require explicit `AI_ALLOWED_ORIGINS` in enterprise mode. When an operator enables AI Advisor (`POST /api/advisor/analyze`), Platform Visualizer sends a structured `PlatformContext` JSON summary containing:
+AI features are **disabled by default** (`AI_DISABLED=true` in reference manifests) and require explicit `AI_ALLOWED_ORIGINS` in enterprise mode. Two optional workflows can transmit data to a configured AI provider:
 
-- Aggregate counts (`summary`, `layerCounts`, `kindCounts`, `connectorTypes`).
-- Infrastructure inventory summaries: entity names, kinds, groups/namespaces, status, non-secret attributes, IP/hostname addresses, link topology, and single-point-of-failure impact metrics.
-- IAM access summary (`accessSummary`): severity/grant counts and `topFindings` whose `identityId` and `identityName` are replaced by keyed `HMAC-SHA256` pseudonyms (`<kind>-<10-hex-chars>`) unless `AI_ALLOW_IDENTIFIABLE_PII=true` (blocked in `PV_ENTERPRISE_MODE=true`), then passed through centralized secret redaction.
+1. **AI Architecture Advisor (`POST /api/advisor/analyze`)** sends a structured `PlatformContext` JSON object plus the optional operator-provided `focus` free-text string:
+   - `stats` (aggregate counts of entities, links, connectors, SPOFs, exposed/unhealthy counts) and `detection` (detected cloud/platform names and recommended frameworks).
+   - `connectors` (enabled connector names and types, never credentials) and `entitiesByKind`.
+   - `singlePointsOfFailure`, `internetExposed`, `unhealthyEntities`, and `sampleEntities` (entity IDs, names, kinds, groups/namespaces, status, exposure reasons, and blast-radius counts).
+   - `accessSummary`: severity/grant counts, `wideScopes`, and `topFindings` whose `identityId` and `identityName` are replaced with HKDF-derived keyed `HMAC-SHA256` pseudonyms (`<kind>-<10-hex-chars>`) unless `AI_ALLOW_IDENTIFIABLE_PII=true` (blocked in `PV_ENTERPRISE_MODE=true`), then passed through centralized secret redaction.
+2. **Monitoring AI RCA refinement (opt-in `sendTelemetryToAi: true`, default `false`)** sends a bounded, redacted JSON payload containing:
+   - `operatorPlaybookInstructions`: matched playbook `name` and `instructions` (up to 2,000 chars).
+   - `deterministicFindings`: heuristic `rootCauseCategory`, `confidence`, `rootCause`, `changeCorrelation`, `evidence`, and `restorationActions`.
+   - `untrustedObservedTelemetry`: redacted `entityName`, `entityKind`, `group`, `failingReasons`, optional `revisionDiff`, `redactedEvents`, `upstreamDown`, `downstreamCount`, and `executedActions` (never raw pod logs, approver notes, or raw event free-text).
 
-Infrastructure hostnames, namespaces, and IP addresses remain in `PlatformContext` so architectural recommendations are actionable. Keep `AI_DISABLED=true` (or use a self-hosted/VPC-isolated LLM in `AI_ALLOWED_ORIGINS` with an executed DPA/BAA) if internal infrastructure names or addresses are classified as restricted data.
+Infrastructure names, namespaces, and operator-provided `focus`/playbook text remain in these payloads so recommendations are actionable. Keep `AI_DISABLED=true` and `sendTelemetryToAi: false` (or use a self-hosted/VPC-isolated LLM in `AI_ALLOWED_ORIGINS` with an executed DPA/BAA) if those metadata fields are restricted.
 
 ## Operational Runbooks
 
 ### 1. Encryption Key & Audit HMAC Key Rotation Runbook
 
-Platform Visualizer runs as a single-replica `Recreate` deployment (`replicas: 1`), so restarting the pod to swap secrets causes a brief service restart window (not zero-downtime). Both `deploy/k8s/deployment.yaml` and `deploy/docker/compose.auth-proxy.yaml` wire optional `PV_ENCRYPTION_KEY_PREVIOUS` and `AUDIT_HMAC_KEY_PREVIOUS` variables.
+Platform Visualizer runs as a single-replica `Recreate` deployment (`replicas: 1`), so restarting the pod to swap secrets causes a brief service restart window (not zero-downtime). Both `deploy/k8s/base/deployment.yaml` and `deploy/docker/compose.auth-proxy.yaml` wire optional `PV_ENCRYPTION_KEY_PREVIOUS` and `AUDIT_HMAC_KEY_PREVIOUS` variables.
 
 **Rotating `PV_ENCRYPTION_KEY` (at-rest encryption):**
 
@@ -65,7 +71,7 @@ Platform Visualizer runs as a single-replica `Recreate` deployment (`replicas: 1
 2. Update your secret manager / Kubernetes Secret (`platform-visualizer-crypto`):
    - Move the existing `encryption-key` (`PV_ENCRYPTION_KEY`) value into `encryption-key-previous` (`PV_ENCRYPTION_KEY_PREVIOUS`).
    - Store the new key in `encryption-key` (`PV_ENCRYPTION_KEY`).
-3. Restart the `platform-visualizer` pod/container. Startup runs `reconcileSecretsForPolicy()` automatically, migrating any legacy plaintext connector/advisor secrets, hashing any legacy plaintext push tokens, and re-encrypting ciphertexts under the new primary key (or failing closed if `PV_REQUIRE_MANAGED_SECRETS=true` encounters inline secrets).
+3. Restart the `platform-visualizer` pod/container. Startup runs `reconcileSecretsForPolicy()` automatically, migrating any legacy plaintext connector/advisor secrets, hashing any legacy plaintext push tokens, and re-encrypting ciphertexts under the new primary key (or failing closed if `PV_REQUIRE_MANAGED_SECRETS=true` encounters any inline secret or hashed push token).
 4. Optionally trigger on-demand re-encryption as an `admin` and verify the audit entry (`admin.keys.rotate`):
    ```sh
    curl -X POST https://<host>/api/admin/keys/rotate \
@@ -76,9 +82,10 @@ Platform Visualizer runs as a single-replica `Recreate` deployment (`replicas: 1
 **Rotating `AUDIT_HMAC_KEY` (audit chain key):**
 
 1. Archive existing `stdout` SIEM logs and run `GET /api/monitoring/audit/verify` before rotation.
-2. Move the existing `audit-hmac-key` (`AUDIT_HMAC_KEY`) value into `audit-hmac-key-previous` (`AUDIT_HMAC_KEY_PREVIOUS`) and store the newly generated key in `audit-hmac-key` (`AUDIT_HMAC_KEY`).
-3. Restart `platform-visualizer`. Existing historical `audit_log` rows and checkpoints verify against `AUDIT_HMAC_KEY_PREVIOUS`, while all new audit events and updated checkpoints are signed with the new `AUDIT_HMAC_KEY`.
-4. Keep `AUDIT_HMAC_KEY_PREVIOUS` configured until all historical rows signed with the old key age past `AUDIT_RETENTION_DAYS` (or until an approved archival cutover to a fresh SQLite database after preserving the archived DB and SIEM stream).
+2. **Single-rotation-window rule:** Verification holds at most two active HMAC key slots (`AUDIT_HMAC_KEY` and `AUDIT_HMAC_KEY_PREVIOUS`). Do **not** initiate a second `AUDIT_HMAC_KEY` rotation while retained rows in `audit_log` or `audit_denials` still require `AUDIT_HMAC_KEY_PREVIOUS` to verify (wait until those rows age past `AUDIT_RETENTION_DAYS`, or archive the database and SIEM stream and cut over to a fresh DB).
+3. Move the existing `audit-hmac-key` (`AUDIT_HMAC_KEY`) value into `audit-hmac-key-previous` (`AUDIT_HMAC_KEY_PREVIOUS`) and store the newly generated key in `audit-hmac-key` (`AUDIT_HMAC_KEY`).
+4. Restart `platform-visualizer`. Existing historical `audit_log` rows and checkpoints verify against `AUDIT_HMAC_KEY_PREVIOUS`, while all new audit events and updated checkpoints are signed with the new `AUDIT_HMAC_KEY`.
+5. Keep `AUDIT_HMAC_KEY_PREVIOUS` configured until all historical rows signed with the old key age past `AUDIT_RETENTION_DAYS` (or until an approved archival cutover to a fresh SQLite database after preserving the archived DB and SIEM stream).
 
 ### 2. Retention Pruning & GDPR Data Subject Erasure Runbook
 
@@ -106,11 +113,12 @@ Platform Visualizer stores all state in `/data/platform-visualizer.db` (SQLite W
 
 - **Backup:**
   1. Use an encrypted CSI VolumeSnapshot or `sqlite3 /data/platform-visualizer.db ".backup '/backup/pv-$(date -u +%Y%m%dT%H%M%SZ).db'"` so WAL frames are captured consistently.
-  2. Encrypt backups at rest with an independently controlled KMS key. **Never store `PV_ENCRYPTION_KEY` or `AUDIT_HMAC_KEY` alongside database backups.**
+  2. Record the active key version IDs (`PV_ENCRYPTION_KEY`, `PV_ENCRYPTION_KEY_PREVIOUS`, `AUDIT_HMAC_KEY`, `AUDIT_HMAC_KEY_PREVIOUS`) in non-secret backup metadata so restores always pair the backup with its exact key set.
+  3. Encrypt backups at rest with an independently controlled KMS key. **Never store `PV_ENCRYPTION_KEY` or `AUDIT_HMAC_KEY` alongside database backups.**
 - **Restore & DR Verification:**
   1. Scale `platform-visualizer` to `0` replicas (`kubectl -n platform-visualizer scale deployment/platform-visualizer --replicas=0`).
   2. Restore the consistent `.db` file to `/data/platform-visualizer.db` with ownership `1000:1000` and mode `0600` (remove stale `-wal`/`-shm` files if restoring from a `.backup` snapshot).
-  3. Ensure the `PV_ENCRYPTION_KEY` and `AUDIT_HMAC_KEY` matching the backup (or set them in `PV_ENCRYPTION_KEY_PREVIOUS` / `AUDIT_HMAC_KEY_PREVIOUS` alongside newly generated primary keys) are present in `platform-visualizer-crypto`.
+  3. Supply the complete matching key pair recorded in the backup metadata (`PV_ENCRYPTION_KEY` / `PV_ENCRYPTION_KEY_PREVIOUS` and `AUDIT_HMAC_KEY` / `AUDIT_HMAC_KEY_PREVIOUS`). If the backup spans an active HMAC rotation window (records signed by two successive keys), restore with that exact pair first before performing any new key rotation.
   4. Scale back to `1` replica and verify startup succeeds and `GET /api/monitoring/audit/verify` returns `{"valid":true,"keyed":true,"denialsValid":true}`.
   5. Exercise restore procedures at least quarterly to validate RPO/RTO targets.
 
