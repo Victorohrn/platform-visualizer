@@ -1604,7 +1604,7 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
     }
   });
 
-  test('audit checkpoint refuses to re-sign over tampered state on subsequent writes, detects cross-restart full audit wipe on v9 DB, and upgrades valid populated v8 DB cleanly', () => {
+  test('audit checkpoint refuses to re-sign over tampered state on subsequent writes, detects cross-restart full audit wipe on v9 DB, and requires explicit PV_MIGRATE_AUDIT_CHECKPOINT=true for atomic v8 upgrade', async () => {
     const hmacKey = Buffer.from(HMAC_KEY);
 
     // 1. Tamper-then-write must NOT launder checkpoint (Fable R3-01)
@@ -1704,8 +1704,35 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
     assert.equal(s2Reopened.verifyAuditLogChain().brokenAtId, 'checkpoint');
     s2Reopened.close();
 
-    // 3. Populated legacy schema v8 DB without chain_checkpoint upgrades cleanly if rows are valid, and fails if tampered (Astra P1-01)
-    const upgradeDir = mkdtempSync(join(rootTmp, 'r3-v8-upgrade-'));
+    // 3. Downgrading PRAGMA user_version = 8 cannot launder a wipe or tail truncation without explicit PV_MIGRATE_AUDIT_CHECKPOINT=true (Fable R4-01)
+    const downgradeWipeDir = mkdtempSync(join(rootTmp, 'r4-downgrade-wipe-'));
+    const sWipe = new Store(downgradeWipeDir, { auditHmacKey: hmacKey });
+    sWipe.appendAuditEvent({
+      id: 'dw-1',
+      timestamp: '2026-12-30T03:00:00.000Z',
+      actor: 'alice',
+      role: 'admin',
+      action: 'connector.create',
+      targetType: 'connector',
+      targetId: 'c-1',
+      outcome: 'succeeded',
+      detail: 'before wipe',
+    });
+    sWipe.close();
+    const rawWipe = new DatabaseSync(join(downgradeWipeDir, 'platform-visualizer.db'));
+    try {
+      rawWipe.exec('DELETE FROM audit_log; DELETE FROM audit_denials; DELETE FROM audit_meta; PRAGMA user_version = 8;');
+    } finally {
+      rawWipe.close();
+    }
+    const sWipeCheck = new Store(downgradeWipeDir, { auditHmacKey: hmacKey });
+    assert.equal(sWipeCheck.auditIntegrityStatus().valid, false);
+    assert.equal(sWipeCheck.auditIntegrityStatus().brokenAtId, 'checkpoint');
+    sWipeCheck.close();
+
+    // 4. Populated legacy v8 DB fails closed without PV_MIGRATE_AUDIT_CHECKPOINT=true;
+    //    failed migration with wrong key rolls back user_version=8 so retrying with right key succeeds atomically (Astra P2-01 + Fable R4-01)
+    const upgradeDir = mkdtempSync(join(rootTmp, 'r4-v8-upgrade-'));
     const s3 = new Store(upgradeDir, { auditHmacKey: hmacKey });
     s3.appendAuditEvent({
       id: 'v8-1',
@@ -1725,10 +1752,297 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
     } finally {
       rawDb3.close();
     }
-    const s3Upgraded = new Store(upgradeDir, { auditHmacKey: hmacKey });
-    assert.equal(s3Upgraded.auditIntegrityStatus().valid, true);
-    assert.equal(s3Upgraded.auditIntegrityStatus().checked, 1);
-    s3Upgraded.close();
+    // Without explicit opt-in flag, fails closed and leaves user_version at 8
+    const s3NoFlag = new Store(upgradeDir, { auditHmacKey: hmacKey });
+    assert.equal(s3NoFlag.auditIntegrityStatus().valid, false);
+    assert.equal(s3NoFlag.auditIntegrityStatus().brokenAtId, 'checkpoint');
+    s3NoFlag.close();
+    // With opt-in flag but WRONG key, fails closed AND rolls back user_version=8
+    await withEnv({ PV_MIGRATE_AUDIT_CHECKPOINT: 'true' }, () => {
+      const wrongKey = Buffer.from('wrong-hmac-key-at-least-32-bytes-long-000000000000');
+      const s3Wrong = new Store(upgradeDir, { auditHmacKey: wrongKey });
+      assert.equal(s3Wrong.auditIntegrityStatus().valid, false);
+      s3Wrong.close();
+    });
+    const rawVerCheck = new DatabaseSync(join(upgradeDir, 'platform-visualizer.db'));
+    try {
+      const ver = Number((rawVerCheck.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
+      assert.equal(ver, 8, 'failed legacy migration must roll back user_version so operator can retry with right key');
+    } finally {
+      rawVerCheck.close();
+    }
+    // Retrying with opt-in flag and CORRECT key upgrades atomically to v9 and appends migration audit record
+    await withEnv({ PV_MIGRATE_AUDIT_CHECKPOINT: 'true' }, () => {
+      const s3Upgraded = new Store(upgradeDir, { auditHmacKey: hmacKey });
+      const status = s3Upgraded.auditIntegrityStatus();
+      assert.equal(status.valid, true);
+      assert.equal(status.checked, 2, 'original v8 row + admin.audit.checkpoint_migrated event');
+      const events = s3Upgraded.listAuditEvents(10);
+      assert.ok(events.some((e) => e.action === 'admin.audit.checkpoint_migrated'));
+      s3Upgraded.close();
+    });
+  });
+
+  test('denial coalescing refuses tampered denial rows and detects count/metadata mismatches (Astra P1-01)', () => {
+    const dir = mkdtempSync(join(rootTmp, 'r4-denial-coalesce-'));
+    const hmacKey = Buffer.from('audit-hmac-key-r4-denials-at-least-32-bytes-long-01');
+    const store = new Store(dir, { auditHmacKey: hmacKey });
+    store.appendAuditEvent({
+      id: 'den-1',
+      timestamp: '2026-12-30T10:00:00.000Z',
+      actor: 'mallory',
+      role: 'viewer',
+      clientIp: '198.51.100.10',
+      action: 'connector.delete',
+      targetType: 'connector',
+      targetId: 'c-1',
+      outcome: 'denied',
+      detail: 'forbidden',
+    });
+    assert.equal(store.auditIntegrityStatus().denialsValid, true);
+    store.close();
+
+    // Case A: Tamper count column directly in SQLite (metadata still has count=1)
+    const raw = new DatabaseSync(join(dir, 'platform-visualizer.db'));
+    try {
+      raw.exec("UPDATE audit_denials SET count = 99 WHERE id = 'den-1'");
+    } finally {
+      raw.close();
+    }
+    const reopened = new Store(dir, { auditHmacKey: hmacKey });
+    assert.equal(reopened.auditIntegrityStatus().denialsValid, false, 'mismatched count column must fail verification');
+
+    // Ordinary coalescing within 60s window MUST NOT launder the invalid denial row back to valid
+    reopened.appendAuditEvent({
+      id: 'den-2',
+      timestamp: '2026-12-30T10:00:10.000Z',
+      actor: 'mallory',
+      role: 'viewer',
+      clientIp: '198.51.100.10',
+      action: 'connector.delete',
+      targetType: 'connector',
+      targetId: 'c-2',
+      outcome: 'denied',
+      detail: 'forbidden again',
+    });
+    assert.equal(reopened.auditIntegrityStatus().denialsValid, false, 'coalescing after tampering must stay invalid');
+    // Subsequent operational write also sees checkpoint/denial mismatch and refuses to re-sign
+    reopened.appendAuditEvent({
+      id: 'op-after-den-tamper',
+      timestamp: '2026-12-30T10:00:20.000Z',
+      actor: 'alice',
+      role: 'admin',
+      action: 'connector.sync',
+      targetType: 'connector',
+      targetId: 'c-1',
+      outcome: 'succeeded',
+      detail: 'sync',
+    });
+    assert.equal(reopened.auditIntegrityStatus().denialsValid, false);
+    assert.equal(reopened.auditIntegrityStatus().valid, false, 'checkpoint must not be re-signed after tampered denial');
+    reopened.close();
+
+    // Case B: Tamper metadata JSON on a denial row and verify coalescing cannot restore valid status
+    const dir2 = mkdtempSync(join(rootTmp, 'r4-denial-meta-'));
+    const s2 = new Store(dir2, { auditHmacKey: hmacKey });
+    s2.appendAuditEvent({
+      id: 'den-m1',
+      timestamp: '2026-12-30T11:00:00.000Z',
+      actor: 'mallory',
+      role: 'viewer',
+      action: 'connector.delete',
+      targetType: 'connector',
+      targetId: 'c-1',
+      outcome: 'denied',
+      detail: 'forbidden',
+    });
+    s2.close();
+    const raw2 = new DatabaseSync(join(dir2, 'platform-visualizer.db'));
+    try {
+      raw2.exec(`UPDATE audit_denials SET metadata = '{"tampered":true}' WHERE id = 'den-m1'`);
+    } finally {
+      raw2.close();
+    }
+    const s2Re = new Store(dir2, { auditHmacKey: hmacKey });
+    assert.equal(s2Re.auditIntegrityStatus().denialsValid, false);
+    s2Re.appendAuditEvent({
+      id: 'den-m2',
+      timestamp: '2026-12-30T11:00:05.000Z',
+      actor: 'mallory',
+      role: 'viewer',
+      action: 'connector.delete',
+      targetType: 'connector',
+      targetId: 'c-2',
+      outcome: 'denied',
+      detail: 'forbidden 2',
+    });
+    assert.equal(s2Re.auditIntegrityStatus().denialsValid, false, 'tampered denial metadata must stay invalid after coalescing attempt');
+    s2Re.close();
+  });
+
+  test('pruneRetention deletes only contiguous expired prefix so out-of-order timestamps never delete unexpired records (Astra P1-02)', () => {
+    const dir = mkdtempSync(join(rootTmp, 'r4-prune-prefix-'));
+    const hmacKey = Buffer.from('audit-hmac-key-r4-prune-at-least-32-bytes-long-0123');
+    const store = new Store(dir, { auditHmacKey: hmacKey });
+    const events = [
+      { id: 'p-1', timestamp: '2026-09-01T00:00:00.000Z' }, // expired
+      { id: 'p-2', timestamp: '2026-09-15T00:00:00.000Z' }, // expired
+      { id: 'p-3', timestamp: '2026-10-04T00:00:00.000Z' }, // UNEXPIRED (cutoff is 2026-10-03)
+      { id: 'p-4', timestamp: '2026-10-02T00:00:00.000Z' }, // out-of-order clock skew after unexpired row
+      { id: 'p-5', timestamp: '2026-10-10T00:00:00.000Z' }, // UNEXPIRED
+    ];
+    for (const ev of events) {
+      store.appendAuditEvent({
+        id: ev.id,
+        timestamp: ev.timestamp,
+        actor: 'alice',
+        role: 'admin',
+        action: 'connector.sync',
+        targetType: 'connector',
+        targetId: 'c-1',
+        outcome: 'succeeded',
+        detail: ev.id,
+      });
+    }
+    const res = store.pruneRetention({
+      auditDays: 90,
+      now: new Date('2027-01-01T00:00:00.000Z'), // 90 days prior = 2026-10-03T00:00:00.000Z
+    });
+    assert.equal(res.auditDeleted, 2, 'must only delete the 2 contiguous expired prefix rows (p-1, p-2)');
+    const remainingIds = store.listAuditEvents(10).map((e) => e.id);
+    assert.ok(remainingIds.includes('p-3'), 'unexpired row p-3 must NEVER be deleted');
+    assert.ok(remainingIds.includes('p-4'), 'row p-4 after unexpired p-3 must stay to preserve chain contiguity');
+    assert.ok(remainingIds.includes('p-5'));
+    assert.equal(store.auditIntegrityStatus().valid, true);
+    store.close();
+  });
+
+  test('PV_REQUIRE_MANAGED_SECRETS=true rejects scrypt:v1: inline secrets on non-push connectors (Astra P2-03)', async () => {
+    const dir = mkdtempSync(join(rootTmp, 'r4-managed-nonpush-'));
+    const store = new Store(dir);
+    const platform = new Platform(store, new Map([[dummyConnector.type, dummyConnector]]));
+    const fakeHash = hashPushToken('not-actually-a-push-token');
+
+    await withEnv({ PV_REQUIRE_MANAGED_SECRETS: 'true', PV_ENCRYPTION_KEY: undefined }, () => {
+      assert.throws(
+        () =>
+          platform.create({
+            type: 'dummy',
+            name: 'FakeHashNonPush',
+            enabled: false,
+            intervalMinutes: 15,
+            config: { url: 'https://api.example.com', apiToken: fakeHash },
+          }),
+        /PV_REQUIRE_MANAGED_SECRETS=true/,
+      );
+    });
+
+    // Existing DB row storing a scrypt:v1: literal on a non-push connector must fail startup reconciliation
+    platform.create({
+      type: 'dummy',
+      name: 'LegacyFakeHashNonPush',
+      enabled: false,
+      intervalMinutes: 15,
+      config: { url: 'https://api.example.com', apiToken: fakeHash },
+    });
+    await withEnv({ PV_REQUIRE_MANAGED_SECRETS: 'true' }, () => {
+      assert.throws(() => platform.reconcileSecretsForPolicy(), /PV_REQUIRE_MANAGED_SECRETS=true/);
+    });
+
+    await platform.stop();
+    store.close();
+  });
+
+  test('enterprise AI credential resolution requires PV_ALLOWED_ENV_REFS for both explicit and implicit default provider keys (Astra P2-04)', async () => {
+    const baseCfg = { provider: 'openai' as const, model: 'gpt-4.1', baseUrl: '', deployment: '', apiVersion: '', apiKey: '' };
+    await withEnv(
+      {
+        PV_ENTERPRISE_MODE: 'true',
+        OPENAI_API_KEY: 'sk-test-enterprise-openai-key-123456',
+        PV_ALLOWED_ENV_REFS: undefined,
+      },
+      () => {
+        // Explicit env:OPENAI_API_KEY without binding must reject
+        assert.throws(
+          () => resolveAiKey({ ...baseCfg, apiKey: 'env:OPENAI_API_KEY' }),
+          /PV_ALLOWED_ENV_REFS/,
+        );
+        // Implicit fallback to OPENAI_API_KEY without binding must also reject
+        assert.throws(
+          () => resolveAiKey(baseCfg),
+          /PV_ALLOWED_ENV_REFS/,
+        );
+      },
+    );
+
+    // Unrelated allowlist (no OPENAI_API_KEY=ai) must still reject implicit fallback
+    await withEnv(
+      {
+        PV_ENTERPRISE_MODE: 'true',
+        OPENAI_API_KEY: 'sk-test-enterprise-openai-key-123456',
+        PV_ALLOWED_ENV_REFS: 'PV_SECRET_OTHER=type:kubernetes',
+      },
+      () => {
+        assert.throws(() => resolveAiKey(baseCfg), /PV_ALLOWED_ENV_REFS/);
+      },
+    );
+
+    // Explicit OPENAI_API_KEY=ai binding permits both explicit and implicit resolution
+    await withEnv(
+      {
+        PV_ENTERPRISE_MODE: 'true',
+        OPENAI_API_KEY: 'sk-test-enterprise-openai-key-123456',
+        PV_ALLOWED_ENV_REFS: 'OPENAI_API_KEY=ai',
+      },
+      () => {
+        assert.equal(resolveAiKey({ ...baseCfg, apiKey: 'env:OPENAI_API_KEY' }), 'sk-test-enterprise-openai-key-123456');
+        assert.equal(resolveAiKey(baseCfg), 'sk-test-enterprise-openai-key-123456');
+      },
+    );
+  });
+
+  test('GDPR erasure rekeys matching entity and scope IDs across links, listens, and grants (Fable R4-03)', () => {
+    const dir = mkdtempSync(join(rootTmp, 'r4-erasure-entities-'));
+    const store = new Store(dir);
+    const connId = store.create({ type: 'gcp', name: 'GCP', enabled: true, intervalMinutes: 15, config: {} });
+    store.recordSuccess(
+      connId,
+      {
+        entities: [
+          {
+            id: 'vm:dana@corp.example',
+            kind: 'vm',
+            name: 'workstation (dana@corp.example)',
+            addressScope: 'scope:dana@corp.example',
+            listens: [{ port: 443, on: 'scope:dana@corp.example' }],
+            status: 'up',
+          },
+          { id: 'svc:api', kind: 'service', name: 'api', status: 'up' },
+        ],
+        links: [{ from: 'vm:dana@corp.example', to: 'svc:api', relation: 'connects_to' }],
+        access: {
+          identities: [{ id: 'user:dana@corp.example', kind: 'user', name: 'Dana', email: 'dana@corp.example' }],
+          scopes: [{ id: 'scope:dana@corp.example', kind: 'project', name: 'Sandbox dana@corp.example', contains: ['vm:dana@corp.example'] }],
+          grants: [{ identity: 'user:dana@corp.example', on: ['scope:dana@corp.example', 'vm:dana@corp.example'], role: 'editor', level: 'write' }],
+        },
+      },
+      [],
+    );
+
+    store.eraseIdentityData('dana@corp.example');
+    const snap = store.snapshots()[0]!.snapshot;
+    const rawJson = JSON.stringify(snap);
+    assert.doesNotMatch(rawJson, /dana@corp\.example/i, 'zero occurrences of erased identifier may remain in snapshot');
+    const vm = snap.entities.find((e) => e.kind === 'vm')!;
+    const scope = snap.access!.scopes[0]!;
+    assert.match(vm.id, /^erased-ref:[0-9a-f]{12}$/);
+    assert.match(scope.id, /^erased-ref:[0-9a-f]{12}$/);
+    assert.equal(snap.links[0]!.from, vm.id, 'link endpoint must stay wired to rekeyed entity ID');
+    assert.equal(vm.addressScope, scope.id);
+    assert.equal(vm.listens![0]!.on, scope.id);
+    assert.deepEqual(scope.contains, [vm.id]);
+    assert.deepEqual(snap.access!.grants[0]!.on, [scope.id, vm.id]);
+    store.close();
   });
 
   test('PV_REQUIRE_MANAGED_SECRETS=true rejects inline push tokens on creation and hashed inline push tokens at startup reconciliation', async () => {

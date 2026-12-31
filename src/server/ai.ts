@@ -107,16 +107,19 @@ function isAllowedAiEnvVar(name: string, config: StoredAdvisorConfig): boolean {
 }
 
 export function resolveAiKey(config: StoredAdvisorConfig): string {
+  const meta = AI_PROVIDERS[config.provider];
+  const effectiveBase = (config.baseUrl || meta.defaultBaseUrl).trim();
+  let targetHost: string | undefined;
+  try {
+    if (effectiveBase) targetHost = new URL(effectiveBase).hostname.toLowerCase();
+  } catch {
+    targetHost = undefined;
+  }
+  const enterprise = isEnterpriseMode();
+  const hasExplicitAllowlist = Boolean(process.env.PV_ALLOWED_ENV_REFS?.trim());
+
   const name = /^env:([A-Za-z_][A-Za-z0-9_]*)$/.exec(config.apiKey.trim())?.[1];
   if (name) {
-    const meta = AI_PROVIDERS[config.provider];
-    const effectiveBase = (config.baseUrl || meta.defaultBaseUrl).trim();
-    let targetHost: string | undefined;
-    try {
-      if (effectiveBase) targetHost = new URL(effectiveBase).hostname.toLowerCase();
-    } catch {
-      targetHost = undefined;
-    }
     if (!isAllowedAiEnvVar(name, config)) {
       throw new AiError(
         `Environment variable ${name} cannot be referenced by AI provider config. Use a PV_* variable or ${meta.envKey} with the default provider origin.`,
@@ -124,7 +127,7 @@ export function resolveAiKey(config: StoredAdvisorConfig): string {
     }
     const isDefaultProviderVar =
       name === meta.envKey && usesDefaultProviderOrigin(config.baseUrl, meta.defaultBaseUrl);
-    if (!isDefaultProviderVar || Boolean(process.env.PV_ALLOWED_ENV_REFS?.trim())) {
+    if (!isDefaultProviderVar || enterprise || hasExplicitAllowlist) {
       try {
         assertAllowedEnvSecretRef(name, { scope: 'ai', targetHost });
       } catch (error) {
@@ -136,11 +139,18 @@ export function resolveAiKey(config: StoredAdvisorConfig): string {
     return value;
   }
   if (config.apiKey) return config.apiKey;
-  const meta = AI_PROVIDERS[config.provider];
   if (!usesDefaultProviderOrigin(config.baseUrl, meta.defaultBaseUrl)) {
     return '';
   }
-  return process.env[meta.envKey]?.trim() || '';
+  const implicitValue = process.env[meta.envKey]?.trim() || '';
+  if (implicitValue && (enterprise || hasExplicitAllowlist)) {
+    try {
+      assertAllowedEnvSecretRef(meta.envKey, { scope: 'ai', targetHost });
+    } catch (error) {
+      throw new AiError(error instanceof Error ? error.message : String(error));
+    }
+  }
+  return implicitValue;
 }
 
 const MAX_AI_RESPONSE_BYTES = 512 * 1024;

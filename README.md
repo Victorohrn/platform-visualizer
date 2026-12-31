@@ -103,13 +103,13 @@ Run behind `oauth2-proxy` in Docker (with Platform Visualizer on a private netwo
 docker compose -f deploy/docker/compose.auth-proxy.yaml up -d --build
 ```
 
-Deploy to Kubernetes with Kustomize (`AUTH_MODE=proxy`, `AUTH_PROXY_HEADER=X-Auth-Request-User`, non-root read-only container, single replica with PVC):
+Deploy to Kubernetes with the hardened production Kustomize overlay (`AUTH_MODE=proxy`, `AUTH_PROXY_HEADER=X-Auth-Request-User`, non-root read-only container, single replica with PVC; set your verified release image digest, NetworkPolicy CIDRs, and encrypted StorageClass first):
 
 ```sh
-kubectl apply -k deploy/k8s
+kubectl apply -k deploy/k8s/overlays/production
 ```
 
-See [docs/deployment.md](docs/deployment.md) for environment variables, the example nginx auth-proxy Ingress (`deploy/k8s/ingress-auth-proxy.yaml`), network isolation, SSE buffering, and configuration for `oauth2-proxy`, Authelia, Authentik, Cloudflare Access, nginx, and Traefik.
+See [docs/deployment.md](docs/deployment.md) for environment variables, the `production-mtls` native-mTLS overlay, the example nginx auth-proxy Ingress (`deploy/k8s/ingress-auth-proxy.yaml`), network isolation, SSE buffering, and configuration for `oauth2-proxy`, Authelia, Authentik, Cloudflare Access, nginx, and Traefik.
 
 ## Development
 

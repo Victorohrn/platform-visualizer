@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -133,11 +137,11 @@ jobs:
         run: |
           set -euo pipefail
           repo="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          staging_ref="ghcr.io/${repo}:staging-${GITHUB_RUN_ID}-${{ matrix.arch }}"
+          staging_ref="ghcr.io/${repo}:staging-${{ matrix.arch }}"
           docker tag "platform-visualizer:release-${{ matrix.arch }}" "${staging_ref}"
           docker push "${staging_ref}"
-          digest="$(docker inspect --format='{{index .RepoDigests 0}}' "${staging_ref}" | cut -d'@' -f2)"
-          test -n "${digest}"
+          digest="$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "${staging_ref}" | grep -F "ghcr.io/${repo}@" | head -n1 | cut -d'@' -f2)"
+          printf '%s' "${digest}" | grep -Eq '^sha256:[0-9a-f]{64}$'
           mkdir -p /tmp/digests
           printf '%s\n' "${digest}" > "/tmp/digests/${{ matrix.arch }}.digest"
       - name: Upload verified architecture digest
@@ -180,6 +184,8 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
       - id: promote
         name: Assemble multi-arch manifest directly from verified scanned digests (no rebuild)
+        env:
+          META_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
           repo="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
@@ -188,13 +194,22 @@ jobs:
           tag_args=()
           while IFS= read -r tag; do
             [ -n "${tag}" ] && tag_args+=("--tag" "${tag}")
-          done <<< "${{ steps.meta.outputs.tags }}"
-          docker buildx imagetools create "${tag_args[@]}" \
+          done <<< "${META_TAGS}"
+          docker buildx imagetools create \
+            --metadata-file /tmp/manifest-meta.json \
+            "${tag_args[@]}" \
             "ghcr.io/${repo}@${amd64_digest}" \
             "ghcr.io/${repo}@${arm64_digest}"
-          first_tag="${tag_args[1]}"
-          manifest_digest="$(docker buildx imagetools inspect "${first_tag}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
-          test -n "${manifest_digest}"
+          manifest_digest="$(node -e '
+            const fs = require("node:fs");
+            const meta = JSON.parse(fs.readFileSync("/tmp/manifest-meta.json", "utf8"));
+            const d = meta["containerimage.digest"];
+            if (!d || !/^sha256:[0-9a-f]{64}$/.test(d)) process.exit(1);
+            process.stdout.write(d);
+          ')"
+          inspected="$(docker buildx imagetools inspect --raw "ghcr.io/${repo}@${manifest_digest}")"
+          printf '%s' "${inspected}" | grep -q "${amd64_digest}"
+          printf '%s' "${inspected}" | grep -q "${arm64_digest}"
           echo "digest=${manifest_digest}" >> "${GITHUB_OUTPUT}"
           echo "repo=${repo}" >> "${GITHUB_OUTPUT}"
       - name: Install Cosign

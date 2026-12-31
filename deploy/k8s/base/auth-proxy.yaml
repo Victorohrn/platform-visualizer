@@ -21,6 +21,8 @@ metadata:
     app.kubernetes.io/name: platform-visualizer-auth-proxy
 data:
   default.conf.template: |
+    limit_req_zone $binary_remote_addr zone=pv_push:10m rate=30r/m;
+
     map $http_x_forwarded_proto $forwarded_proto {
       default $http_x_forwarded_proto;
       "" $scheme;
@@ -76,6 +78,8 @@ data:
         limit_except PUT {
           deny all;
         }
+        limit_req zone=pv_push burst=10 nodelay;
+        limit_req_status 429;
         proxy_pass http://platform-visualizer:4680;
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;

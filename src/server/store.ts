@@ -389,8 +389,13 @@ export class Store {
       (this.db.prepare('PRAGMA user_version').get() as Row | undefined)?.user_version ?? 0,
     );
     const wasEmptyBeforeMigration = !this.hasAnyPersistedRows();
-    this.migrateSchema();
-    this.initializeOrMigrateAuditCheckpoint(initialUserVersion, wasEmptyBeforeMigration);
+    const deferV9Upgrade =
+      initialUserVersion > 0 &&
+      initialUserVersion < SCHEMA_VERSION &&
+      Boolean(this.auditHmacKeys) &&
+      !this.getAuditMetaValue('chain_checkpoint_hmac');
+    this.migrateSchema(deferV9Upgrade);
+    this.initializeOrMigrateAuditCheckpoint(initialUserVersion, wasEmptyBeforeMigration, deferV9Upgrade);
     this.hardenDbFiles();
   }
 
@@ -422,7 +427,11 @@ export class Store {
     return false;
   }
 
-  private initializeOrMigrateAuditCheckpoint(initialUserVersion: number, wasEmptyBeforeMigration: boolean): void {
+  private initializeOrMigrateAuditCheckpoint(
+    initialUserVersion: number,
+    wasEmptyBeforeMigration: boolean,
+    deferV9Upgrade: boolean,
+  ): void {
     if (!this.auditHmacKeys) return;
     if (this.getAuditMetaValue('chain_checkpoint_hmac')) return;
 
@@ -432,15 +441,61 @@ export class Store {
       return;
     }
 
-    // One-time upgrade from legacy pre-v9 database (schema v1..v8) that predates signed checkpoints:
-    // verify all existing audit_log and audit_denials rows cryptographically first; only sign the
-    // initial v9 checkpoint if every existing row is valid. On schema >= 9 (or a non-empty v0 DB),
-    // a missing checkpoint indicates audit_meta tampering and MUST fail closed.
-    if (initialUserVersion > 0 && initialUserVersion < 9) {
-      const rowsCheck = this.verifyAuditLogRowsOnly();
-      const denialsCheck = this.verifyAuditDenialRowsOnly();
-      if (rowsCheck.valid && denialsCheck.valid) {
+    // Explicit, operator-authorized one-time migration from a legacy pre-v9 database (schema v1..v8)
+    // that predates signed checkpoints. Gated behind PV_MIGRATE_AUDIT_CHECKPOINT=true so a local
+    // DB-write attacker cannot launder a wipe or truncation by downgrading PRAGMA user_version.
+    // The user_version bump to v9 and initial checkpoint are committed atomically ONLY if every
+    // existing audit_log and audit_denials row verifies cryptographically, allowing safe retry if
+    // the operator supplied the wrong historical key on the first attempt.
+    if (
+      deferV9Upgrade &&
+      process.env.PV_MIGRATE_AUDIT_CHECKPOINT?.trim().toLowerCase() === 'true'
+    ) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const rowsCheck = this.verifyAuditLogRowsOnly();
+        const denialsCheck = this.verifyAuditDenialRowsOnly();
+        if (!rowsCheck.valid || !denialsCheck.valid) {
+          this.db.exec('ROLLBACK');
+          return;
+        }
         this.updateAuditCheckpointInTransaction();
+        const migratedEvent = this.insertAuditLogInTransaction({
+          id: `mig-${randomBytes(12).toString('hex')}`,
+          timestamp: new Date().toISOString(),
+          actor: 'system-migration',
+          role: 'admin',
+          authMode: 'system',
+          action: 'admin.audit.checkpoint_migrated',
+          targetType: 'audit_log',
+          targetId: 'checkpoint',
+          outcome: 'succeeded',
+          detail: `Initialized signed v9 audit checkpoint from schema v${initialUserVersion} (${rowsCheck.checked} operational rows, ${denialsCheck.checked} denial rows verified)`,
+          metadata: {
+            fromSchemaVersion: initialUserVersion,
+            verifiedAuditRows: rowsCheck.checked,
+            verifiedDenialRows: denialsCheck.checked,
+          },
+        });
+        this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+        this.db.exec('COMMIT');
+        this.emitAuditStdout(migratedEvent);
+        console.error(
+          JSON.stringify({
+            type: 'security_alert',
+            alert: 'audit_checkpoint_legacy_migration_completed',
+            fromSchemaVersion: initialUserVersion,
+            verifiedAuditRows: rowsCheck.checked,
+            verifiedDenialRows: denialsCheck.checked,
+          }),
+        );
+      } catch (error) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // Already rolled back.
+        }
+        throw error;
       }
     }
   }
@@ -475,7 +530,16 @@ export class Store {
         out[key] = value;
         continue;
       }
-      if (isEnvReference(value) || isHashedPushToken(value) || isEncryptedSecret(value)) {
+      if (isEnvReference(value) || isEncryptedSecret(value)) {
+        out[key] = value;
+        continue;
+      }
+      if (type === 'push' && key === 'token' && isHashedPushToken(value)) {
+        if (policy === 'managed_only') {
+          throw new Error(
+            `Inline secret for connector field "${key}" is rejected by PV_REQUIRE_MANAGED_SECRETS=true. Reference an env:PV_* variable instead.`,
+          );
+        }
         out[key] = value;
         continue;
       }
@@ -653,10 +717,6 @@ export class Store {
             changed = true;
             continue;
           }
-          if (isHashedPushToken(value)) {
-            next[key] = value;
-            continue;
-          }
           if (policy === 'managed_only') {
             throw new Error(
               `Connector "${id}" field "${key}" contains an inline secret, which violates PV_REQUIRE_MANAGED_SECRETS=true. Migrate it to an env:PV_* reference before starting.`,
@@ -736,9 +796,10 @@ export class Store {
     return { connectorsEncrypted, pushTokensHashed, advisorEncrypted };
   }
 
-  private migrateSchema(): void {
+  private migrateSchema(deferV9Upgrade = false): void {
     const versionRow = this.db.prepare('PRAGMA user_version').get() as Row | undefined;
     const currentVersion = Number(versionRow?.user_version ?? 0);
+    const targetVersion = deferV9Upgrade ? Math.max(currentVersion, 8) : SCHEMA_VERSION;
 
     const columns = this.db.prepare('PRAGMA table_info(incidents)').all() as Row[];
     const colNames = new Set(columns.map((c) => String(c.name)));
@@ -858,7 +919,7 @@ export class Store {
           }
           if (batch.length < MIGRATION_BATCH_SIZE) break;
         }
-        this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+        this.db.exec(`PRAGMA user_version = ${targetVersion};`);
         this.db.exec('COMMIT');
       } catch (error) {
         try {
@@ -868,8 +929,8 @@ export class Store {
         }
         throw error;
       }
-    } else if (currentVersion !== SCHEMA_VERSION) {
-      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+    } else if (currentVersion !== targetVersion) {
+      this.db.exec(`PRAGMA user_version = ${targetVersion};`);
     }
   }
 
@@ -1691,17 +1752,23 @@ export class Store {
 
       this.db.exec('BEGIN IMMEDIATE');
       try {
-        const checkpointIntactBeforeWrite = this.isPreWriteCheckpointIntact();
+        let checkpointIntactBeforeWrite = this.isPreWriteCheckpointIntact();
         const existing = this.db
           .prepare(
-            'SELECT seq, id, timestamp, first_timestamp, client_ip, target_type, target_id, count, metadata FROM audit_denials WHERE actor = ? AND action = ? ORDER BY timestamp DESC, seq DESC LIMIT 1',
+            'SELECT seq, id, timestamp, first_timestamp, actor, role, auth_mode, client_ip, request_id, user_agent, action, target_type, target_id, detail, count, metadata, entry_hash FROM audit_denials WHERE actor = ? AND action = ? ORDER BY timestamp DESC, seq DESC LIMIT 1',
           )
           .get(validated.actor, validated.action) as Row | undefined;
+
+        const existingValid = existing ? this.verifySingleDenialRow(existing).valid : true;
+        if (existing && !existingValid) {
+          checkpointIntactBeforeWrite = false;
+        }
 
         const eventMs = Date.parse(validated.timestamp);
         const existingMs = existing ? Date.parse(String(existing.timestamp)) : Number.NaN;
         const canCoalesce =
           existing !== undefined &&
+          existingValid &&
           denialCoalesceWindowMs > 0 &&
           Number.isFinite(eventMs) &&
           Number.isFinite(existingMs) &&
@@ -1954,52 +2021,76 @@ export class Store {
     };
   }
 
+  private verifySingleDenialRow(row: Row): { valid: boolean; checked: boolean } {
+    if (row.entry_hash === null || row.entry_hash === undefined || String(row.entry_hash).length === 0) {
+      return { valid: !this.auditHmacKeys, checked: false };
+    }
+    let metadata: Record<string, unknown> | undefined;
+    if (row.metadata !== null && row.metadata !== undefined) {
+      try {
+        metadata = parseOptionalMetadata(row.metadata);
+        if (metadata === undefined) return { valid: false, checked: true };
+      } catch {
+        return { valid: false, checked: true };
+      }
+    }
+    const rowCount = Number(row.count ?? 1);
+    const firstTs = String(row.first_timestamp ?? '');
+    const lastTs = String(row.timestamp ?? '');
+    if (metadata !== undefined) {
+      if (metadata.count !== undefined && metadata.count !== rowCount) {
+        return { valid: false, checked: true };
+      }
+      if (metadata.coalescedCount !== undefined && metadata.coalescedCount !== rowCount) {
+        return { valid: false, checked: true };
+      }
+      if (metadata.firstTimestamp !== undefined && metadata.firstTimestamp !== firstTs) {
+        return { valid: false, checked: true };
+      }
+      if (metadata.lastTimestamp !== undefined && metadata.lastTimestamp !== lastTs) {
+        return { valid: false, checked: true };
+      }
+    }
+    if (rowCount !== 1 && metadata?.count !== rowCount && metadata?.coalescedCount !== rowCount) {
+      return { valid: false, checked: true };
+    }
+    if (firstTs !== lastTs && metadata?.firstTimestamp !== firstTs) {
+      return { valid: false, checked: true };
+    }
+    const hashValid = this.verifyEntryHashAgainstRing(
+      'denial',
+      {
+        id: String(row.id),
+        timestamp: String(row.timestamp),
+        actor: String(row.actor),
+        role: String(row.role) as AuditEvent['role'],
+        ...(typeof row.auth_mode === 'string' ? { authMode: row.auth_mode as AuditEvent['authMode'] } : {}),
+        ...(typeof row.client_ip === 'string' ? { clientIp: row.client_ip } : {}),
+        ...(typeof row.request_id === 'string' ? { requestId: row.request_id } : {}),
+        ...(typeof row.user_agent === 'string' ? { userAgent: row.user_agent } : {}),
+        action: String(row.action),
+        targetType: String(row.target_type),
+        targetId: String(row.target_id),
+        outcome: 'denied',
+        detail: String(row.detail),
+        ...(metadata !== undefined ? { metadata } : {}),
+      },
+      String(row.entry_hash),
+    );
+    return { valid: hashValid, checked: true };
+  }
+
   private verifyAuditDenialRowsOnly(): { valid: boolean; checked: number } {
     const denialRows = this.db
       .prepare(
-        'SELECT seq, id, timestamp, actor, role, auth_mode, client_ip, request_id, user_agent, action, target_type, target_id, detail, metadata, entry_hash FROM audit_denials ORDER BY seq ASC',
+        'SELECT seq, id, timestamp, first_timestamp, actor, role, auth_mode, client_ip, request_id, user_agent, action, target_type, target_id, detail, count, metadata, entry_hash FROM audit_denials ORDER BY seq ASC',
       )
       .all() as Row[];
     let checked = 0;
     for (const row of denialRows) {
-      if (row.entry_hash === null || row.entry_hash === undefined || String(row.entry_hash).length === 0) {
-        if (this.auditHmacKeys) {
-          return { valid: false, checked };
-        }
-        continue;
-      }
-      checked += 1;
-      let metadata: Record<string, unknown> | undefined;
-      if (row.metadata !== null && row.metadata !== undefined) {
-        try {
-          metadata = parseOptionalMetadata(row.metadata);
-        } catch {
-          return { valid: false, checked };
-        }
-      }
-      const hashValid = this.verifyEntryHashAgainstRing(
-        'denial',
-        {
-          id: String(row.id),
-          timestamp: String(row.timestamp),
-          actor: String(row.actor),
-          role: String(row.role) as AuditEvent['role'],
-          ...(typeof row.auth_mode === 'string' ? { authMode: row.auth_mode as AuditEvent['authMode'] } : {}),
-          ...(typeof row.client_ip === 'string' ? { clientIp: row.client_ip } : {}),
-          ...(typeof row.request_id === 'string' ? { requestId: row.request_id } : {}),
-          ...(typeof row.user_agent === 'string' ? { userAgent: row.user_agent } : {}),
-          action: String(row.action),
-          targetType: String(row.target_type),
-          targetId: String(row.target_id),
-          outcome: 'denied',
-          detail: String(row.detail),
-          ...(metadata !== undefined ? { metadata } : {}),
-        },
-        String(row.entry_hash),
-      );
-      if (!hashValid) {
-        return { valid: false, checked };
-      }
+      const result = this.verifySingleDenialRow(row);
+      if (result.checked) checked += 1;
+      if (!result.valid) return { valid: false, checked };
     }
     return { valid: true, checked };
   }
@@ -2107,15 +2198,28 @@ export class Store {
           .run(incidentCutoff).changes,
       );
 
-      const lastPrunedAudit = this.db
-        .prepare('SELECT seq, entry_hash FROM audit_log WHERE timestamp < ? ORDER BY seq DESC LIMIT 1')
-        .get(auditCutoff) as Row | undefined;
-      if (lastPrunedAudit) {
+      // Prune strictly the contiguous expired prefix in seq order, stopping at the first unexpired
+      // record so out-of-order clock adjustments never delete entries inside the retention window.
+      const auditOrderRows = this.db
+        .prepare('SELECT seq, timestamp, entry_hash FROM audit_log ORDER BY seq ASC')
+        .all() as Row[];
+      let lastContiguousExpired: { seq: number; entryHash: string } | undefined;
+      for (const row of auditOrderRows) {
+        if (String(row.timestamp) < auditCutoff) {
+          lastContiguousExpired = {
+            seq: Number(row.seq),
+            entryHash: typeof row.entry_hash === 'string' ? row.entry_hash : '',
+          };
+        } else {
+          break;
+        }
+      }
+      if (lastContiguousExpired) {
         auditDeleted = Number(
-          this.db.prepare('DELETE FROM audit_log WHERE seq <= ?').run(Number(lastPrunedAudit.seq)).changes,
+          this.db.prepare('DELETE FROM audit_log WHERE seq <= ?').run(lastContiguousExpired.seq).changes,
         );
-        if (typeof lastPrunedAudit.entry_hash === 'string' && lastPrunedAudit.entry_hash.length > 0) {
-          this.setAuditChainAnchor(lastPrunedAudit.entry_hash);
+        if (lastContiguousExpired.entryHash.length > 0) {
+          this.setAuditChainAnchor(lastContiguousExpired.entryHash);
         }
       }
       const denialsDeleted = Number(
@@ -2194,7 +2298,48 @@ export class Store {
         if (row.snapshot !== null && row.snapshot !== undefined) {
           const snapshot = snapshotSchema.parse(JSON.parse(String(row.snapshot)));
           let snapChanged = false;
+          const placeIdMap = new Map<string, string>();
+          const existingPlaceIds = new Set<string>([
+            ...snapshot.entities.map((e) => e.id),
+            ...(snapshot.access?.scopes.map((s) => s.id) ?? []),
+          ]);
+          const allocOpaquePlaceId = (origId: string): string => {
+            const existing = placeIdMap.get(origId);
+            if (existing) return existing;
+            let candidate = `erased-ref:${createHash('sha256').update(`${id}:${origId}`).digest('hex').slice(0, 12)}`;
+            let suffix = 2;
+            while (existingPlaceIds.has(candidate)) {
+              candidate = `erased-ref:${createHash('sha256').update(`${id}:${origId}:${suffix++}`).digest('hex').slice(0, 12)}`;
+            }
+            placeIdMap.set(origId, candidate);
+            existingPlaceIds.add(candidate);
+            snapChanged = true;
+            return candidate;
+          };
+          for (const entity of snapshot.entities) {
+            if (scrubText(entity.id) !== entity.id) allocOpaquePlaceId(entity.id);
+          }
+          if (snapshot.access) {
+            for (const scope of snapshot.access.scopes) {
+              if (scrubText(scope.id) !== scope.id) allocOpaquePlaceId(scope.id);
+            }
+          }
+          const remapTarget = (target: Snapshot['links'][number]['from']): Snapshot['links'][number]['from'] => {
+            if (typeof target === 'string') return placeIdMap.get(target) ?? target;
+            if ('name' in target) {
+              const nextName = scrubText(target.name);
+              return nextName === target.name ? target : { name: nextName };
+            }
+            return target;
+          };
           const entities = snapshot.entities.map((entity) => {
+            const nextId = placeIdMap.get(entity.id) ?? entity.id;
+            const nextScope = entity.addressScope !== undefined ? (placeIdMap.get(entity.addressScope) ?? entity.addressScope) : undefined;
+            const nextListens = entity.listens?.map((l) => {
+              const nextOn = l.on !== undefined ? (placeIdMap.get(l.on) ?? l.on) : undefined;
+              return nextOn === l.on ? l : { ...l, ...(nextOn !== undefined ? { on: nextOn } : {}) };
+            });
+            const listensChanged = nextListens !== undefined && nextListens.some((l, idx) => l !== entity.listens![idx]);
             const name = scrubText(entity.name);
             const group = scrubOptText(entity.group);
             let attrsChanged = false;
@@ -2212,20 +2357,27 @@ export class Store {
               }
               if (attrsChanged) nextAttrs = out;
             }
-            if (name === entity.name && group === entity.group && !attrsChanged) return entity;
+            if (nextId === entity.id && nextScope === entity.addressScope && !listensChanged && name === entity.name && group === entity.group && !attrsChanged) {
+              return entity;
+            }
             snapChanged = true;
             return {
               ...entity,
+              id: nextId,
               name,
               ...(group !== undefined ? { group } : {}),
+              ...(nextScope !== undefined ? { addressScope: nextScope } : {}),
+              ...(nextListens !== undefined ? { listens: nextListens } : {}),
               ...(nextAttrs !== undefined ? { attributes: nextAttrs } : {}),
             };
           });
           const links = snapshot.links.map((link) => {
+            const nextFrom = remapTarget(link.from);
+            const nextTo = remapTarget(link.to);
             const detail = scrubOptText(link.detail);
-            if (detail === link.detail) return link;
+            if (nextFrom === link.from && nextTo === link.to && detail === link.detail) return link;
             snapChanged = true;
-            return { ...link, ...(detail !== undefined ? { detail } : {}) };
+            return { ...link, from: nextFrom, to: nextTo, ...(detail !== undefined ? { detail } : {}) };
           });
           let access = snapshot.access;
           if (access) {
@@ -2266,20 +2418,32 @@ export class Store {
               };
             });
             const scopes = access.scopes.map((scope) => {
+              const nextId = placeIdMap.get(scope.id) ?? scope.id;
               const name = scrubText(scope.name);
-              if (name === scope.name) return scope;
+              const nextContains = scope.contains?.map((place) => placeIdMap.get(place) ?? place);
+              const containsChanged =
+                nextContains !== undefined && nextContains.some((place, idx) => place !== scope.contains![idx]);
+              if (nextId === scope.id && name === scope.name && !containsChanged) return scope;
               accessChanged = true;
-              return { ...scope, name };
+              return {
+                ...scope,
+                id: nextId,
+                name,
+                ...(nextContains !== undefined ? { contains: nextContains } : {}),
+              };
             });
             const grants = access.grants.map((grant) => {
               const nextIdentity = idMap.get(grant.identity) ?? grant.identity;
+              const nextOn = grant.on.map((place) => placeIdMap.get(place) ?? place);
+              const onChanged = nextOn.some((place, idx) => place !== grant.on[idx]);
               const role = scrubText(grant.role);
               const limits = scrubOptText(grant.limits);
-              if (nextIdentity === grant.identity && role === grant.role && limits === grant.limits) return grant;
+              if (nextIdentity === grant.identity && !onChanged && role === grant.role && limits === grant.limits) return grant;
               accessChanged = true;
               return {
                 ...grant,
                 identity: nextIdentity,
+                on: nextOn,
                 role,
                 ...(limits !== undefined ? { limits } : {}),
               };
