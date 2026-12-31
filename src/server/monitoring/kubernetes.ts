@@ -97,6 +97,7 @@ export interface VerifyHealthOptions {
   signal?: AbortSignal;
   expectedGeneration?: number;
   expectedUid?: string;
+  onBeforePoll?: () => void;
 }
 
 export interface EventFilter {
@@ -2697,6 +2698,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         if (deadlineSignal.aborted) {
           break;
         }
+        options.onBeforePoll?.();
         let inspected: WorkloadInspection;
         try {
           inspected = await client.inspectWorkload(namespace, name, workloadKind, combinedSignal);

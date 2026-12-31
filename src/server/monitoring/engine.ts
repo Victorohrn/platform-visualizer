@@ -2176,14 +2176,14 @@ export class MonitorEngine {
         if (planSnapshot) {
           if (plan.resourceKind === 'Node') {
             const rawNode = planSnapshot.entities.find((e) => e.id === `node:${plan.resourceName}`);
-            if (rawNode && rawNode.status !== 'up') {
+            if (!rawNode || rawNode.status !== 'up') {
               return undefined;
             }
           } else {
             const rawWorkload = planSnapshot.entities.find(
               (e) => e.id === `workload:${plan.resourceUid}`,
             );
-            if (rawWorkload && rawWorkload.status !== 'up') {
+            if (!rawWorkload || rawWorkload.status !== 'up') {
               return undefined;
             }
           }

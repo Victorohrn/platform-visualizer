@@ -3726,6 +3726,7 @@ test('Round 6 / Astra P0-1: cross-alias active remediated_unverified incident at
           operationId: 'op-legacy-unclaimed-b',
           connectorId: connB,
           clusterName: 'Cluster Alias B',
+          targetEntityId: entB.id,
           connectorConfigHash: computeConnectorConfigHash(store.get(connB)!),
         },
       },
@@ -4415,4 +4416,76 @@ test('Round 9 / Astra R8 P1-2: verifyWorkloadHealth returns resourceUid and clus
   });
   assert.equal(missingUid.healthy, false, 'missing metadata.uid must fail closed when expectedUid is provided');
   assert.ok(missingUid.failingReasons.some((r) => r.includes('workload UID unreadable')));
+});
+
+test('Round 14 / Astra R13 P1-2: real verifyWorkloadHealth invokes onBeforePoll before each inspectWorkload GET so down observation during final healthy poll contradicts recovery', async () => {
+  const state = createBadImageRolloutState();
+  state.kubeSystemUid = 'uid-r13-p12';
+  state.deployment.metadata.uid = 'dep-r13-p12';
+  state.deployment.metadata.generation = 2;
+  state.deployment.spec.replicas = 1;
+  state.deployment.status = {
+    observedGeneration: 2,
+    replicas: 1,
+    updatedReplicas: 1,
+    readyReplicas: 0,
+    availableReplicas: 0,
+    unavailableReplicas: 1,
+  };
+  for (const rs of state.replicaSets) {
+    rs.metadata.ownerReferences = [
+      { kind: 'Deployment', name: 'checkout', uid: 'dep-r13-p12', controller: true },
+    ];
+  }
+  state.pods = [
+    {
+      metadata: {
+        name: 'checkout-def222-p1',
+        namespace: 'prod',
+        uid: 'pod-1',
+        labels: { app: 'checkout' },
+        ownerReferences: [{ kind: 'ReplicaSet', name: 'checkout-def222', uid: 'rs-2', controller: true }],
+      },
+      spec: { nodeName: 'worker-1', containers: [{ name: 'app', image: 'checkout:v1.5.0' }] },
+      status: {
+        phase: 'Running',
+        containerStatuses: [{ name: 'app', image: 'checkout:v1.5.0', ready: true, restartCount: 0, state: { running: {} } }],
+      },
+    },
+  ];
+
+  let pollEvents: string[] = [];
+  let depGetCount = 0;
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig-r13-p12.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const rawClient = createKubernetesClient(conn);
+
+  // Wrap inspectWorkload on the real verifyWorkloadHealth? No — test real verifyWorkloadHealth directly!
+  // On poll 1 deployment is unhealthy (readyReplicas=0); between poll 1 and poll 2 it becomes healthy,
+  // and onBeforePoll fires synchronously before EACH inspectWorkload GET!
+  const result = await rawClient.verifyWorkloadHealth('prod', 'checkout', 'Deployment', {
+    timeoutMs: 1_000,
+    pollIntervalMs: 15,
+    expectedUid: 'dep-r13-p12',
+    expectedGeneration: 2,
+    onBeforePoll: () => {
+      depGetCount += 1;
+      pollEvents.push(`before-poll-${depGetCount}`);
+      if (depGetCount === 2) {
+        state.deployment.status = {
+          observedGeneration: 2,
+          replicas: 1,
+          updatedReplicas: 1,
+          readyReplicas: 1,
+          availableReplicas: 1,
+          unavailableReplicas: 0,
+        };
+      }
+    },
+  });
+  assert.equal(result.healthy, true);
+  assert.deepEqual(pollEvents, ['before-poll-1', 'before-poll-2'], 'onBeforePoll must run synchronously before each poll');
 });
