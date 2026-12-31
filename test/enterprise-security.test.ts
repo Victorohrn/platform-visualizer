@@ -31,7 +31,7 @@ import {
   isHashedPushToken,
   parseAes256Key,
 } from '../src/server/crypto.ts';
-import { assertSafeEgressUrl, checkDisallowedIp } from '../src/server/egress.ts';
+import { assertSafeEgressUrl, checkDisallowedIp, safeReadLocalFile } from '../src/server/egress.ts';
 import { globMatches } from '../src/server/glob.ts';
 import { request } from '../src/server/io.ts';
 import { Platform } from '../src/server/platform.ts';
@@ -2628,31 +2628,46 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
     s2b.close();
 
     // 2c. Scheme-qualified identifiers (mac:, machine-id:, aws:) MUST still rekey reserved/exclusive keys
-    //     while preserving their protected prefixes, and matching network `cidr` values must be scrubbed.
+    //     while preserving their protected prefixes, and matching network `cidr` values must be rekeyed
+    //     to a shared opaque token so networks merged by range stay merged across connectors.
     const d2c = mkdtempSync(join(rootTmp, 'r10-scheme-qualified-'));
     const s2c = new Store(d2c);
     const awsId = s2c.create({ type: 'aws', name: 'AWS', enabled: true, intervalMinutes: 15, config: {} });
+    const invNetId = s2c.create({ type: 'inventory', name: 'InvNet', enabled: true, intervalMinutes: 15, config: {} });
     s2c.recordSuccess(
       awsId,
       {
         entities: [
           {
             id: 'host:1',
-            kind: 'vm',
+            kind: 'server',
             name: 'prod-box',
             keys: [
               'mac:aa:bb:cc:dd:ee:ff',
               'machine-id:4c4c4544004a3510',
               'aws:arn:aws:iam::123456789012:user/dana',
+              'host:shared-srv',
             ],
             status: 'up',
           },
           { id: 'net:solo', kind: 'network', name: 'host-route', cidr: '10.77.0.1/32', status: 'up' },
         ],
-        links: [],
+        links: [{ from: 'host:1', to: 'net:solo', relation: 'attached_to' }],
       },
       [],
     );
+    s2c.recordSuccess(
+      invNetId,
+      {
+        entities: [
+          { id: 'srv:1', kind: 'server', name: 'prod-box', keys: ['host:shared-srv'], status: 'up' },
+          { id: 'net:dup', kind: 'network', name: 'host-route-dup', cidr: '10.77.0.1/32', status: 'up' },
+        ],
+        links: [{ from: 'srv:1', to: 'net:dup', relation: 'attached_to' }],
+      },
+      [],
+    );
+    assert.equal(resolveSources(s2c.snapshots()).topology.entities.filter((e) => e.kind === 'network').length, 1);
     const rMac = s2c.eraseIdentityData('mac:aa:bb:cc:dd:ee:ff');
     const rMid = s2c.eraseIdentityData('machine-id:4c4c4544004a3510');
     const rAws = s2c.eraseIdentityData('aws:arn:aws:iam::123456789012:user/dana');
@@ -2660,17 +2675,59 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
     assert.equal(rMac.snapshotsUpdated, 1, 'scheme-qualified mac: identifier must rekey');
     assert.equal(rMid.snapshotsUpdated, 1, 'scheme-qualified machine-id: identifier must rekey');
     assert.equal(rAws.snapshotsUpdated, 1, 'scheme-qualified aws: identifier must rekey');
-    assert.equal(rCidr.snapshotsUpdated, 1, 'matching network cidr must be scrubbed');
-    const hostKeysAfter = s2c.snapshots()[0]!.snapshot.entities[0]!.keys!;
+    assert.equal(rCidr.snapshotsUpdated, 2, 'matching network cidr must be rekeyed across both connectors');
+    const hostKeysAfter = s2c.snapshots().find((s) => s.connectorId === awsId)!.snapshot.entities[0]!.keys!;
     assert.match(hostKeysAfter[0]!, /^mac:erased-key:[0-9a-f]{12}$/);
     assert.match(hostKeysAfter[1]!, /^machine-id:erased-key:[0-9a-f]{12}$/);
     assert.match(hostKeysAfter[2]!, /^aws:erased-key:[0-9a-f]{12}$/);
-    assert.equal(s2c.snapshots()[0]!.snapshot.entities[1]!.cidr, undefined, 'matching cidr must be omitted');
+    const cidrAfterAws = s2c.snapshots().find((s) => s.connectorId === awsId)!.snapshot.entities[1]!.cidr!;
+    const cidrAfterInv = s2c.snapshots().find((s) => s.connectorId === invNetId)!.snapshot.entities[1]!.cidr!;
+    assert.match(cidrAfterAws, /^erased-cidr:[0-9a-f]{12}$/, 'matching cidr must become opaque erased-cidr token');
+    assert.equal(cidrAfterAws, cidrAfterInv, 'matching cidr must share one opaque token across connectors');
+    assert.equal(
+      resolveSources(s2c.snapshots()).topology.entities.filter((e) => e.kind === 'network').length,
+      1,
+      'networks merged by range must remain 1 network after cidr erasure',
+    );
     assert.doesNotMatch(
       JSON.stringify(s2c.snapshots()),
       /aa:bb:cc:dd:ee:ff|4c4c4544004a3510|123456789012:user\/dana|10\.77\.0\.1/i,
     );
     s2c.close();
+
+    // 2e. Ambiguous unscoped private IP held by two hosts without modelled networks must stay external (no false edges)
+    const d2e = mkdtempSync(join(rootTmp, 'r11-ambiguous-unscoped-'));
+    const s2e = new Store(d2e);
+    const invAmbId = s2e.create({ type: 'inventory', name: 'InvAmb', enabled: true, intervalMinutes: 15, config: {} });
+    s2e.recordSuccess(
+      invAmbId,
+      {
+        entities: [
+          { id: 'vm:a', kind: 'vm', name: 'host-a', addresses: ['192.168.1.10'], status: 'up' },
+          { id: 'vm:b', kind: 'vm', name: 'host-b', addresses: ['192.168.1.10'], status: 'up' },
+          { id: 'svc:v', kind: 'service', name: 'viewer', status: 'up' },
+        ],
+        links: [{ from: 'svc:v', to: { address: '192.168.1.10', port: 443 }, relation: 'connects_to' }],
+      },
+      [],
+    );
+    const pre2e = resolveSources(s2e.snapshots());
+    assert.equal(pre2e.topology.entities.filter((e) => e.kind === 'external').length, 1);
+    assert.equal(pre2e.topology.links.length, 1);
+    const init2e = diffTopologyStates(undefined, pre2e.topology, new Map([[invAmbId, 'inventory']]), '2026-12-30T00:00:00.000Z');
+    s2e.saveEntityStates(init2e.next);
+    s2e.eraseIdentityData('192.168.1.10');
+    const post2e = resolveSources(s2e.snapshots());
+    assert.equal(post2e.topology.entities.filter((e) => e.kind === 'external').length, 1, 'ambiguous unscoped private IP must remain 1 external entity');
+    assert.equal(post2e.topology.links.length, 1, 'ambiguous unscoped private IP must NOT gain false connects_to edges to both holders');
+    const postDiff2e = diffTopologyStates(s2e.getEntityStates()!, post2e.topology, new Map([[invAmbId, 'inventory']]), '2026-12-30T00:10:00.000Z');
+    assert.equal(
+      postDiff2e.changes.filter((c) => c.changeType === 'appeared' || c.changeType === 'disappeared').length,
+      0,
+      'ambiguous unscoped private IP erasure must produce zero churn',
+    );
+    assert.doesNotMatch(JSON.stringify(s2e.snapshots()), /192\.168\.1\.10/);
+    s2e.close();
 
     // 2d. Ambiguous scoped private IP across two containers sharing addressScope must preserve both real edges (0 churn)
     const d2d = mkdtempSync(join(rootTmp, 'r10-scoped-multi-host-'));
@@ -2997,5 +3054,23 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
     } finally {
       server.close();
     }
+  });
+
+  test('safeReadLocalFile rejects named pipes (FIFOs) immediately without blocking', async () => {
+    const fifoDir = mkdtempSync(join(rootTmp, 'r11-fifo-'));
+    const fifoPath = join(fifoDir, 'pipe');
+    execFileSync('mkfifo', [fifoPath]);
+    const started = Date.now();
+    await assert.rejects(
+      () => safeReadLocalFile(fifoPath, 'FIFO test', 1024, { PV_ALLOW_LOCAL_HOST_ACCESS: 'true' }),
+      /not a regular file/,
+    );
+    assert.ok(Date.now() - started < 1000, 'safeReadLocalFile must reject FIFOs without blocking');
+    const regularPath = join(fifoDir, 'regular.txt');
+    writeFileSync(regularPath, 'hello-regular-file', 'utf8');
+    const content = await safeReadLocalFile(regularPath, 'Regular file test', 1024, {
+      PV_ALLOW_LOCAL_HOST_ACCESS: 'true',
+    });
+    assert.equal(content, 'hello-regular-file');
   });
 });

@@ -2506,6 +2506,7 @@ export class Store {
     const globalKeyMap = new Map<string, string>();
     const globalAddrMap = new Map<string, string>();
     const scopedPrivateAddrMap = new Map<string, string>();
+    const globalCidrMap = new Map<string, string>();
     const globalRedundantMap = new Map<string, string>();
     const globalNameMap = new Map<string, string>();
     const preResolvedEntityIds = new Set<string>();
@@ -2607,6 +2608,7 @@ export class Store {
       const preSources: Source[] = [];
       const existingGlobalKeys = new Set<string>();
       const existingGlobalAddrs = new Set<string>();
+      const existingGlobalCidrs = new Set<string>();
       const existingGlobalRedundant = new Set<string>();
       const existingGlobalNames = new Set<string>();
       for (const row of connRows) {
@@ -2620,6 +2622,7 @@ export class Store {
           if (enabled) preSources.push({ connectorId: id, connectorType: type, snapshot: snap });
           for (const e of snap.entities) {
             existingGlobalNames.add(e.name.toLowerCase());
+            if (e.cidr) existingGlobalCidrs.add(e.cidr);
             for (const k of e.keys ?? []) existingGlobalKeys.add(k);
             for (const a of e.addresses ?? []) existingGlobalAddrs.add(normalizeAddress(a));
             for (const l of e.listens ?? []) {
@@ -2683,6 +2686,36 @@ export class Store {
               }
             }
           }
+        }
+      }
+      // Conversely, when two or more unscoped hosts without a covering network hold the same
+      // private IP, the resolver treats that IP as ambiguous (resolving links to an external host).
+      // Give each such holder a distinct host-scoped token so erasing the IP does not turn it into
+      // a shared hostname that falsely connects the viewer to every holder.
+      const unscopedPrivateHoldersByAddr = new Map<string, Set<string>>();
+      for (const [connId, snap] of parsedSnapshots) {
+        for (const entity of snap.entities) {
+          if (entity.addressScope !== undefined) continue;
+          const entityRoot = preContext.lookup(connId, entity.id);
+          if (!entityRoot) continue;
+          for (const rawAddr of entity.addresses ?? []) {
+            const norm = normalizeAddress(rawAddr);
+            if (classify(norm) !== 'private') continue;
+            if (unscopedHostPrivateAddrs.has(`${entityRoot}\0${norm}`)) continue;
+            if (preContext.coveringNetwork(entityRoot, norm) !== undefined) continue;
+            let holders = unscopedPrivateHoldersByAddr.get(norm);
+            if (!holders) {
+              holders = new Set<string>();
+              unscopedPrivateHoldersByAddr.set(norm, holders);
+            }
+            holders.add(entityRoot);
+          }
+        }
+      }
+      const ambiguousUnscopedPrivateHolders = new Set<string>();
+      for (const [norm, holders] of unscopedPrivateHoldersByAddr) {
+        if (holders.size > 1) {
+          for (const hostRoot of holders) ambiguousUnscopedPrivateHolders.add(`${hostRoot}\0${norm}`);
         }
       }
 
@@ -2749,7 +2782,17 @@ export class Store {
         const norm = normalizeAddress(addr);
         if (!root || classify(norm) !== 'private') return undefined;
         if (unscopedHostPrivateAddrs.has(`${root}\0${norm}`)) return undefined;
-        return preContext.coveringNetwork(root, norm);
+        const covering = preContext.coveringNetwork(root, norm);
+        if (covering !== undefined) return covering;
+        if (ambiguousUnscopedPrivateHolders.has(`${root}\0${norm}`)) return `host:${root}`;
+        return undefined;
+      };
+      const remapSharedCidr = (cidr: string): string => {
+        const key = cidr.trim().toLowerCase();
+        const existing = globalCidrMap.get(key);
+        if (existing) return existing;
+        if (scrubText(cidr) === cidr) return cidr;
+        return allocOpaque(globalCidrMap, existingGlobalCidrs, 'erased-cidr', 'global-cidr', key);
       };
       const remapEntityName = (name: string): string => {
         const lower = name.toLowerCase();
@@ -2873,8 +2916,8 @@ export class Store {
                   };
             });
             const listensChanged = nextListens !== undefined && nextListens.some((l, idx) => l !== entity.listens![idx]);
-            const cidrMatched = entity.cidr !== undefined && scrubText(entity.cidr) !== entity.cidr;
-            const nextCidr = cidrMatched ? undefined : entity.cidr;
+            const nextCidr = entity.cidr !== undefined ? remapSharedCidr(entity.cidr) : undefined;
+            const cidrChanged = nextCidr !== entity.cidr;
             const name = remapEntityName(entity.name);
             const group = scrubOptText(entity.group);
             const attrsRes = entity.attributes
@@ -2886,7 +2929,7 @@ export class Store {
               !keysChanged &&
               !addressesChanged &&
               !listensChanged &&
-              !cidrMatched &&
+              !cidrChanged &&
               name === entity.name &&
               group === entity.group &&
               !attrsRes.changed
@@ -2894,9 +2937,8 @@ export class Store {
               return entity;
             }
             snapChanged = true;
-            const { cidr: _omittedCidr, ...entityRest } = entity;
             return {
-              ...entityRest,
+              ...entity,
               id: nextId,
               name,
               ...(nextCidr !== undefined ? { cidr: nextCidr } : {}),

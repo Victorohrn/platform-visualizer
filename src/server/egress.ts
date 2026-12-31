@@ -1,4 +1,5 @@
 import { lookup as dnsLookup, type LookupAllOptions, type LookupOneOptions } from 'node:dns';
+import { constants as fsConstants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { BlockList, isIP } from 'node:net';
 import { isEnterpriseMode } from './crypto.ts';
@@ -76,7 +77,8 @@ export async function safeReadLocalFile(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<string> {
   assertLocalHostAccessAllowed(capability, env);
-  const handle = await open(filePath, 'r');
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOCTTY ?? 0);
+  const handle = await open(filePath, openFlags);
   try {
     const info = await handle.stat();
     if (!info.isFile()) {
