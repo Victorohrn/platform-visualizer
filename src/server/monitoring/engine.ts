@@ -49,6 +49,7 @@ import {
   computeConnectorConfigHash,
   defaultK8sClientFactory,
   entityMatchesCanonicalTargetKey,
+  pinnedRawTargetStillHealthy,
   resolveK8sTarget,
   resumePlaybookAgent,
   runPlaybookAgent,
@@ -117,9 +118,10 @@ export function computeFailureScopeKey(
   topology: Topology,
   connectors: StoredConnector[],
   snapshots?: readonly StoredSnapshotEntry[],
+  store?: Store,
 ): string {
   const k8sConnectorIds = new Set(connectors.filter((c) => c.type === 'kubernetes').map((c) => c.id));
-  const k8sTarget = resolveK8sTarget(entity, topology);
+  const k8sTarget = resolveK8sTarget(entity, topology, store, connectors);
   const primary = k8sTarget?.entity ?? entity;
   const entityK8sSources = new Set(
     [...primary.sources, ...entity.sources].filter((id) => k8sConnectorIds.has(id)),
@@ -1236,7 +1238,9 @@ export class MonitorEngine {
               incident.plannedRemediations.some((r) => r.executionPlan !== undefined);
             if (requiresK8sLiveVerify) {
               const inspected = incident.inspectedTarget;
-              const hasPlannedRemediation = incident.plannedRemediations.length > 0;
+              const hasNonSkippedRemediation = incident.plannedRemediations.some(
+                (r) => r.status !== 'skipped',
+              );
               if (
                 !inspected ||
                 !inspected.resourceKind ||
@@ -1251,10 +1255,10 @@ export class MonitorEngine {
                 if (!inspected.resourceUid) {
                   continue;
                 }
-                if (!inspected.clusterUid && hasPlannedRemediation) {
+                if (!inspected.clusterUid && hasNonSkippedRemediation) {
                   continue;
                 }
-              } else if ((!inspected.clusterUid || !inspected.resourceUid) && hasPlannedRemediation) {
+              } else if ((!inspected.clusterUid || !inspected.resourceUid) && hasNonSkippedRemediation) {
                 continue;
               }
               const liveTarget = entityById.get(inspected.entityId);
@@ -1305,46 +1309,21 @@ export class MonitorEngine {
             }
 
             if (incident.inspectedTarget) {
-              const pinned = incident.inspectedTarget;
-              if (
-                !pinned.connectorId ||
-                !pinned.connectorConfigHash ||
-                !pinned.pinnedRawIds ||
-                pinned.pinnedRawIds.length === 0
-              ) {
-                continue;
-              }
-              const pinnedConn = connectorById.get(pinned.connectorId);
-              if (
-                !pinnedConn ||
-                pinnedConn.type !== 'kubernetes' ||
-                !pinnedConn.enabled ||
-                Boolean(pinnedConn.lastError) ||
-                computeConnectorConfigHash(pinnedConn) !== pinned.connectorConfigHash
-              ) {
-                continue;
-              }
-              const pinnedSuccessMs = pinnedConn.lastSuccessAt
-                ? Date.parse(pinnedConn.lastSuccessAt)
-                : Number.NaN;
-              if (!Number.isFinite(pinnedSuccessMs) || pinnedSuccessMs <= referenceMs) {
-                continue;
-              }
-              const pinnedSnapEntry = snapshotByConnectorId.get(pinnedConn.id);
-              if (!pinnedSnapEntry || pinnedSnapEntry.stale) {
-                continue;
-              }
               resolvedMembersByEntity ??= resolveSources(snapshots).entityMembers;
-              const members = resolvedMembersByEntity.get(entity.id);
-              const pinnedStillPresentAndUp = pinned.pinnedRawIds.every((rawId) => {
-                const raw = pinnedSnapEntry.snapshot.entities.find((e) => e.id === rawId);
-                if (!raw || raw.status !== 'up') return false;
-                if (members !== undefined) {
-                  return members.some((m) => m.connectorId === pinnedConn.id && m.foundId === rawId);
-                }
-                return entity.id === `${pinnedConn.id}:${rawId}`;
-              });
-              if (!pinnedStillPresentAndUp) {
+              if (
+                !pinnedRawTargetStillHealthy(
+                  entity,
+                  incident.inspectedTarget,
+                  connectors,
+                  this.store,
+                  {
+                    referenceMs,
+                    snapshots,
+                    snapshotByConnectorId,
+                    resolvedMembersByEntity,
+                  },
+                )
+              ) {
                 continue;
               }
             }
@@ -1485,7 +1464,7 @@ export class MonitorEngine {
         const playbook = matchPlaybook(playbooks, entity, connectorTypes);
         if (!playbook) continue;
 
-        const targetKey = computeCanonicalTargetKey(entity, topology, connectors);
+        const targetKey = computeCanonicalTargetKey(entity, topology, connectors, this.store);
         if (this.targetQueues.has(targetKey)) continue;
 
         // Deduplicate against an already-active incident on the same canonicalTargetKey.
@@ -1545,7 +1524,7 @@ export class MonitorEngine {
           : now;
         const triggerReason =
           changeByEntity.get(entity.id)?.summary ?? `${entity.name} detected as ${entity.status}`;
-        const scopeKey = computeFailureScopeKey(entity, topology, connectors, snapshots);
+        const scopeKey = computeFailureScopeKey(entity, topology, connectors, snapshots, this.store);
 
         candidatesByTarget.set(targetKey, {
           entity,
@@ -1802,7 +1781,7 @@ export class MonitorEngine {
       }
     }
 
-    const targetKey = computeCanonicalTargetKey(entity, topology, connectors);
+    const targetKey = computeCanonicalTargetKey(entity, topology, connectors, this.store);
     const existingActive = this.store.getActiveIncidentByTargetKey(targetKey);
     if (existingActive) {
       throw new MonitoringConflictError(
@@ -2099,12 +2078,12 @@ export class MonitorEngine {
             .filter((type): type is string => Boolean(type)),
         ),
       ];
-      const targetKey = computeCanonicalTargetKey(entity, topology, connectors);
+      const targetKey = computeCanonicalTargetKey(entity, topology, connectors, this.store);
       if (!matchPlaybook(playbooks, entity, connectorTypes) && !activeTargetKeys.has(targetKey)) {
         continue;
       }
 
-      const scopeKey = computeFailureScopeKey(entity, topology, connectors, snapshots);
+      const scopeKey = computeFailureScopeKey(entity, topology, connectors, snapshots, this.store);
       let targets = countsByScope.get(scopeKey);
       if (!targets) {
         targets = new Set();
@@ -2113,7 +2092,7 @@ export class MonitorEngine {
       targets.add(targetKey);
 
       addAlias(scopeKey, scopeKey);
-      const k8sTarget = resolveK8sTarget(entity, topology);
+      const k8sTarget = resolveK8sTarget(entity, topology, this.store, connectors);
       const clusterKey = computeClusterKey(entity, k8sTarget, topology, connectors);
       addAlias(scopeKey, clusterKey);
       if (clusterKey.startsWith('api:')) {
@@ -2175,7 +2154,9 @@ export class MonitorEngine {
     const verificationTargets: VerificationTarget[] = [];
     if (isInvestigatedK8s) {
       const inspected = fresh.inspectedTarget;
-      const hasPlannedRemediation = fresh.plannedRemediations.length > 0;
+      const hasNonSkippedRemediation = fresh.plannedRemediations.some(
+        (r) => r.status !== 'skipped',
+      );
       if (
         !inspected ||
         !inspected.resourceKind ||
@@ -2190,10 +2171,10 @@ export class MonitorEngine {
         if (!inspected.resourceUid) {
           return undefined;
         }
-        if (!inspected.clusterUid && hasPlannedRemediation) {
+        if (!inspected.clusterUid && hasNonSkippedRemediation) {
           return undefined;
         }
-      } else if ((!inspected.clusterUid || !inspected.resourceUid) && hasPlannedRemediation) {
+      } else if ((!inspected.clusterUid || !inspected.resourceUid) && hasNonSkippedRemediation) {
         return undefined;
       }
       verificationTargets.push({
@@ -2438,7 +2419,15 @@ export class MonitorEngine {
       }
 
       const expectedTargetKey = latestIncident.canonicalTargetKey ?? `entity:${latestIncident.entityId}`;
-      if (!entityMatchesCanonicalTargetKey(liveEntity, expectedTargetKey, liveTopology, liveConnectors)) {
+      if (
+        !entityMatchesCanonicalTargetKey(
+          liveEntity,
+          expectedTargetKey,
+          liveTopology,
+          liveConnectors,
+          this.store,
+        )
+      ) {
         return undefined;
       }
 
@@ -2502,7 +2491,7 @@ export class MonitorEngine {
           : liveEntity;
         if (!sourceEntity) return undefined;
 
-        if (!sourceRoutesToPlanTarget(sourceEntity, target, liveTopology)) {
+        if (!sourceRoutesToPlanTarget(sourceEntity, target, liveTopology, this.store)) {
           return undefined;
         }
         if (

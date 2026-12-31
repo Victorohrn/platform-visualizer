@@ -31,9 +31,9 @@ import {
 } from '../../shared/monitoring.ts';
 import { generateAiJson, prepareAiConfig, type AiPrompts } from '../ai.ts';
 import { remediationAuthPolicyError, type ActorContext, type AuthConfig } from '../auth.ts';
-import { messageOf, text, type Config } from '../connectors/contract.ts';
+import { messageOf, text, type Config, type Snapshot } from '../connectors/contract.ts';
 import { HttpError } from '../io.ts';
-import { resolveSources } from '../resolve.ts';
+import { resolveSources, type ResolvedEntityMember } from '../resolve.ts';
 import type {
   BeginRemediationExecutionResult,
   ClaimReconciledTargetResult,
@@ -250,8 +250,159 @@ function collectReachableWorkloads(sourceEntity: Entity, topology: Topology): En
   return workloads;
 }
 
-export function resolveK8sTarget(entity: Entity, topology: Topology): K8sTarget | undefined {
+function extractClusterUidFromSnapshot(snap: Snapshot): string | undefined {
+  const uids = new Set<string>();
+  for (const e of snap.entities) {
+    if (e.kind !== 'cluster' && e.id !== 'cluster') continue;
+    for (const key of e.keys ?? []) {
+      if (key.startsWith('k8s-cluster:')) {
+        const uid = key.slice('k8s-cluster:'.length).trim();
+        if (uid.length > 0) uids.add(uid);
+      }
+    }
+  }
+  return uids.size === 1 ? [...uids][0] : undefined;
+}
+
+export function extractSnapshotClusterUid(store: Store, connectorId: string): string | undefined {
+  const snap = store.snapshot(connectorId);
+  if (!snap) return undefined;
+  return extractClusterUidFromSnapshot(snap);
+}
+
+export function extractSnapshotNodeName(
+  store: Store,
+  connectorId: string,
+  entityId: string,
+): string | undefined {
+  const snap = store.snapshot(connectorId);
+  const resolvedMembers = resolveSources(store.snapshots()).entityMembers.get(entityId);
+  if (resolvedMembers !== undefined) {
+    const nodeNames = [
+      ...new Set(
+        resolvedMembers
+          .filter(
+            (m) =>
+              m.connectorId === connectorId &&
+              m.kind === 'server' &&
+              m.foundId.startsWith('node:'),
+          )
+          .map((m) => m.foundId.slice('node:'.length))
+          .filter((name) => name.length > 0),
+      ),
+    ];
+    if (nodeNames.length === 1) {
+      const name = nodeNames[0]!;
+      if (snap && !snap.entities.some((e) => e.id === `node:${name}`)) {
+        return undefined;
+      }
+      return name;
+    }
+    return undefined;
+  }
+  const prefixed = `${connectorId}:node:`;
+  const rawName = entityId.startsWith(prefixed)
+    ? entityId.slice(prefixed.length)
+    : entityId.startsWith('node:')
+      ? entityId.slice('node:'.length)
+      : undefined;
+  if (!rawName) return undefined;
+  if (snap) {
+    return snap.entities.some((e) => e.id === `node:${rawName}`) ? rawName : undefined;
+  }
+  return rawName;
+}
+
+export function pinnedRawTargetStillHealthy(
+  entity: Entity,
+  pinned: InspectedTarget,
+  connectors: readonly StoredConnector[],
+  store: Store,
+  options?: {
+    referenceMs?: number;
+    snapshots?: readonly { connectorId: string; snapshot: Snapshot; stale?: boolean }[];
+    snapshotByConnectorId?: ReadonlyMap<
+      string,
+      { connectorId: string; snapshot: Snapshot; stale?: boolean }
+    >;
+    resolvedMembersByEntity?: ReadonlyMap<string, readonly ResolvedEntityMember[]>;
+  },
+): boolean {
+  if (
+    !pinned.connectorId ||
+    !pinned.connectorConfigHash ||
+    !pinned.pinnedRawIds ||
+    pinned.pinnedRawIds.length === 0
+  ) {
+    return false;
+  }
+  const pinnedConn = connectors.find((c) => c.id === pinned.connectorId);
+  if (
+    !pinnedConn ||
+    pinnedConn.type !== 'kubernetes' ||
+    !pinnedConn.enabled ||
+    Boolean(pinnedConn.lastError) ||
+    computeConnectorConfigHash(pinnedConn) !== pinned.connectorConfigHash
+  ) {
+    return false;
+  }
+  if (options?.referenceMs !== undefined) {
+    const pinnedSuccessMs = pinnedConn.lastSuccessAt
+      ? Date.parse(pinnedConn.lastSuccessAt)
+      : Number.NaN;
+    if (!Number.isFinite(pinnedSuccessMs) || pinnedSuccessMs <= options.referenceMs) {
+      return false;
+    }
+  }
+  const snapshots = options?.snapshots ?? store.snapshots();
+  const pinnedSnapEntry = options?.snapshotByConnectorId
+    ? options.snapshotByConnectorId.get(pinnedConn.id)
+    : snapshots.find((s) => s.connectorId === pinnedConn.id);
+  if (!pinnedSnapEntry || pinnedSnapEntry.stale) {
+    return false;
+  }
+  if (
+    pinned.clusterUid &&
+    extractClusterUidFromSnapshot(pinnedSnapEntry.snapshot) !== pinned.clusterUid
+  ) {
+    return false;
+  }
+  const resolvedMembersByEntity =
+    options?.resolvedMembersByEntity ?? resolveSources([...snapshots]).entityMembers;
+  const members = resolvedMembersByEntity.get(entity.id);
+  return pinned.pinnedRawIds.every((rawId) => {
+    const raw = pinnedSnapEntry.snapshot.entities.find((e) => e.id === rawId);
+    if (!raw || raw.status !== 'up') return false;
+    if (members !== undefined) {
+      return members.some((m) => m.connectorId === pinnedConn.id && m.foundId === rawId);
+    }
+    return entity.id === `${pinnedConn.id}:${rawId}`;
+  });
+}
+
+export function resolveK8sTarget(
+  entity: Entity,
+  topology: Topology,
+  store?: Store,
+  connectors?: StoredConnector[],
+): K8sTarget | undefined {
   if (entity.kind === 'server') {
+    if (store && connectors) {
+      const sourceIds = new Set(entity.sources);
+      const k8sConn =
+        connectors.find((c) => c.type === 'kubernetes' && c.enabled && sourceIds.has(c.id)) ??
+        connectors.find((c) => c.type === 'kubernetes' && sourceIds.has(c.id));
+      if (!k8sConn) {
+        return undefined;
+      }
+      if (store.snapshot(k8sConn.id)) {
+        const rawNodeName = extractSnapshotNodeName(store, k8sConn.id, entity.id);
+        if (!rawNodeName) {
+          return undefined;
+        }
+        return { targetKind: 'node', nodeName: rawNodeName, entity };
+      }
+    }
     return { targetKind: 'node', nodeName: entity.name, entity };
   }
   if (entity.kind === 'workload') {
@@ -286,15 +437,19 @@ export function resolveK8sTarget(entity: Entity, topology: Topology): K8sTarget 
 
 export function sourceRoutesToPlanTarget(
   sourceEntity: Entity,
-  plan: Pick<ExecutionPlan, 'resourceKind' | 'resourceName' | 'namespace' | 'targetEntityId'>,
+  plan: Pick<ExecutionPlan, 'resourceKind' | 'resourceName' | 'namespace' | 'targetEntityId'> & {
+    connectorId?: string;
+  },
   topology: Topology,
+  store?: Store,
 ): boolean {
   if (plan.resourceKind === 'Node') {
-    return (
-      sourceEntity.kind === 'server' &&
-      sourceEntity.name === plan.resourceName &&
-      (!plan.targetEntityId || sourceEntity.id === plan.targetEntityId)
-    );
+    if (sourceEntity.kind !== 'server') return false;
+    if (plan.targetEntityId && sourceEntity.id !== plan.targetEntityId) return false;
+    if (store && plan.connectorId && store.snapshot(plan.connectorId)) {
+      return extractSnapshotNodeName(store, plan.connectorId, sourceEntity.id) === plan.resourceName;
+    }
+    return sourceEntity.name === plan.resourceName;
   }
   const matchesWorkload = (w: Entity): boolean =>
     parseWorkloadKind(w.attributes.Type) === plan.resourceKind &&
@@ -541,8 +696,9 @@ export function computeCanonicalTargetKey(
   entity: Entity,
   topology: Topology,
   connectors: StoredConnector[],
+  store?: Store,
 ): string {
-  const k8sTarget = resolveK8sTarget(entity, topology);
+  const k8sTarget = resolveK8sTarget(entity, topology, store, connectors);
   if (k8sTarget) {
     const sourceIds = new Set<string>([...k8sTarget.entity.sources, ...entity.sources]);
     const connector = connectors.find((c) => c.type === 'kubernetes' && sourceIds.has(c.id));
@@ -562,8 +718,9 @@ export function entityMatchesCanonicalTargetKey(
   expectedTargetKey: string,
   topology: Topology,
   connectors: StoredConnector[],
+  store?: Store,
 ): boolean {
-  if (computeCanonicalTargetKey(entity, topology, connectors) === expectedTargetKey) {
+  if (computeCanonicalTargetKey(entity, topology, connectors, store) === expectedTargetKey) {
     return true;
   }
   if (entity.kind === 'service' || entity.kind === 'ingress') {
@@ -737,6 +894,7 @@ async function withOrderedLocks<T>(
 
 function hydrateDiagnosticState(incident: Incident, deps: AgentDependencies): DiagnosticState {
   const topology = deps.topology();
+  const connectors = deps.connectors();
   const targetEntity = topology.entities.find((e) => e.id === incident.entityId);
   const pinnedTargetEntityId =
     incident.plannedRemediations.find((r) => r.executionPlan?.targetEntityId)?.executionPlan
@@ -744,11 +902,32 @@ function hydrateDiagnosticState(incident: Incident, deps: AgentDependencies): Di
   let k8sTarget: K8sTarget | undefined;
   if (incident.inspectedTarget && !incident.inspectedTarget.resourceKind) {
     k8sTarget = undefined;
+  } else if (
+    incident.inspectedTarget?.resourceKind === 'Node' &&
+    incident.inspectedTarget.resourceName
+  ) {
+    const nodeEntity = pinnedTargetEntityId
+      ? topology.entities.find((e) => e.id === pinnedTargetEntityId)
+      : targetEntity;
+    if (nodeEntity && nodeEntity.kind === 'server') {
+      k8sTarget = {
+        targetKind: 'node',
+        nodeName: incident.inspectedTarget.resourceName,
+        entity: nodeEntity,
+      };
+    } else {
+      k8sTarget = undefined;
+    }
   } else if (pinnedTargetEntityId) {
     if (pinnedTargetEntityId !== incident.entityId) {
       const pinnedTargetEntity = topology.entities.find((e) => e.id === pinnedTargetEntityId);
       if (pinnedTargetEntity && targetEntity) {
-        const pinnedResolved = resolveK8sTarget(pinnedTargetEntity, topology);
+        const pinnedResolved = resolveK8sTarget(
+          pinnedTargetEntity,
+          topology,
+          deps.store,
+          connectors,
+        );
         if (pinnedResolved?.targetKind === 'workload') {
           k8sTarget = { ...pinnedResolved, routedFrom: targetEntity };
         } else {
@@ -758,10 +937,14 @@ function hydrateDiagnosticState(incident: Incident, deps: AgentDependencies): Di
         k8sTarget = undefined;
       }
     } else {
-      k8sTarget = targetEntity ? resolveK8sTarget(targetEntity, topology) : undefined;
+      k8sTarget = targetEntity
+        ? resolveK8sTarget(targetEntity, topology, deps.store, connectors)
+        : undefined;
     }
   } else {
-    k8sTarget = targetEntity ? resolveK8sTarget(targetEntity, topology) : undefined;
+    k8sTarget = targetEntity
+      ? resolveK8sTarget(targetEntity, topology, deps.store, connectors)
+      : undefined;
   }
   const unsupportedWorkloadKind =
     targetEntity &&
@@ -1394,6 +1577,17 @@ function planRemediations(
       };
     }
 
+    if (
+      incident.inspectedTarget?.clusterUid &&
+      workload.clusterUid &&
+      workload.clusterUid !== incident.inspectedTarget.clusterUid
+    ) {
+      return {
+        planned: [],
+        decisionSummary: `Skipped remediation because live Kubernetes cluster UID (${workload.clusterUid}) does not match originally pinned cluster UID (${incident.inspectedTarget.clusterUid}); refusing cross-cluster mutation.`,
+      };
+    }
+
     const mutationIneligibilityReason = getWorkloadMutationIneligibilityReason(workload);
     if (mutationIneligibilityReason) {
       return {
@@ -1698,6 +1892,38 @@ function planRemediations(
         decisionSummary: state.nodeInspectionError
           ? `Skipped node remediation because live Kubernetes node inspection failed (${state.nodeInspectionError}).`
           : 'Skipped node remediation because no fresh live Kubernetes node inspection was completed.',
+      };
+    }
+
+    if (
+      incident.inspectedTarget?.resourceName &&
+      state.k8sTarget.nodeName !== incident.inspectedTarget.resourceName
+    ) {
+      return {
+        planned: [],
+        decisionSummary: `Skipped node remediation because resolved Kubernetes node name (${state.k8sTarget.nodeName}) does not match originally pinned node name (${incident.inspectedTarget.resourceName}).`,
+      };
+    }
+
+    if (
+      store.snapshot(connector.id) &&
+      extractSnapshotNodeName(store, connector.id, state.k8sTarget.entity.id) !==
+        state.k8sTarget.nodeName
+    ) {
+      return {
+        planned: [],
+        decisionSummary: `Skipped node remediation because connector "${connector.name}" snapshot membership for ${state.k8sTarget.entity.id} no longer resolves uniquely to Node "${state.k8sTarget.nodeName}".`,
+      };
+    }
+
+    if (
+      incident.inspectedTarget?.clusterUid &&
+      node.clusterUid &&
+      node.clusterUid !== incident.inspectedTarget.clusterUid
+    ) {
+      return {
+        planned: [],
+        decisionSummary: `Skipped node remediation because live Kubernetes cluster UID (${node.clusterUid}) does not match originally pinned cluster UID (${incident.inspectedTarget.clusterUid}); refusing cross-cluster mutation.`,
       };
     }
 
@@ -3054,6 +3280,20 @@ async function revalidateExecutionPlan(
       deps,
     );
   }
+  if (
+    incident.inspectedTarget?.clusterUid &&
+    plan.clusterUid !== incident.inspectedTarget.clusterUid
+  ) {
+    failStaleOrExpiredIncident(
+      incident,
+      remediation,
+      'stale',
+      'Pinned cluster UID mismatch',
+      `Execution plan cluster UID (${plan.clusterUid ?? 'missing'}) does not match originally pinned cluster UID (${incident.inspectedTarget.clusterUid}); aborting cross-cluster remediation.`,
+      `Execution plan cluster UID drifted from originally pinned cluster (${incident.inspectedTarget.clusterUid}); re-run troubleshooting.`,
+      deps,
+    );
+  }
 
   // Unconditionally re-check live connector state (deleted, disabled, or config modified after plan capture).
   const liveConnector = deps.connectors().find((c) => c.id === plan.connectorId);
@@ -3173,7 +3413,7 @@ async function revalidateExecutionPlan(
         deps,
       );
     }
-    if (!sourceRoutesToPlanTarget(sourceEntity, plan, topology)) {
+    if (!sourceRoutesToPlanTarget(sourceEntity, plan, topology, deps.store)) {
       failStaleOrExpiredIncident(
         incident,
         remediation,
@@ -3187,7 +3427,7 @@ async function revalidateExecutionPlan(
   } else {
     const currentEntity = topology.entities.find((e) => e.id === incident.entityId);
     if (currentEntity && (currentEntity.kind === 'service' || currentEntity.kind === 'ingress')) {
-      if (!sourceRoutesToPlanTarget(currentEntity, plan, topology)) {
+      if (!sourceRoutesToPlanTarget(currentEntity, plan, topology, deps.store)) {
         failStaleOrExpiredIncident(
           incident,
           remediation,
@@ -3203,6 +3443,35 @@ async function revalidateExecutionPlan(
 
   // Re-inspect live Kubernetes object to verify UID, generation, revision, replicas, and rollback target RS hash.
   if (plan.resourceKind === 'Node') {
+    if (
+      incident.inspectedTarget?.resourceName &&
+      plan.resourceName !== incident.inspectedTarget.resourceName
+    ) {
+      failStaleOrExpiredIncident(
+        incident,
+        remediation,
+        'stale',
+        'Pinned node name mismatch',
+        `Execution plan node ${plan.resourceName} does not match originally pinned node ${incident.inspectedTarget.resourceName}; aborting remediation.`,
+        `Execution plan node name drifted from originally pinned node ${incident.inspectedTarget.resourceName}; re-run troubleshooting.`,
+        deps,
+      );
+    }
+    const nodeTargetEntityId = plan.targetEntityId ?? incident.entityId;
+    if (
+      deps.store.snapshot(plan.connectorId) &&
+      extractSnapshotNodeName(deps.store, plan.connectorId, nodeTargetEntityId) !== plan.resourceName
+    ) {
+      failStaleOrExpiredIncident(
+        incident,
+        remediation,
+        'stale',
+        'Node snapshot membership drifted',
+        `Connector snapshot membership for ${nodeTargetEntityId} no longer resolves uniquely to Node ${plan.resourceName}; aborting stale remediation.`,
+        `Node snapshot membership for ${plan.resourceName} drifted since approval was requested; re-run troubleshooting.`,
+        deps,
+      );
+    }
     const liveNode = await k8s.inspectNode(plan.resourceName, deps.signal);
     if (plan.clusterUid && liveNode.clusterUid !== plan.clusterUid) {
       failStaleOrExpiredIncident(
@@ -3560,6 +3829,14 @@ function assertDispatchAuthorized(
       'Execution plan connector configuration hash does not match originally pinned connector configuration; dispatch blocked before PATCH.',
     );
   }
+  if (
+    incident.inspectedTarget?.clusterUid &&
+    plan.clusterUid !== incident.inspectedTarget.clusterUid
+  ) {
+    throw new MonitoringConflictError(
+      `Execution plan cluster UID (${plan.clusterUid ?? 'missing'}) does not match originally pinned cluster UID (${incident.inspectedTarget.clusterUid}); dispatch blocked before PATCH.`,
+    );
+  }
 
   const liveConnector = deps.connectors().find((c) => c.id === plan.connectorId);
   if (!liveConnector) {
@@ -3612,7 +3889,7 @@ function assertDispatchAuthorized(
         `Originating routing entity ${plan.sourceEntityId} was removed before PATCH dispatch.`,
       );
     }
-    if (!sourceRoutesToPlanTarget(sourceEntity, plan, topology)) {
+    if (!sourceRoutesToPlanTarget(sourceEntity, plan, topology, deps.store)) {
       throw new MonitoringConflictError(
         `Routing target drifted before PATCH dispatch (expected ${plan.namespace}/${plan.resourceName}).`,
       );
@@ -3620,11 +3897,31 @@ function assertDispatchAuthorized(
   } else {
     const currentEntity = topology.entities.find((e) => e.id === incident.entityId);
     if (currentEntity && (currentEntity.kind === 'service' || currentEntity.kind === 'ingress')) {
-      if (!sourceRoutesToPlanTarget(currentEntity, plan, topology)) {
+      if (!sourceRoutesToPlanTarget(currentEntity, plan, topology, deps.store)) {
         throw new MonitoringConflictError(
           `Routing target drifted before PATCH dispatch (expected ${plan.namespace}/${plan.resourceName}).`,
         );
       }
+    }
+  }
+
+  if (plan.resourceKind === 'Node') {
+    if (
+      incident.inspectedTarget?.resourceName &&
+      plan.resourceName !== incident.inspectedTarget.resourceName
+    ) {
+      throw new MonitoringConflictError(
+        `Execution plan node ${plan.resourceName} does not match originally pinned node ${incident.inspectedTarget.resourceName}; dispatch blocked before PATCH.`,
+      );
+    }
+    const nodeTargetEntityId = plan.targetEntityId ?? incident.entityId;
+    if (
+      deps.store.snapshot(plan.connectorId) &&
+      extractSnapshotNodeName(deps.store, plan.connectorId, nodeTargetEntityId) !== plan.resourceName
+    ) {
+      throw new MonitoringConflictError(
+        `Connector snapshot membership for ${nodeTargetEntityId} no longer resolves uniquely to Node ${plan.resourceName}; dispatch blocked before PATCH.`,
+      );
     }
   }
 
@@ -3883,21 +4180,18 @@ function getExecutedPlanContradiction(
       if (!sourceEntity) {
         return `Originating routing entity ${executedPlan.sourceEntityId} was removed after remediation verification.`;
       }
-      if (!sourceRoutesToPlanTarget(sourceEntity, executedPlan, liveTopology)) {
+      if (!sourceRoutesToPlanTarget(sourceEntity, executedPlan, liveTopology, store)) {
         return `Routing for ${sourceEntity.kind} ${sourceEntity.name} drifted away from ${executedPlan.namespace ? `${executedPlan.namespace}/` : ''}${executedPlan.resourceName} after verification.`;
       }
     } else if (liveEntity.kind === 'service' || liveEntity.kind === 'ingress') {
-      if (!sourceRoutesToPlanTarget(liveEntity, executedPlan, liveTopology)) {
+      if (!sourceRoutesToPlanTarget(liveEntity, executedPlan, liveTopology, store)) {
         return `Routing for ${liveEntity.kind} ${liveEntity.name} drifted away from ${executedPlan.namespace ? `${executedPlan.namespace}/` : ''}${executedPlan.resourceName} after verification.`;
       }
     } else {
       if (executedPlan.targetEntityId && liveEntity.id !== executedPlan.targetEntityId) {
         return `Target entity ${executedPlan.targetEntityId} no longer matches live entity ${liveEntity.id} after verification.`;
       }
-      if (executedPlan.resourceKind === 'Node' && liveEntity.name !== executedPlan.resourceName) {
-        return `Target node ${executedPlan.resourceName} no longer matches live entity ${liveEntity.name} after verification.`;
-      }
-      if (!sourceRoutesToPlanTarget(liveEntity, executedPlan, liveTopology)) {
+      if (!sourceRoutesToPlanTarget(liveEntity, executedPlan, liveTopology, store)) {
         return `Live target ${liveEntity.kind} ${liveEntity.name} no longer matches executed plan ${executedPlan.namespace ? `${executedPlan.namespace}/` : ''}${executedPlan.resourceName} after verification.`;
       }
     }
@@ -4030,7 +4324,7 @@ export function captureInitialInspectedTarget(
   connectors: StoredConnector[],
   store: Store,
 ): InspectedTarget | undefined {
-  const k8sTarget = resolveK8sTarget(entity, topology);
+  const k8sTarget = resolveK8sTarget(entity, topology, store, connectors);
   if (!k8sTarget) {
     const linkedSourceIds = new Set<string>(entity.sources);
     const connectorObj =
@@ -4039,6 +4333,7 @@ export function captureInitialInspectedTarget(
     if (!connectorObj) return undefined;
 
     const connectorConfigHash = computeConnectorConfigHash(connectorObj);
+    const snapshotClusterUid = extractSnapshotClusterUid(store, connectorObj.id);
     const resolvedMembers = resolveSources(store.snapshots()).entityMembers.get(entity.id);
     const fromMembers =
       resolvedMembers !== undefined
@@ -4061,6 +4356,7 @@ export function captureInitialInspectedTarget(
       entityId: entity.id,
       connectorId: connectorObj.id,
       connectorConfigHash,
+      ...(snapshotClusterUid ? { clusterUid: snapshotClusterUid } : {}),
       ...(pinnedRawIds.length > 0 ? { pinnedRawIds } : {}),
     };
   }
@@ -4072,11 +4368,13 @@ export function captureInitialInspectedTarget(
   if (!connectorObj) return undefined;
 
   const connectorConfigHash = computeConnectorConfigHash(connectorObj);
+  const snapshotClusterUid = extractSnapshotClusterUid(store, connectorObj.id);
   if (k8sTarget.targetKind === 'node') {
     return {
       entityId: k8sTarget.entity.id,
       connectorId: connectorObj.id,
       connectorConfigHash,
+      ...(snapshotClusterUid ? { clusterUid: snapshotClusterUid } : {}),
       resourceKind: 'Node',
       resourceName: k8sTarget.nodeName,
     };
@@ -4088,6 +4386,7 @@ export function captureInitialInspectedTarget(
     ...(k8sTarget.routedFrom ? { sourceEntityId: k8sTarget.routedFrom.id } : {}),
     connectorId: connectorObj.id,
     connectorConfigHash,
+    ...(snapshotClusterUid ? { clusterUid: snapshotClusterUid } : {}),
     resourceKind: k8sTarget.workloadKind,
     namespace: k8sTarget.namespace,
     resourceName: k8sTarget.name,
@@ -4142,9 +4441,14 @@ function buildInspectedTarget(
     preserved?.connectorConfigHash ?? computeConnectorConfigHash(connectorObj);
 
   if (target.targetKind === 'node') {
-    const inspectedNodeUid = state.nodeInspection?.uid;
+    const inspectedNodeClusterMatches =
+      !preserved?.clusterUid ||
+      (Boolean(state.nodeInspection?.clusterUid) &&
+        state.nodeInspection!.clusterUid === preserved.clusterUid);
+    const inspectedNodeUid = inspectedNodeClusterMatches ? state.nodeInspection?.uid : undefined;
     const resolvedUid = preserved?.resourceUid ?? inspectedNodeUid;
     const inspectedNodeClusterUid =
+      inspectedNodeClusterMatches &&
       state.nodeInspection?.clusterUid &&
       (!preserved?.resourceUid || inspectedNodeUid === resolvedUid)
         ? state.nodeInspection.clusterUid
@@ -4163,7 +4467,11 @@ function buildInspectedTarget(
   }
 
   const sourceEntityId = preserved?.sourceEntityId ?? target.routedFrom?.id;
-  const inspectedUid = state.workloadInspection?.uid;
+  const inspectedWorkloadClusterMatches =
+    !preserved?.clusterUid ||
+    !state.workloadInspection?.clusterUid ||
+    state.workloadInspection.clusterUid === preserved.clusterUid;
+  const inspectedUid = inspectedWorkloadClusterMatches ? state.workloadInspection?.uid : undefined;
   const uidVerified = Boolean(
     inspectedUid &&
       snapshotWorkloadUidMatches(
@@ -5226,6 +5534,9 @@ async function executeRemediationsAndConclude(
       !state.nodeInspectionError &&
       (!incident.inspectedTarget?.entityId ||
         state.k8sTarget.entity.id === incident.inspectedTarget.entityId) &&
+      (!incident.inspectedTarget?.resourceName ||
+        state.k8sTarget.nodeName === incident.inspectedTarget.resourceName) &&
+      state.nodeInspection.name === state.k8sTarget.nodeName &&
       state.nodeInspection.ready === true &&
       state.nodeInspection.unschedulable === false &&
       Boolean(state.nodeInspection.uid) &&
@@ -5233,7 +5544,14 @@ async function executeRemediationsAndConclude(
         state.nodeInspection.uid === incident.inspectedTarget.resourceUid) &&
       (!incident.inspectedTarget?.clusterUid ||
         (Boolean(state.nodeInspection.clusterUid) &&
-          state.nodeInspection.clusterUid === incident.inspectedTarget.clusterUid)),
+          state.nodeInspection.clusterUid === incident.inspectedTarget.clusterUid)) &&
+      (!activeWorkloadConnectorId ||
+        !deps.store.snapshot(activeWorkloadConnectorId) ||
+        extractSnapshotNodeName(
+          deps.store,
+          activeWorkloadConnectorId,
+          state.k8sTarget.entity.id,
+        ) === state.k8sTarget.nodeName),
   );
 
   if (anyUncertain || verifiedUnhealthy) {
@@ -5489,9 +5807,20 @@ async function executeRemediationsAndConclude(
       }
       const newerOutageEvidence = Boolean(contradictionDetail);
       const isSupportedK8sTarget = Boolean(incident.inspectedTarget?.resourceKind);
+      const pinnedRawTargetHealthy =
+        !incident.inspectedTarget ||
+        Boolean(
+          liveEntity &&
+            pinnedRawTargetStillHealthy(
+              liveEntity,
+              incident.inspectedTarget,
+              liveConnectors,
+              deps.store,
+            ),
+        );
       const canResolveImmediately = isSupportedK8sTarget
         ? !newerOutageEvidence && liveEntityUp && (workloadAlreadyHealthy || nodeAlreadyHealthy)
-        : !newerOutageEvidence && liveEntityUp;
+        : !newerOutageEvidence && liveEntityUp && pinnedRawTargetHealthy;
       if (canResolveImmediately) {
         transitionIncident(incident, 'resolved', finalNow);
         appendTimeline(incident, finalNow, {
@@ -5573,14 +5902,20 @@ export async function runPlaybookAgent(
       try {
         const k8s = await getK8sClient(incident, state, deps, k8sCache, pinnedConn.id, 'read');
         if (k8s) {
-          if (!incident.inspectedTarget.clusterUid && k8s.getClusterIdentity) {
+          let clusterIdentityMatches = true;
+          if (k8s.getClusterIdentity) {
             const id = await k8s.getClusterIdentity(deps.signal, { forceFresh: true });
-            if (id?.clusterUid) {
+            if (incident.inspectedTarget.clusterUid) {
+              if (!id?.clusterUid || id.clusterUid !== incident.inspectedTarget.clusterUid) {
+                clusterIdentityMatches = false;
+              }
+            } else if (id?.clusterUid) {
               incident.inspectedTarget.clusterUid = id.clusterUid;
               enrichedIdentity = true;
             }
           }
           if (
+            clusterIdentityMatches &&
             incident.inspectedTarget.resourceKind === 'Node' &&
             !incident.inspectedTarget.resourceUid &&
             !diagnosticSteps.some((s) => s.action === 'k8s_inspect_node') &&
@@ -5665,7 +6000,9 @@ export async function runPlaybookAgent(
         (!incident.inspectedTarget.connectorId ||
           incident.inspectedTarget.connectorId === firstExecutionPlan.connectorId) &&
         (!incident.inspectedTarget.connectorConfigHash ||
-          incident.inspectedTarget.connectorConfigHash === firstExecutionPlan.connectorConfigHash))
+          incident.inspectedTarget.connectorConfigHash === firstExecutionPlan.connectorConfigHash) &&
+        (!incident.inspectedTarget.clusterUid ||
+          incident.inspectedTarget.clusterUid === firstExecutionPlan.clusterUid))
     ) {
       const nextTarget = inspectedTargetFromExecutionPlan(firstExecutionPlan, incident.entityId);
       incident.inspectedTarget = {
@@ -5676,7 +6013,7 @@ export async function runPlaybookAgent(
         ...(incident.inspectedTarget?.connectorConfigHash
           ? { connectorConfigHash: incident.inspectedTarget.connectorConfigHash }
           : {}),
-        ...(incident.inspectedTarget?.clusterUid && !nextTarget.clusterUid
+        ...(incident.inspectedTarget?.clusterUid
           ? { clusterUid: incident.inspectedTarget.clusterUid }
           : {}),
       };
@@ -5913,7 +6250,9 @@ export async function resumePlaybookAgent(
             (!incident.inspectedTarget.connectorId ||
               incident.inspectedTarget.connectorId === planWithTarget.connectorId) &&
             (!incident.inspectedTarget.connectorConfigHash ||
-              incident.inspectedTarget.connectorConfigHash === planWithTarget.connectorConfigHash))
+              incident.inspectedTarget.connectorConfigHash === planWithTarget.connectorConfigHash) &&
+            (!incident.inspectedTarget.clusterUid ||
+              incident.inspectedTarget.clusterUid === planWithTarget.clusterUid))
         ) {
           const nextTarget = inspectedTargetFromExecutionPlan(planWithTarget, incident.entityId);
           incident.inspectedTarget = {
@@ -5924,7 +6263,7 @@ export async function resumePlaybookAgent(
             ...(incident.inspectedTarget?.connectorConfigHash
               ? { connectorConfigHash: incident.inspectedTarget.connectorConfigHash }
               : {}),
-            ...(incident.inspectedTarget?.clusterUid && !nextTarget.clusterUid
+            ...(incident.inspectedTarget?.clusterUid
               ? { clusterUid: incident.inspectedTarget.clusterUid }
               : {}),
           };
@@ -5988,6 +6327,14 @@ export async function resumePlaybookAgent(
             !entityHasFailedSync(liveEntity) &&
             Number.isFinite(liveObsMs) &&
             liveObsMs > skipReferenceMs &&
+            (!incident.inspectedTarget ||
+              pinnedRawTargetStillHealthy(
+                liveEntity,
+                incident.inspectedTarget,
+                liveConnectors,
+                deps.store,
+                { referenceMs: skipReferenceMs },
+              )) &&
             (!trackedTargetId ||
               trackedTargetId === incident.entityId ||
               (liveTargetEntity?.status === 'up' &&
