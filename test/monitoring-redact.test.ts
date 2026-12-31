@@ -513,3 +513,23 @@ test('redactText redacts oversized (>8KB) and truncated serialized JSON env pair
   const nonSensitive = `{"name":"APP_ENV","value":"${'a'.repeat(12_000)}"}`;
   assert.equal(redactText(nonSensitive), nonSensitive);
 });
+
+test('Round 6 / Fable P2-1: Set-Cookie regex is bounded on repeated headers without quadratic backtracking', () => {
+  assert.equal(
+    redactText('Set-Cookie: sid=secret123; HttpOnly'),
+    'Set-Cookie: sid=[REDACTED]; HttpOnly',
+  );
+  assert.equal(
+    redactText('Set-Cookie: sid=[REDACTED]; HttpOnly'),
+    'Set-Cookie: sid=[REDACTED]; HttpOnly',
+  );
+
+  // Warm up once, then verify 5,000 repeated Set-Cookie headers (~60KB) stay well under 50ms.
+  redactText('Set-Cookie: warmup=1; HttpOnly');
+  const repeated = 'Set-Cookie: '.repeat(5000);
+  const start = performance.now();
+  const out = redactText(repeated);
+  const elapsedMs = performance.now() - start;
+  assert.ok(elapsedMs < 50, `expected 5000x Set-Cookie to finish in <50ms, took ${elapsedMs.toFixed(2)}ms`);
+  assert.ok(out.startsWith('Set-Cookie:'));
+});

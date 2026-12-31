@@ -199,6 +199,7 @@ export interface WorkloadInspection {
   previousRestoredImages?: string[];
   currentRevisionName?: string;
   updateRevisionName?: string;
+  revisionVerified?: boolean;
   progressDeadlineExceeded?: boolean;
   replicaSets: ReplicaSetSummary[];
   controllerRevisions?: ControllerRevisionSummary[];
@@ -1174,7 +1175,12 @@ function summarizeContainerStatus(
 
 const NON_FAILURE_CONTAINER_REASONS = new Set(['Completed', 'ContainerCreating', 'PodInitializing']);
 
-function inspectPod(pod: K8sPod, currentOwnerUid?: string, expectedRevisionHash?: string): PodInspection {
+function inspectPod(
+  pod: K8sPod,
+  currentOwnerUid?: string,
+  expectedRevisionHash?: string,
+  requireRevisionHash = false,
+): PodInspection {
   const specContainers = pod.spec?.containers ?? [];
   const statuses = [...(pod.status?.initContainerStatuses ?? []), ...(pod.status?.containerStatuses ?? [])];
   const byName = new Map(statuses.map((s) => [s.name, s]));
@@ -1219,7 +1225,9 @@ function inspectPod(pod: K8sPod, currentOwnerUid?: string, expectedRevisionHash?
   const ownerUid = controllerRef?.uid;
   const ownerMatches = currentOwnerUid ? ownerUid === currentOwnerUid : true;
   const podRevisionHash = pod.metadata.labels?.['controller-revision-hash'];
-  const revisionMatches = expectedRevisionHash ? podRevisionHash === expectedRevisionHash : true;
+  const revisionMatches = expectedRevisionHash
+    ? podRevisionHash === expectedRevisionHash
+    : !requireRevisionHash;
   const isCurrentRevision = ownerMatches && revisionMatches;
   const terminating = Boolean(pod.metadata.deletionTimestamp);
 
@@ -1238,6 +1246,9 @@ function inspectPod(pod: K8sPod, currentOwnerUid?: string, expectedRevisionHash?
     failingReasons: [...failingReasons],
   };
 }
+
+const PEM_BEGIN_PRIVATE_KEY_RE =
+  /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----/;
 
 const PEM_END_WITHOUT_BEGIN_RE =
   /^[\s\S]*?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/;
@@ -1276,9 +1287,12 @@ export function truncateLogs(textValue: string): { lines: string; truncated: boo
     } else {
       rawWindow = rawBuf.subarray(start).toString('utf8');
     }
+  }
 
-    // If slicing landed inside a multi-line PEM private key block (after BEGIN, before END), redact the dangling tail.
-    const beginIdx = rawWindow.indexOf('-----BEGIN ');
+  // Redact any dangling multi-line PEM private key tail unconditionally, including short (<16KB) windows truncated by Kubernetes tailLines.
+  if (rawWindow.includes('PRIVATE KEY-----')) {
+    const beginMatch = PEM_BEGIN_PRIVATE_KEY_RE.exec(rawWindow);
+    const beginIdx = beginMatch ? beginMatch.index : -1;
     const endMatch = PEM_END_WITHOUT_BEGIN_RE.exec(rawWindow);
     if (endMatch && (beginIdx === -1 || endMatch[0].length <= beginIdx)) {
       rawWindow = `[REDACTED_PRIVATE_KEY]${rawWindow.slice(endMatch[0].length)}`;
@@ -1620,7 +1634,12 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
 
       const currentPodOwnerUid = workloadKind === 'Deployment' ? currentRs?.metadata.uid : workload.metadata.uid;
       const expectedRevisionHash = extractExpectedRevisionHash(workloadKind, workload, ownedControllerRevisions);
-      const pods = matchingPods.map((pod) => inspectPod(pod, currentPodOwnerUid, expectedRevisionHash));
+      const requireRevisionHash = workloadKind === 'DaemonSet' || workloadKind === 'StatefulSet';
+      const revisionVerified =
+        workloadKind === 'Deployment' ? Boolean(currentPodOwnerUid) : Boolean(expectedRevisionHash);
+      const pods = matchingPods.map((pod) =>
+        inspectPod(pod, currentPodOwnerUid, expectedRevisionHash, requireRevisionHash),
+      );
       const activePods = pods.filter((p) => p.isCurrentRevision !== false && !p.terminating);
       const failureSourcePods = activePods.length > 0 ? activePods : pods.filter((p) => !p.terminating);
       const failingReasons = [...new Set(failureSourcePods.flatMap((p) => p.failingReasons))];
@@ -1844,6 +1863,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         ...(previousRestoredImages ? { previousRestoredImages } : {}),
         ...(workload.status?.currentRevision ? { currentRevisionName: workload.status.currentRevision } : {}),
         ...(workload.status?.updateRevision ? { updateRevisionName: workload.status.updateRevision } : {}),
+        revisionVerified,
         ...(progressDeadlineExceeded ? { progressDeadlineExceeded } : {}),
         replicaSets,
         ...(controllerRevisions.length > 0 ? { controllerRevisions } : {}),
@@ -2699,6 +2719,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
           case 'Deployment':
             healthy =
               generationOk &&
+              inspected.revisionVerified !== false &&
               inspected.desiredReplicas > 0 &&
               totalReplicas === inspected.desiredReplicas &&
               inspected.updatedReplicas === inspected.desiredReplicas &&
@@ -2712,6 +2733,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
           case 'StatefulSet':
             healthy =
               generationOk &&
+              inspected.revisionVerified !== false &&
               inspected.desiredReplicas > 0 &&
               totalReplicas === inspected.desiredReplicas &&
               inspected.updatedReplicas === inspected.desiredReplicas &&
@@ -2725,6 +2747,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
           case 'DaemonSet':
             healthy =
               generationOk &&
+              inspected.revisionVerified !== false &&
               inspected.desiredReplicas > 0 &&
               inspected.updatedReplicas === inspected.desiredReplicas &&
               inspected.readyReplicas === inspected.desiredReplicas &&
@@ -2806,7 +2829,12 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         (p) => p.isCurrentRevision === true && !p.terminating,
       );
       const readyCurrentPodCount = currentRevisionPods.filter((p) => p.ready && p.phase === 'Running').length;
-      if (inspected.desiredReplicas > 0 && readyCurrentPodCount < inspected.desiredReplicas) {
+      if (
+        (workloadKind === 'DaemonSet' || workloadKind === 'StatefulSet') &&
+        inspected.revisionVerified === false
+      ) {
+        reasons.push('cannot verify updated revision pods (ControllerRevision discovery unavailable)');
+      } else if (inspected.desiredReplicas > 0 && readyCurrentPodCount < inspected.desiredReplicas) {
         reasons.push(
           readyCurrentPodCount === 0
             ? 'no ready current-revision pods observed'

@@ -34,7 +34,8 @@ const VENDOR_TOKEN_RE =
 const AZURE_ACCOUNT_KEY_RE =
   /(?<![A-Za-z0-9_.-])((?:AccountKey|SharedAccessKey)[ \t]*=[ \t]*)(\[REDACTED(?:_[A-Z0-9_]+)?\]|"(?:\\.|[^"\\\r\n])*(?:"|(?=\r|\n|$))|'(?:\\.|[^'\\\r\n])*(?:'|(?=\r|\n|$))|[^\s&,;'"}\]]+)/gi;
 
-const SET_COOKIE_HEADER_RE = /(?<![A-Za-z0-9-])(Set-Cookie[ \t]*:[ \t]*)([^=;\r\n]+)=([^;\r\n]+)/gi;
+const SET_COOKIE_HEADER_RE =
+  /(?<![A-Za-z0-9-])(Set-Cookie[ \t]*:[ \t]*)([^=;\r\n \t][^=;\r\n]{0,255})=([^;\r\n]+)/gi;
 
 const COOKIE_HEADER_RE = /(?<![A-Za-z0-9-])(Cookie[ \t]*:[ \t]*)([^\r\n]+)/gi;
 

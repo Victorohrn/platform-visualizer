@@ -7,10 +7,11 @@ import { afterEach, beforeEach, test } from 'node:test';
 import { createApp } from '../src/server/app.ts';
 import { kubernetes } from '../src/server/connectors/kubernetes.ts';
 import type { ConnectorDefinition, Snapshot } from '../src/server/connectors/contract.ts';
-import type {
-  KubernetesOperations,
-  VerifyHealthResult,
-  WorkloadInspection,
+import {
+  KubernetesClientError,
+  type KubernetesOperations,
+  type VerifyHealthResult,
+  type WorkloadInspection,
 } from '../src/server/monitoring/kubernetes.ts';
 import { Platform } from '../src/server/platform.ts';
 import { Store } from '../src/server/store.ts';
@@ -3711,4 +3712,89 @@ test('Round 5 / Astra P1-11: monotonic per-source debounce does not advance stre
   await platform.waitForMonitoringIdle();
   assert.equal(scan3.incidentsOpened, 1, 'fresh down sync from source A at t3 > t1 must open incident');
   assert.equal(store.getFailureStreakEntries()[mergedNode.id]?.count, 2);
+});
+
+test('Round 6 / Astra P1-7: outbound AI prompt excludes approver skip notes and raw remediation result prose while preserving structured action/status/target', async () => {
+  enableRemediation({ sendTelemetryToAi: true, collectPodLogs: false });
+  currentSnapshot = {
+    entities: [{ id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } }],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+  const entityId = platform.topology().entities[0]!.id;
+
+  platform.saveAdvisorConfig({ provider: 'openai', model: 'gpt-4.1', apiKey: 'test-key' });
+  aiResponder = () =>
+    Response.json({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              summary: 'Advisory summary',
+              rootCause: 'Advisory root cause',
+              preventiveActions: ['Add canary validation'],
+            }),
+          },
+        },
+      ],
+    });
+
+  // 1. Approver free-text skip note MUST NOT leak into outbound AI prompt
+  const paused = await platform.triggerTroubleshooting({ entityId, mode: 'approval_required' });
+  assert.equal(paused.status, 'awaiting_approval');
+
+  const skipped = await platform.approveRemediation(paused.id, {
+    decision: 'skip',
+    note: 'customer-secret-note-xyz',
+  });
+  assert.equal(skipped.status, 'investigated');
+  assert.equal(aiRequests.length, 1);
+
+  const skipReqBody = await aiRequests[0]!.text();
+  assert.ok(!skipReqBody.includes('customer-secret-note-xyz'), 'approver free-text skip note must never reach AI provider');
+
+  const skipParsed = JSON.parse(skipReqBody) as { messages: { role: string; content: string }[] };
+  const skipUserMsg = skipParsed.messages.find((m) => m.role === 'user')!.content;
+  const skipPayload = JSON.parse(skipUserMsg) as {
+    deterministicFindings: { restorationActions: string[] };
+    untrustedObservedTelemetry: { executedActions: { action: string; status: string; target: string }[] };
+  };
+  assert.deepEqual(skipPayload.untrustedObservedTelemetry.executedActions, [
+    { action: 'k8s_rollback_deployment', status: 'skipped', target: 'prod/api' },
+  ]);
+  assert.deepEqual(skipPayload.deterministicFindings.restorationActions, [
+    '[skipped] k8s_rollback_deployment on prod/api',
+  ]);
+  await platform.resolveIncident(skipped.id);
+
+  // 2. Raw K8s error prose in remediation result MUST NOT leak into outbound AI prompt
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async rollbackDeployment() {
+      throw new KubernetesClientError('raw-k8s-internal-error-prose-999 from apiserver webhook', 403);
+    },
+  };
+  makeAutonomousPlaybooks();
+  const failedInc = await platform.triggerTroubleshooting({ entityId, mode: 'autonomous' });
+  assert.equal(failedInc.plannedRemediations[0]!.status, 'failed');
+  assert.equal(aiRequests.length, 2);
+
+  const failReqBody = await aiRequests[1]!.text();
+  assert.ok(
+    !failReqBody.includes('raw-k8s-internal-error-prose-999'),
+    'raw remediation error prose must never reach AI provider',
+  );
+  const failParsed = JSON.parse(failReqBody) as { messages: { role: string; content: string }[] };
+  const failUserMsg = failParsed.messages.find((m) => m.role === 'user')!.content;
+  const failPayload = JSON.parse(failUserMsg) as {
+    deterministicFindings: { restorationActions: string[] };
+    untrustedObservedTelemetry: { executedActions: { action: string; status: string; target: string }[] };
+  };
+  assert.deepEqual(failPayload.untrustedObservedTelemetry.executedActions, [
+    { action: 'k8s_rollback_deployment', status: 'failed', target: 'prod/api' },
+  ]);
+  assert.deepEqual(failPayload.deterministicFindings.restorationActions, [
+    '[failed] k8s_rollback_deployment on prod/api',
+  ]);
 });

@@ -1886,15 +1886,21 @@ function buildAdvisoryRcaPrompts(
     kind: u.kind,
   }));
 
-  const executedActions = incident.plannedRemediations.map(
-    (r) => `[${r.status}] ${r.action} on ${r.target}${r.result ? `: ${redactText(r.result)}` : ''}`,
+  const executedActions = incident.plannedRemediations.map((r) => ({
+    action: r.action,
+    status: r.status,
+    target: r.target,
+  }));
+
+  const aiRestorationActions = incident.plannedRemediations.map((r) =>
+    redactText(`[${r.status}] ${r.action} on ${r.target}`),
   );
 
   // Build AI-safe deterministic findings purely from typed allowlisted fields (never regex-stripping prose).
   const aiChangeCorrelation = buildAiChangeCorrelation(state, heuristic);
   const aiEvidence = buildAiDeterministicEvidence(state, incident);
 
-  // Strict allowlist of safe fields — NEVER serialize raw un-allowlisted objects, pod logs, K8s event free-text, or untrusted change-cause into AI prompts.
+  // Strict allowlist of safe fields — NEVER serialize raw un-allowlisted objects, pod logs, K8s event free-text, approver notes, remediation result prose, or untrusted change-cause into AI prompts.
   const sanitizedTelemetry = redactRecord({
     entityName: incident.entityName,
     entityKind: incident.entityKind,
@@ -1918,7 +1924,7 @@ function buildAdvisoryRcaPrompts(
       rootCause: heuristic.rootCause,
       changeCorrelation: aiChangeCorrelation,
       evidence: aiEvidence,
-      restorationActions: heuristic.restorationActions,
+      restorationActions: aiRestorationActions,
     },
     untrustedObservedTelemetry: sanitizedTelemetry,
   });

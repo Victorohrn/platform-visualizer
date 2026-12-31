@@ -46,6 +46,7 @@ interface MockClusterState {
   hpaStatus?: number;
   hpaV1Status?: number;
   hpasV1?: Record<string, any>[];
+  controllerRevisionsStatus?: number;
   alwaysContinuePaths?: Set<string>;
   delayMsByPath?: Record<string, number>;
   onGet?: (path: string) => void | Promise<void>;
@@ -443,6 +444,15 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
         return;
       }
       if (path === `/apis/apps/v1/namespaces/${state.deployment.metadata.namespace}/controllerrevisions`) {
+        if (state.controllerRevisionsStatus && state.controllerRevisionsStatus !== 200) {
+          sendJson(state.controllerRevisionsStatus, {
+            kind: 'Status',
+            status: 'Failure',
+            message: `controllerrevisions error ${state.controllerRevisionsStatus}`,
+            code: state.controllerRevisionsStatus,
+          });
+          return;
+        }
         sendList(state.controllerRevisions);
         return;
       }
@@ -3392,4 +3402,178 @@ test('Round 5 / Fable P2: pre-PATCH block releases hourly budget so a subsequent
   assert.equal(store.countRecentRemediations(new Date(0).toISOString(), budgetKey), 1);
   assert.equal(store.verifyAuditLogChain().valid, true);
   await platform.stop();
+});
+
+test('Round 6 / Astra P1-8: dangling PEM private key tail is redacted unconditionally on short (<16KB) and oversized (>16KB) pod logs', async () => {
+  const shortDanglingPem =
+    'MIIEpAIBAAKCAQEA1234567890abcdefSUPERSECRETKEYBODY\n-----END RSA PRIVATE KEY-----\nnormal log';
+  const shortResult = truncateLogs(shortDanglingPem);
+  assert.equal(shortResult.lines, '[REDACTED_PRIVATE_KEY]\nnormal log');
+  assert.equal(shortResult.truncated, false);
+  assert.ok(!shortResult.lines.includes('SUPERSECRETKEYBODY'));
+
+  // Dangling PEM tail followed by a second complete PEM block in a short (<16KB) log window
+  const danglingPlusComplete =
+    'MIIEpAIBAAKCAQEAFIRSTSECRET\n-----END RSA PRIVATE KEY-----\nmiddle line\n-----BEGIN PRIVATE KEY-----\nSECONDSECRET\n-----END PRIVATE KEY-----\nafter line';
+  const mixedResult = truncateLogs(danglingPlusComplete);
+  assert.equal(mixedResult.lines, '[REDACTED_PRIVATE_KEY]\nmiddle line\n[REDACTED_PRIVATE_KEY]\nafter line');
+  assert.ok(!mixedResult.lines.includes('FIRSTSECRET'));
+  assert.ok(!mixedResult.lines.includes('SECONDSECRET'));
+
+  // Oversized (>16KB) log where slicing lands mid-PEM private key
+  const oversizedDangling =
+    `${'prefix-noise-line\n'.repeat(1200)}-----BEGIN RSA PRIVATE KEY-----\n${'A'.repeat(2000)}\n-----END RSA PRIVATE KEY-----\ntail line`;
+  const oversizedResult = truncateLogs(oversizedDangling);
+  assert.equal(oversizedResult.truncated, true);
+  assert.ok(oversizedResult.lines.includes('[REDACTED_PRIVATE_KEY]'));
+  assert.ok(oversizedResult.lines.includes('tail line'));
+  assert.ok(!oversizedResult.lines.includes('AAAA'));
+
+  // End-to-end through collectPodLogs (simulating Kubernetes tailLines truncating before BEGIN)
+  const state = createBadImageRolloutState();
+  state.logsByPod['checkout-rs3-pod1'] = { current: shortDanglingPem };
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig-pem-tail.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  const logs = await client.collectPodLogs('prod', 'checkout-rs3-pod1', 'app', false);
+  assert.equal(logs.lines, '[REDACTED_PRIVATE_KEY]\nnormal log');
+  assert.ok(!logs.lines.includes('SUPERSECRETKEYBODY'));
+});
+
+test('Round 6 / Astra P1-5: DaemonSet and StatefulSet verification fails closed when controllerrevisions returns HTTP 403 and updateRevision is absent', async () => {
+  const state = createBadImageRolloutState();
+  state.controllerRevisionsStatus = 403;
+  state.daemonSets = [
+    {
+      metadata: {
+        name: 'node-agent',
+        namespace: 'prod',
+        uid: 'ds-uid-403',
+        resourceVersion: '41',
+        generation: 2,
+      },
+      spec: {
+        selector: { matchLabels: { app: 'node-agent' } },
+        template: { spec: { containers: [{ name: 'agent', image: 'agent:v2' }] } },
+      },
+      status: {
+        observedGeneration: 2,
+        currentNumberScheduled: 2,
+        desiredNumberScheduled: 2,
+        updatedNumberScheduled: 2,
+        numberReady: 2,
+        numberAvailable: 2,
+        numberUnavailable: 0,
+      },
+    },
+  ];
+  state.pods = [
+    {
+      metadata: {
+        name: 'node-agent-old-1',
+        namespace: 'prod',
+        uid: 'pod-ds-403-1',
+        labels: { app: 'node-agent', 'controller-revision-hash': 'old111' },
+        ownerReferences: [{ kind: 'DaemonSet', name: 'node-agent', uid: 'ds-uid-403', controller: true }],
+      },
+      status: {
+        phase: 'Running',
+        containerStatuses: [{ name: 'agent', image: 'agent:v1', ready: true, restartCount: 0, state: { running: {} } }],
+      },
+    },
+    {
+      metadata: {
+        name: 'node-agent-old-2',
+        namespace: 'prod',
+        uid: 'pod-ds-403-2',
+        labels: { app: 'node-agent', 'controller-revision-hash': 'old111' },
+        ownerReferences: [{ kind: 'DaemonSet', name: 'node-agent', uid: 'ds-uid-403', controller: true }],
+      },
+      status: {
+        phase: 'Running',
+        containerStatuses: [{ name: 'agent', image: 'agent:v1', ready: true, restartCount: 0, state: { running: {} } }],
+      },
+    },
+  ];
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig-ds-403.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  const inspected = await client.inspectWorkload('prod', 'node-agent', 'DaemonSet');
+  assert.equal(inspected.revisionVerified, false);
+  assert.equal(
+    inspected.pods.every((p) => p.isCurrentRevision === false),
+    true,
+    'pods must not be marked isCurrentRevision=true when expected revision hash is unavailable',
+  );
+
+  const verification = await client.verifyWorkloadHealth('prod', 'node-agent', 'DaemonSet', {
+    timeoutMs: 80,
+    pollIntervalMs: 20,
+    expectedGeneration: 2,
+    expectedUid: 'ds-uid-403',
+  });
+  assert.equal(verification.healthy, false, 'DaemonSet verification must fail closed on controllerrevisions HTTP 403');
+  assert.ok(
+    verification.failingReasons.some((r) => /ControllerRevision discovery unavailable/i.test(r)),
+    `expected ControllerRevision unavailable reason, got: ${JSON.stringify(verification.failingReasons)}`,
+  );
+
+  // StatefulSet also fails closed when controllerrevisions is 403 and status.updateRevision is absent,
+  // and passes once status.updateRevision matches the pod controller-revision-hash.
+  state.statefulSets = [
+    {
+      metadata: { name: 'db', namespace: 'prod', uid: 'sts-uid-403', resourceVersion: '51', generation: 2 },
+      spec: {
+        replicas: 1,
+        selector: { matchLabels: { app: 'db' } },
+        template: { spec: { containers: [{ name: 'pg', image: 'postgres:16.2' }] } },
+      },
+      status: {
+        observedGeneration: 2,
+        replicas: 1,
+        updatedReplicas: 1,
+        readyReplicas: 1,
+      },
+    },
+  ];
+  state.pods.push({
+    metadata: {
+      name: 'db-0',
+      namespace: 'prod',
+      uid: 'pod-db-0',
+      labels: { app: 'db', 'controller-revision-hash': 'db-rev2' },
+      ownerReferences: [{ kind: 'StatefulSet', name: 'db', uid: 'sts-uid-403', controller: true }],
+    },
+    status: {
+      phase: 'Running',
+      containerStatuses: [{ name: 'pg', image: 'postgres:16.2', ready: true, restartCount: 0, state: { running: {} } }],
+    },
+  });
+
+  const stsFail = await client.verifyWorkloadHealth('prod', 'db', 'StatefulSet', {
+    timeoutMs: 80,
+    pollIntervalMs: 20,
+    expectedGeneration: 2,
+    expectedUid: 'sts-uid-403',
+  });
+  assert.equal(stsFail.healthy, false, 'StatefulSet verification must fail closed when updateRevision and ControllerRevisions are both unavailable');
+
+  state.statefulSets[0]!.status.currentRevision = 'db-rev2';
+  state.statefulSets[0]!.status.updateRevision = 'db-rev2';
+  const stsPass = await client.verifyWorkloadHealth('prod', 'db', 'StatefulSet', {
+    timeoutMs: 200,
+    pollIntervalMs: 20,
+    expectedGeneration: 2,
+    expectedUid: 'sts-uid-403',
+  });
+  assert.equal(stsPass.healthy, true);
 });
