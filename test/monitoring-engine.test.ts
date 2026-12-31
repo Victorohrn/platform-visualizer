@@ -20,6 +20,7 @@ import {
   type WorkloadInspection,
 } from '../src/server/monitoring/kubernetes.ts';
 import { Platform } from '../src/server/platform.ts';
+import { resolveSources } from '../src/server/resolve.ts';
 import { Store } from '../src/server/store.ts';
 import {
   BUILTIN_PLAYBOOKS,
@@ -7115,4 +7116,662 @@ test('Round 12 / Astra R11 P1-4: verifyUnverifiedIncidentRecovery aborts when pl
   assert.equal(resolvedScan.incidentsResolved, 1);
   assert.equal(store.getIncident(inc.id)!.status, 'resolved');
   assert.equal(store.getIncident(inc.id)!.restored, true);
+});
+
+test('Round 13 / Astra R12 P1-1: snapshotWorkloadUidMatches resolves merged cross-connector entity IDs back to K8s UID members and rejects ambiguous mappings', async () => {
+  enableRemediation();
+
+  const linuxConnId = store.create({
+    type: 'linux',
+    name: 'Linux Host',
+    enabled: true,
+    intervalMinutes: 15,
+    config: {},
+  });
+  // Place Linux connector before Kubernetes connector so merged root ID is `${linuxConnId}:container:c1`.
+  const db = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    db.prepare('UPDATE connectors SET position = -1 WHERE id = ?').run(linuxConnId);
+  } finally {
+    db.close();
+  }
+
+  const linuxSnap: Snapshot = {
+    entities: [
+      { id: 'container:c1', kind: 'process', name: 'api', status: 'up', keys: ['container:c1'] },
+    ],
+    links: [],
+  };
+  const k8sMergedSnap: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-old',
+        kind: 'workload',
+        name: 'api',
+        group: 'prod',
+        status: 'down',
+        keys: ['container:c1'],
+        attributes: { Type: 'Deployment' },
+      },
+      {
+        id: 'workload:dep-uid-new',
+        kind: 'workload',
+        name: 'api',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+  currentSnapshot = k8sMergedSnap;
+  platform.receive(linuxConnId, linuxSnap);
+  platform.receive(connectorId, k8sMergedSnap);
+  await platform.waitForMonitoringIdle();
+
+  const mergedEntity = platform.topology().entities.find((e) => e.id === `${linuxConnId}:container:c1`)!;
+  assert.ok(mergedEntity, 'merged entity must use Linux connector root ID');
+  assert.equal(mergedEntity.kind, 'workload');
+  assert.equal(mergedEntity.status, 'down');
+  assert.ok(mergedEntity.sources.includes(linuxConnId) && mergedEntity.sources.includes(connectorId));
+
+  const resolved = resolveSources(store.snapshots());
+  const members = resolved.entityMembers.get(mergedEntity.id);
+  assert.ok(
+    members?.some((m) => m.connectorId === connectorId && m.foundId === 'workload:dep-uid-old' && m.kind === 'workload'),
+    'resolveSources.entityMembers must expose exact K8s workload member UID',
+  );
+  assert.equal('entityMembers' in resolved.topology, false, 'entityMembers must remain server-internal and not on Topology');
+
+  assert.equal(
+    snapshotWorkloadUidMatches(store, connectorId, 'prod', 'api', 'dep-uid-new', undefined, mergedEntity.id),
+    false,
+    'merged linux:container entity bound to dep-uid-old must reject replacement UID dep-uid-new',
+  );
+  assert.equal(
+    snapshotWorkloadUidMatches(store, connectorId, 'prod', 'api', 'dep-uid-old', undefined, mergedEntity.id),
+    true,
+    'merged linux:container entity bound to dep-uid-old must accept matching UID dep-uid-old',
+  );
+
+  clockMs = Date.parse(store.get(connectorId)!.lastSuccessAt!) + 60_000;
+  currentInspection = makeWorkloadInspection({
+    name: 'api',
+    uid: 'dep-uid-new',
+    clusterUid: 'cluster-uid-test',
+    rolloutAt: new Date(clockMs - 5 * 60_000).toISOString(),
+  });
+
+  let patchCount = 0;
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    supportsBeforeDispatchHook: true,
+    async rollbackDeployment(ns, name, opts) {
+      opts.beforeDispatch?.();
+      patchCount += 1;
+      return baseOps.rollbackDeployment(ns, name, opts);
+    },
+  };
+
+  const autoPb = platform.createPlaybook({
+    name: 'Autonomous Merged Workload Recovery R12',
+    description: 'Autonomously recover workload',
+    instructions: '',
+    enabled: true,
+    mode: 'autonomous',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['workload'], triggerStatus: ['down'] },
+    steps: BUILTIN_PLAYBOOKS[0]!.steps,
+  });
+  const blockedInc = await platform.triggerTroubleshooting({
+    entityId: mergedEntity.id,
+    playbookId: autoPb.id,
+    mode: 'autonomous',
+  });
+  assert.equal(blockedInc.status, 'investigated', 'autonomous run on merged entity must refuse replacement UID');
+  assert.equal(blockedInc.plannedRemediations.length, 0);
+  assert.equal(patchCount, 0, '0 PATCHes must be dispatched for mismatched merged entity UID');
+  await platform.resolveIncident(blockedInc.id);
+
+  // Ambiguous mapping A: two K8s workload UIDs merged into the same entity -> rejected (0 PATCHes).
+  const k8sAmbiguousMergedSnap: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-old',
+        kind: 'workload',
+        name: 'api',
+        group: 'prod',
+        status: 'down',
+        keys: ['container:c1'],
+        attributes: { Type: 'Deployment' },
+      },
+      {
+        id: 'workload:dep-uid-new',
+        kind: 'workload',
+        name: 'api',
+        group: 'prod',
+        status: 'down',
+        keys: ['container:c1'],
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+  currentSnapshot = k8sAmbiguousMergedSnap;
+  platform.receive(connectorId, k8sAmbiguousMergedSnap);
+  await platform.waitForMonitoringIdle();
+  assert.equal(
+    snapshotWorkloadUidMatches(store, connectorId, 'prod', 'api', 'dep-uid-old', undefined, mergedEntity.id),
+    false,
+    'ambiguous merged entity with multiple K8s workload UIDs must be rejected',
+  );
+  assert.equal(
+    snapshotWorkloadUidMatches(store, connectorId, 'prod', 'api', 'dep-uid-new', undefined, mergedEntity.id),
+    false,
+    'ambiguous merged entity with multiple K8s workload UIDs must reject all candidate UIDs',
+  );
+  const ambiguousInc = await platform.triggerTroubleshooting({
+    entityId: mergedEntity.id,
+    playbookId: autoPb.id,
+    mode: 'autonomous',
+  });
+  assert.equal(ambiguousInc.status, 'investigated');
+  assert.equal(ambiguousInc.plannedRemediations.length, 0);
+  assert.equal(patchCount, 0, '0 PATCHes must be dispatched when merged entity maps ambiguously to multiple K8s UIDs');
+  await platform.resolveIncident(ambiguousInc.id);
+
+  // Ambiguous mapping B: two same-name UID workloads in snapshot with an unmapped non-UID targetEntityId -> rejected.
+  assert.equal(
+    snapshotWorkloadUidMatches(store, connectorId, 'prod', 'api', 'dep-uid-new', undefined, `${linuxConnId}:unmapped`),
+    false,
+    'unmapped targetEntityId must be rejected when multiple same-name UID workloads exist in snapshot',
+  );
+});
+
+test('Round 13 / Astra R12 P1-2: workloadAlreadyHealthy rejects healthy replacement workload UID so incident stays investigated', async () => {
+  enableRemediation();
+
+  const downOldSnap: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-old',
+        kind: 'workload',
+        name: 'api',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+  currentSnapshot = downOldSnap;
+  platform.receive(connectorId, downOldSnap);
+  await platform.waitForMonitoringIdle();
+  const oldEntity = platform.topology().entities.find((e) => e.id === `${connectorId}:workload:dep-uid-old`)!;
+  assert.ok(oldEntity);
+
+  clockMs = Date.parse(store.get(connectorId)!.lastSuccessAt!) + 60_000;
+  // Live K8s inspection returns a HEALTHY replacement deployment with UID dep-uid-new.
+  currentInspection = makeWorkloadInspection({
+    name: 'api',
+    uid: 'dep-uid-new',
+    clusterUid: 'cluster-uid-test',
+    desiredReplicas: 2,
+    updatedReplicas: 2,
+    readyReplicas: 2,
+    availableReplicas: 2,
+    unavailableReplicas: 0,
+    failingReasons: [],
+    pods: [
+      {
+        name: 'api-new-1',
+        uid: 'pod-new-1',
+        phase: 'Running',
+        ready: true,
+        restarts: 0,
+        isCurrentRevision: true,
+        containers: [{ name: 'api', image: 'api:v2', ready: true, restartCount: 0, state: 'running' }],
+        failingReasons: [],
+      },
+    ],
+    summary: 'Deployment prod/api: 2/2 pods ready',
+  });
+
+  let patchCount = 0;
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async rollbackDeployment(ns, name, opts) {
+      patchCount += 1;
+      return baseOps.rollbackDeployment(ns, name, opts);
+    },
+  };
+
+  const autoPb = platform.createPlaybook({
+    name: 'Autonomous Workload Recovery P1-2',
+    description: 'Autonomously recover workload',
+    instructions: '',
+    enabled: true,
+    mode: 'autonomous',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['workload'], triggerStatus: ['down'] },
+    steps: BUILTIN_PLAYBOOKS[0]!.steps,
+  });
+
+  const inc = await platform.triggerTroubleshooting({
+    entityId: oldEntity.id,
+    playbookId: autoPb.id,
+    mode: 'autonomous',
+  });
+  assert.equal(patchCount, 0);
+  assert.equal(inc.plannedRemediations.length, 0);
+  assert.equal(
+    inc.status,
+    'investigated',
+    'healthy replacement UID B must NOT satisfy workloadAlreadyHealthy for down incident on UID A',
+  );
+  assert.equal(inc.restored, false);
+  assert.equal(inc.resolvedAt, undefined);
+  await platform.resolveIncident(inc.id);
+
+  // Positive control: when live inspection returns the SAME healthy workload UID A, workloadAlreadyHealthy resolves it.
+  currentInspection = makeWorkloadInspection({
+    name: 'api',
+    uid: 'dep-uid-old',
+    clusterUid: 'cluster-uid-test',
+    desiredReplicas: 2,
+    updatedReplicas: 2,
+    readyReplicas: 2,
+    availableReplicas: 2,
+    unavailableReplicas: 0,
+    failingReasons: [],
+    pods: [
+      {
+        name: 'api-old-1',
+        uid: 'pod-old-1',
+        phase: 'Running',
+        ready: true,
+        restarts: 0,
+        isCurrentRevision: true,
+        containers: [{ name: 'api', image: 'api:v1', ready: true, restartCount: 0, state: 'running' }],
+        failingReasons: [],
+      },
+    ],
+    summary: 'Deployment prod/api: 2/2 pods ready',
+  });
+  const matchingHealthyInc = await platform.triggerTroubleshooting({
+    entityId: oldEntity.id,
+    playbookId: autoPb.id,
+    mode: 'autonomous',
+  });
+  assert.equal(matchingHealthyInc.status, 'resolved');
+});
+
+test('Round 13 / Astra R12 P1-3: newer down observation arriving during post-uncordon inspectNode pod listing triggers contradiction', async () => {
+  enableRemediation();
+
+  const nodeDownSnap: Snapshot = {
+    entities: [
+      { id: 'cluster', kind: 'cluster', name: 'prod-k8s', status: 'up', attributes: { 'API server': 'https://k8s.prod:6443' } },
+      { id: 'node:worker-1', kind: 'server', name: 'worker-1', status: 'down' },
+    ],
+    links: [{ from: 'cluster', to: 'node:worker-1', relation: 'runs_on' }],
+  };
+  currentSnapshot = nodeDownSnap;
+  platform.receive(connectorId, nodeDownSnap);
+  await platform.waitForMonitoringIdle();
+  const nodeEntity = platform.topology().entities.find((e) => e.name === 'worker-1')!;
+  clockMs = Date.parse(store.get(connectorId)!.lastSuccessAt!) + 60_000;
+
+  const uncordonPb = platform.createPlaybook({
+    name: 'Autonomous Node Uncordon InspectNode Race P1-3',
+    description: 'Uncordon recovered node',
+    instructions: '',
+    enabled: true,
+    mode: 'autonomous',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['server'], triggerStatus: ['down'] },
+    steps: [
+      { id: 's1', action: 'k8s_inspect_node', title: 'Inspect node', continueOnError: true },
+      { id: 's2', action: 'k8s_uncordon_node', title: 'Uncordon node', continueOnError: true },
+    ],
+  });
+
+  let uncordoned = false;
+  let injectedDuringInspectNode = false;
+  const baseNodeOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseNodeOps,
+    async getClusterIdentity() {
+      return { clusterUid: 'cluster-uid-1', clusterKey: 'k8s-cluster:cluster-uid-1' };
+    },
+    async inspectNode(nodeName) {
+      if (uncordoned) {
+        // Simulate newer down connector observation landing after node GET read Ready=True while inspectNode awaits /api/v1/pods.
+        injectedDuringInspectNode = true;
+        platform.receive(connectorId, nodeDownSnap);
+        const newerObsIso = new Date(clockMs + 30_000).toISOString();
+        const db = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+        try {
+          db.prepare('UPDATE connectors SET last_success_at = ?, last_attempt_at = ? WHERE id = ?').run(
+            newerObsIso,
+            newerObsIso,
+            connectorId,
+          );
+        } finally {
+          db.close();
+        }
+      }
+      return {
+        name: nodeName,
+        clusterUid: 'cluster-uid-1',
+        uid: 'node-uid-worker-1',
+        resourceVersion: uncordoned ? '11' : '10',
+        ready: true,
+        unschedulable: !uncordoned,
+        isControlPlane: false,
+        cordonedByPlatformVisualizer: !uncordoned,
+        conditions: [{ type: 'Ready', status: 'True' }],
+        failingConditions: [],
+        taints: [],
+        capacity: {},
+        allocatable: {},
+        pods: [],
+        summary: `Node ${nodeName}: Ready`,
+      };
+    },
+    async uncordonNode(nodeName) {
+      uncordoned = true;
+      return { nodeName, alreadySchedulable: false, summary: `Uncordoned node ${nodeName}` };
+    },
+  };
+
+  const nodeInc = await platform.triggerTroubleshooting({
+    entityId: nodeEntity.id,
+    playbookId: uncordonPb.id,
+    mode: 'autonomous',
+  });
+  assert.equal(injectedDuringInspectNode, true, 'test must inject newer down observation inside post-uncordon inspectNode');
+  assert.equal(
+    nodeInc.status,
+    'remediated_unverified',
+    'newer down observation arriving during inspectNode pod listing must prevent resolved',
+  );
+  assert.equal(nodeInc.restored, false);
+  assert.equal(nodeInc.recoveredAt, undefined);
+  assert.equal(nodeInc.resolvedAt, undefined);
+  assert.ok(
+    nodeInc.timeline.some(
+      (t) =>
+        t.status === 'warning' &&
+        t.title === 'Recovery contradicted by newer topology evidence',
+    ),
+    'timeline must record contradiction warning',
+  );
+});
+
+test('Round 13 / Astra R12 P1-4: unrelated Linux connector sync cannot mask stale or failed K8s connector evidence for a merged node', async () => {
+  enableRemediation();
+
+  const linuxConnId = store.create({
+    type: 'linux',
+    name: 'Linux Host',
+    enabled: true,
+    intervalMinutes: 15,
+    config: {},
+  });
+
+  const linuxUpSnap: Snapshot = {
+    entities: [
+      { id: 'host:worker-1', kind: 'server', name: 'worker-1', status: 'up', keys: ['machine-id:worker-1'] },
+    ],
+    links: [],
+  };
+  const k8sNodeDownSnap: Snapshot = {
+    entities: [
+      { id: 'cluster', kind: 'cluster', name: 'prod-k8s', status: 'up', attributes: { 'API server': 'https://k8s.prod:6443' } },
+      { id: 'node:worker-1', kind: 'server', name: 'worker-1', status: 'down', keys: ['machine-id:worker-1'] },
+    ],
+    links: [{ from: 'cluster', to: 'node:worker-1', relation: 'runs_on' }],
+  };
+  const k8sNodeUpSnap: Snapshot = {
+    entities: [
+      { id: 'cluster', kind: 'cluster', name: 'prod-k8s', status: 'up', attributes: { 'API server': 'https://k8s.prod:6443' } },
+      { id: 'node:worker-1', kind: 'server', name: 'worker-1', status: 'up', keys: ['machine-id:worker-1'] },
+    ],
+    links: [{ from: 'cluster', to: 'node:worker-1', relation: 'runs_on' }],
+  };
+  const k8sNodeUnknownSnap: Snapshot = {
+    entities: [
+      { id: 'cluster', kind: 'cluster', name: 'prod-k8s', status: 'up', attributes: { 'API server': 'https://k8s.prod:6443' } },
+      { id: 'node:worker-1', kind: 'server', name: 'worker-1', status: 'unknown', keys: ['machine-id:worker-1'] },
+    ],
+    links: [{ from: 'cluster', to: 'node:worker-1', relation: 'runs_on' }],
+  };
+
+  currentSnapshot = k8sNodeDownSnap;
+  platform.receive(connectorId, k8sNodeDownSnap);
+  platform.receive(linuxConnId, linuxUpSnap);
+  await platform.waitForMonitoringIdle();
+
+  const mergedNode = platform.topology().entities.find((e) => e.name === 'worker-1')!;
+  assert.ok(mergedNode);
+  assert.equal(mergedNode.status, 'down');
+  assert.ok(mergedNode.sources.includes(connectorId) && mergedNode.sources.includes(linuxConnId));
+
+  clockMs = Date.parse(store.get(connectorId)!.lastSuccessAt!) + 60_000;
+
+  const uncordonPb = platform.createPlaybook({
+    name: 'Autonomous Merged Node Uncordon P1-4',
+    description: 'Uncordon merged node',
+    instructions: '',
+    enabled: true,
+    mode: 'autonomous',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['server'], triggerStatus: ['down'] },
+    steps: [
+      { id: 's1', action: 'k8s_inspect_node', title: 'Inspect node', continueOnError: true },
+      { id: 's2', action: 'k8s_uncordon_node', title: 'Uncordon node', continueOnError: true },
+    ],
+  });
+
+  // Part A: Background verifyUnverifiedIncidentRecovery must require plan.connectorId ITSELF to sync fresh 'up'.
+  let uncordonedA = false;
+  let postVerifyReady = false;
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async getClusterIdentity() {
+      return { clusterUid: 'cluster-uid-1', clusterKey: 'k8s-cluster:cluster-uid-1' };
+    },
+    async inspectNode(nodeName) {
+      const ready = uncordonedA ? postVerifyReady : true;
+      return {
+        name: nodeName,
+        clusterUid: 'cluster-uid-1',
+        uid: 'node-uid-worker-1',
+        resourceVersion: uncordonedA ? '11' : '10',
+        ready,
+        unschedulable: !uncordonedA,
+        isControlPlane: false,
+        cordonedByPlatformVisualizer: !uncordonedA,
+        conditions: [{ type: 'Ready', status: ready ? 'True' : 'False' }],
+        failingConditions: ready ? [] : [{ type: 'Ready', status: 'False' }],
+        taints: [],
+        capacity: {},
+        allocatable: {},
+        pods: [],
+        summary: `Node ${nodeName}: ${ready ? 'Ready' : 'NotReady'}`,
+      };
+    },
+    async uncordonNode(nodeName) {
+      uncordonedA = true;
+      return { nodeName, alreadySchedulable: false, summary: `Uncordoned node ${nodeName}` };
+    },
+  };
+
+  const unverifiedInc = await platform.triggerTroubleshooting({
+    entityId: mergedNode.id,
+    playbookId: uncordonPb.id,
+    mode: 'autonomous',
+  });
+  assert.equal(unverifiedInc.status, 'remediated_unverified');
+  assert.equal(unverifiedInc.restored, false);
+
+  // Now live K8s node is Ready, Linux connector syncs fresh 'up', while K8s connector has STALE last_success_at <= referenceMs.
+  postVerifyReady = true;
+  currentSnapshot = k8sNodeUpSnap;
+  platform.receive(connectorId, k8sNodeUpSnap);
+  platform.receive(linuxConnId, linuxUpSnap);
+  await platform.waitForMonitoringIdle();
+
+  const staleK8sIso = new Date(clockMs - 30_000).toISOString();
+  const freshLinuxIso = new Date(clockMs + 120_000).toISOString();
+  const dbA1 = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    dbA1.prepare('UPDATE connectors SET last_success_at = ?, last_attempt_at = ?, last_error = NULL WHERE id = ?').run(
+      staleK8sIso,
+      staleK8sIso,
+      connectorId,
+    );
+    dbA1.prepare('UPDATE connectors SET last_success_at = ?, last_attempt_at = ?, last_error = NULL WHERE id = ?').run(
+      freshLinuxIso,
+      freshLinuxIso,
+      linuxConnId,
+    );
+  } finally {
+    dbA1.close();
+  }
+
+  const staleScan = await platform.scanMonitoring();
+  assert.equal(staleScan.incidentsResolved, 0, 'fresh Linux sync must NOT resolve incident when K8s connector itself is stale');
+  assert.equal(store.getIncident(unverifiedInc.id)!.status, 'remediated_unverified');
+
+  // Even when K8s connector has fresh last_success_at, if its own snapshot reports node:worker-1 as 'unknown' while Linux keeps merged node 'up', refuse resolution.
+  currentSnapshot = k8sNodeUnknownSnap;
+  platform.receive(connectorId, k8sNodeUnknownSnap);
+  await platform.waitForMonitoringIdle();
+  const freshK8sUnknownIso = new Date(clockMs + 130_000).toISOString();
+  const dbA2 = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    dbA2.prepare('UPDATE connectors SET last_success_at = ?, last_attempt_at = ?, last_error = NULL WHERE id = ?').run(
+      freshK8sUnknownIso,
+      freshK8sUnknownIso,
+      connectorId,
+    );
+  } finally {
+    dbA2.close();
+  }
+  assert.equal(platform.topology().entities.find((e) => e.id === mergedNode.id)?.status, 'up', 'Linux keeps merged node up');
+  const unknownK8sScan = await platform.scanMonitoring();
+  assert.equal(unknownK8sScan.incidentsResolved, 0, 'raw K8s node status != up must block resolution even when merged entity is up via Linux');
+  assert.equal(store.getIncident(unverifiedInc.id)!.status, 'remediated_unverified');
+
+  // Positive control: once K8s connector ITSELF syncs fresh 'up', scanMonitoring() resolves the incident.
+  currentSnapshot = k8sNodeUpSnap;
+  platform.receive(connectorId, k8sNodeUpSnap);
+  await platform.waitForMonitoringIdle();
+  const freshK8sUpIso = new Date(clockMs + 150_000).toISOString();
+  const dbA3 = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    dbA3.prepare('UPDATE connectors SET last_success_at = ?, last_attempt_at = ?, last_error = NULL WHERE id = ?').run(
+      freshK8sUpIso,
+      freshK8sUpIso,
+      connectorId,
+    );
+  } finally {
+    dbA3.close();
+  }
+  const resolvedScan = await platform.scanMonitoring();
+  assert.equal(resolvedScan.incidentsResolved, 1);
+  assert.equal(store.getIncident(unverifiedInc.id)!.status, 'resolved');
+  assert.equal(store.getIncident(unverifiedInc.id)!.restored, true);
+
+  // Part B: During immediate verification/RCA, K8s connector fails sync (recordFailure updating last_attempt_at + last_error) while Linux keeps merged node 'up' -> contradiction fires!
+  currentSnapshot = k8sNodeDownSnap;
+  platform.receive(connectorId, k8sNodeDownSnap);
+  platform.receive(linuxConnId, linuxUpSnap);
+  await platform.waitForMonitoringIdle();
+  clockMs = Date.parse(store.get(connectorId)!.lastSuccessAt!) + 240_000;
+
+  let uncordonedB = false;
+  let k8sFailureInjected = false;
+  let mergedStatusAfterK8sFailure: string | undefined;
+  k8sOps = {
+    ...baseOps,
+    async getClusterIdentity(_signal, options) {
+      if (uncordonedB && options?.forceFresh === true) {
+        k8sFailureInjected = true;
+        collectError = new Error('apiserver connection refused');
+        store.recordFailure(connectorId, 'apiserver connection refused');
+        const failAttemptIso = new Date(clockMs + 30_000).toISOString();
+        const dbB = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+        try {
+          dbB.prepare('UPDATE connectors SET last_attempt_at = ? WHERE id = ?').run(
+            failAttemptIso,
+            connectorId,
+          );
+        } finally {
+          dbB.close();
+        }
+        // Refresh Linux snapshot so topology cache recomputes with K8s marked stale and merged node 'up' via Linux.
+        platform.receive(linuxConnId, linuxUpSnap);
+        mergedStatusAfterK8sFailure = platform.topology().entities.find((e) => e.id === mergedNode.id)?.status;
+      }
+      return { clusterUid: 'cluster-uid-1', clusterKey: 'k8s-cluster:cluster-uid-1' };
+    },
+    async inspectNode(nodeName) {
+      return {
+        name: nodeName,
+        clusterUid: 'cluster-uid-1',
+        uid: 'node-uid-worker-1',
+        resourceVersion: uncordonedB ? '21' : '20',
+        ready: true,
+        unschedulable: !uncordonedB,
+        isControlPlane: false,
+        cordonedByPlatformVisualizer: !uncordonedB,
+        conditions: [{ type: 'Ready', status: 'True' }],
+        failingConditions: [],
+        taints: [],
+        capacity: {},
+        allocatable: {},
+        pods: [],
+        summary: `Node ${nodeName}: Ready`,
+      };
+    },
+    async uncordonNode(nodeName) {
+      uncordonedB = true;
+      return { nodeName, alreadySchedulable: false, summary: `Uncordoned node ${nodeName}` };
+    },
+  };
+
+  const failSyncInc = await platform.triggerTroubleshooting({
+    entityId: mergedNode.id,
+    playbookId: uncordonPb.id,
+    mode: 'autonomous',
+  });
+  assert.equal(k8sFailureInjected, true, 'test must inject K8s connector sync failure during post-verify');
+  assert.equal(
+    mergedStatusAfterK8sFailure,
+    'up',
+    'Linux connector keeps merged node status up despite K8s failure before final recheck',
+  );
+  assert.equal(
+    platform.topology().entities.find((e) => e.id === mergedNode.id)?.status,
+    'up',
+    'Linux connector keeps merged node status up despite K8s failure',
+  );
+  assert.equal(
+    failSyncInc.status,
+    'remediated_unverified',
+    'newer K8s connector failure must trigger contradiction even when Linux keeps merged node up',
+  );
+  assert.equal(failSyncInc.restored, false);
+  assert.equal(failSyncInc.resolvedAt, undefined);
+  assert.ok(
+    failSyncInc.timeline.some(
+      (t) =>
+        t.status === 'warning' &&
+        t.title === 'Recovery contradicted by newer topology evidence' &&
+        t.detail.includes('apiserver connection refused'),
+    ),
+    'timeline must record K8s connector failure contradiction detail',
+  );
 });

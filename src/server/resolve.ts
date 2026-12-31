@@ -34,15 +34,28 @@ const CLONED_KEY = 'machine-id:';
 
 const INTERNET = 'internet';
 
+export interface ResolvedEntityMember {
+  connectorId: string;
+  foundId: string;
+  kind: Kind;
+  status: Status;
+  stale: boolean;
+}
+
 export interface Resolved {
   topology: Topology;
   access: Access;
+  entityMembers: Map<string, readonly ResolvedEntityMember[]>;
 }
 
 export function resolveSources(sources: Source[]): Resolved {
   const resolver = new Resolver(sources);
   const topology = resolver.run();
-  return { topology, access: resolveAccess(sources, (connectorId, id) => resolver.lookup(connectorId, id) ?? refOf(connectorId, id)) };
+  return {
+    topology,
+    access: resolveAccess(sources, (connectorId, id) => resolver.lookup(connectorId, id) ?? refOf(connectorId, id)),
+    entityMembers: resolver.resolvedMembers(),
+  };
 }
 
 class Resolver {
@@ -108,6 +121,23 @@ class Resolver {
   lookup(connectorId: string, id: string): string | undefined {
     const ref = refOf(connectorId, id);
     return this.members.has(ref) ? this.root(ref) : undefined;
+  }
+
+  resolvedMembers(): Map<string, readonly ResolvedEntityMember[]> {
+    const map = new Map<string, readonly ResolvedEntityMember[]>();
+    for (const [id, members] of this.merged) {
+      map.set(
+        id,
+        members.map((m) => ({
+          connectorId: m.connectorId,
+          foundId: m.found.id,
+          kind: m.found.kind,
+          status: m.found.status ?? 'unknown',
+          stale: m.stale,
+        })),
+      );
+    }
+    return map;
   }
 
   private union(a: string, b: string) {

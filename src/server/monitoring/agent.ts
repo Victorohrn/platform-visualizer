@@ -32,6 +32,7 @@ import { generateAiJson, prepareAiConfig, type AiPrompts } from '../ai.ts';
 import { remediationAuthPolicyError, type ActorContext, type AuthConfig } from '../auth.ts';
 import { messageOf, text, type Config } from '../connectors/contract.ts';
 import { HttpError } from '../io.ts';
+import { resolveSources } from '../resolve.ts';
 import type {
   BeginRemediationExecutionResult,
   ClaimReconciledTargetResult,
@@ -309,21 +310,6 @@ export function snapshotWorkloadUidMatches(
 
   const expectedRawId = `workload:${resourceUid}`;
   const prefix = `${connectorId}:`;
-
-  if (targetEntityId) {
-    const targetRawId = targetEntityId.startsWith(prefix)
-      ? targetEntityId.slice(prefix.length)
-      : targetEntityId;
-    if (targetRawId.startsWith('workload:')) {
-      if (targetRawId !== expectedRawId) {
-        return false;
-      }
-      if (!snapshot.entities.some((e) => e.id === expectedRawId)) {
-        return false;
-      }
-    }
-  }
-
   const expectedNamespace = namespace || 'default';
   const matchingWorkloads = snapshot.entities.filter(
     (e) =>
@@ -331,6 +317,50 @@ export function snapshotWorkloadUidMatches(
       e.name === name &&
       (e.group || 'default') === expectedNamespace,
   );
+
+  if (targetEntityId) {
+    const directTargetRawId = targetEntityId.startsWith(prefix)
+      ? targetEntityId.slice(prefix.length)
+      : undefined;
+    if (directTargetRawId?.startsWith('workload:')) {
+      if (directTargetRawId !== expectedRawId) {
+        return false;
+      }
+      if (!snapshot.entities.some((e) => e.id === expectedRawId)) {
+        return false;
+      }
+    } else {
+      const members = resolveSources(store.snapshots()).entityMembers.get(targetEntityId) ?? [];
+      const uidMembers = [
+        ...new Set(
+          members
+            .filter(
+              (m) =>
+                m.connectorId === connectorId &&
+                m.kind === 'workload' &&
+                m.foundId.startsWith('workload:'),
+            )
+            .map((m) => m.foundId),
+        ),
+      ];
+      if (uidMembers.length === 1) {
+        if (uidMembers[0] !== expectedRawId || !snapshot.entities.some((e) => e.id === expectedRawId)) {
+          return false;
+        }
+      } else if (uidMembers.length > 1) {
+        return false;
+      } else if (targetEntityId.startsWith('workload:')) {
+        if (targetEntityId !== expectedRawId || !snapshot.entities.some((e) => e.id === expectedRawId)) {
+          return false;
+        }
+      } else if (snapshot.entities.some((e) => e.id.startsWith('workload:'))) {
+        if (matchingWorkloads.length !== 1 || matchingWorkloads[0]!.id !== expectedRawId) {
+          return false;
+        }
+      }
+    }
+  }
+
   if (matchingWorkloads.length === 0) {
     if (snapshot.entities.some((e) => e.id.startsWith('workload:'))) {
       return false;
@@ -3438,6 +3468,19 @@ async function executePlannedRemediation(
   }
 }
 
+function latestConnectorObservationMs(connector: StoredConnector | undefined): number {
+  if (!connector) return Number.NaN;
+  let latestMs = Number.NaN;
+  for (const ts of [connector.lastSuccessAt, connector.lastAttemptAt]) {
+    if (!ts) continue;
+    const parsedMs = Date.parse(ts);
+    if (Number.isFinite(parsedMs) && (!Number.isFinite(latestMs) || parsedMs > latestMs)) {
+      latestMs = parsedMs;
+    }
+  }
+  return latestMs;
+}
+
 function latestEntityObservationMs(
   entity: Entity | undefined,
   connectors: readonly StoredConnector[],
@@ -3446,14 +3489,9 @@ function latestEntityObservationMs(
   const byId = new Map(connectors.map((c) => [c.id, c]));
   let latestMs = Number.NaN;
   for (const sourceId of entity.sources) {
-    const connector = byId.get(sourceId);
-    if (!connector) continue;
-    for (const ts of [connector.lastSuccessAt, connector.lastAttemptAt]) {
-      if (!ts) continue;
-      const parsedMs = Date.parse(ts);
-      if (Number.isFinite(parsedMs) && (!Number.isFinite(latestMs) || parsedMs > latestMs)) {
-        latestMs = parsedMs;
-      }
+    const parsedMs = latestConnectorObservationMs(byId.get(sourceId));
+    if (Number.isFinite(parsedMs) && (!Number.isFinite(latestMs) || parsedMs > latestMs)) {
+      latestMs = parsedMs;
     }
   }
   return latestMs;
@@ -3462,11 +3500,13 @@ function latestEntityObservationMs(
 function getExecutedPlanContradiction(
   incident: Incident,
   executedPlan: ExecutionPlan | undefined,
+  store: Store,
   liveTopology: Topology,
   liveConnectors: readonly StoredConnector[],
   liveEntity: Entity | undefined,
   latestObsMs: number,
   baselineObsMs: number,
+  planBaselineMs: number,
 ): string | undefined {
   if (!liveEntity) {
     return `Entity ${incident.entityId} is no longer present in live topology after post-remediation verification.`;
@@ -3493,6 +3533,27 @@ function getExecutedPlanContradiction(
     }
   }
   if (executedPlan) {
+    const planConnector = liveConnectors.find((c) => c.id === executedPlan.connectorId);
+    if (planConnector?.lastError) {
+      const attemptMs = planConnector.lastAttemptAt ? Date.parse(planConnector.lastAttemptAt) : Number.NaN;
+      if (Number.isFinite(attemptMs) && attemptMs > planBaselineMs) {
+        return `Connector "${planConnector.name}" failed sync after verification (${planConnector.lastError}).`;
+      }
+    }
+    const planSuccessMs = planConnector?.lastSuccessAt ? Date.parse(planConnector.lastSuccessAt) : Number.NaN;
+    if (planConnector && Number.isFinite(planSuccessMs) && planSuccessMs > planBaselineMs) {
+      const planSnapshot = store.snapshot(planConnector.id);
+      if (planSnapshot) {
+        const rawId =
+          executedPlan.resourceKind === 'Node'
+            ? `node:${executedPlan.resourceName}`
+            : `workload:${executedPlan.resourceUid}`;
+        const raw = planSnapshot.entities.find((e) => e.id === rawId);
+        if (raw && (raw.status === 'down' || raw.status === 'unknown')) {
+          return `Newer observation from connector "${planConnector.name}" reported ${executedPlan.resourceKind} ${executedPlan.namespace ? `${executedPlan.namespace}/` : ''}${executedPlan.resourceName} as ${raw.status} after verification completed.`;
+        }
+      }
+    }
     if (executedPlan.sourceEntityId) {
       const sourceEntity = liveTopology.entities.find((e) => e.id === executedPlan.sourceEntityId);
       if (!sourceEntity) {
@@ -4354,6 +4415,7 @@ async function executeRemediationsAndConclude(
   let verificationCompletedAtMs = deps.now().getTime();
   let obsAtVerificationMs = Number.NaN;
   let targetObsAtVerificationMs = Number.NaN;
+  let planConnectorObsAtVerificationMs = Number.NaN;
   let verificationBaselineCaptured = false;
   const captureVerificationBaseline = (plan?: ExecutionPlan): void => {
     verificationBaselineCaptured = true;
@@ -4368,6 +4430,10 @@ async function executeRemediationsAndConclude(
         ? snapTopology.entities.find((e) => e.id === effectivePlan.targetEntityId)
         : undefined;
     targetObsAtVerificationMs = latestEntityObservationMs(snapTargetEntity, snapConnectors);
+    const snapPlanConnector = effectivePlan
+      ? snapConnectors.find((c) => c.id === effectivePlan.connectorId)
+      : undefined;
+    planConnectorObsAtVerificationMs = latestConnectorObservationMs(snapPlanConnector);
   };
   const verifyStep = playbook.steps.find((s) => s.action === 'k8s_verify_health');
   if (anyExecuted && executedWorkloadPlan && executedWorkloadPlan.resourceKind !== 'Node' && executedWorkloadPlan.namespace) {
@@ -4477,6 +4543,7 @@ async function executeRemediationsAndConclude(
     const readK8s = await getK8sClient(incident, state, deps, k8sCache, executedNodePlan.connectorId, 'read');
     if (readK8s) {
       try {
+        captureVerificationBaseline(executedNodePlan);
         const liveNode = await readK8s.inspectNode(executedNodePlan.resourceName, deps.signal);
         state.nodeInspection = liveNode;
         const uidMatches =
@@ -4496,7 +4563,6 @@ async function executeRemediationsAndConclude(
               ? liveNode.ready === true && liveNode.unschedulable === false
               : liveNode.ready === true;
           if (nodeVerifiedRestored) {
-            captureVerificationBaseline(executedNodePlan);
             const clusterIdentityError = await verifyPostRemediationClusterIdentity(
               readK8s,
               executedNodeClusterUid,
@@ -4544,8 +4610,39 @@ async function executeRemediationsAndConclude(
     captureVerificationBaseline();
   }
 
+  const inspectedWorkload = state.workloadInspection;
+  const activeWorkloadConnectorId =
+    executedWorkloadPlan?.connectorId ??
+    findEnabledKubernetesConnector(deps.connectors(), incident, state.targetEntity, state.k8sTarget)?.id ??
+    [...k8sCache.connectors.keys()][0] ??
+    incident.connectorId;
+  const reconciledClusterUid = incident.reconciledBudgetKey?.startsWith('k8s:')
+    ? incident.reconciledBudgetKey.split(':')[1] || undefined
+    : undefined;
+  const expectedWorkloadClusterUid =
+    executedWorkloadPlan?.clusterUid ??
+    incident.plannedRemediations.find((r) => r.executionPlan?.clusterUid)?.executionPlan?.clusterUid ??
+    reconciledClusterUid;
   const workloadAlreadyHealthy = Boolean(
-    state.workloadInspection && isWorkloadCurrentlyHealthy(state.workloadInspection),
+    inspectedWorkload &&
+      isWorkloadCurrentlyHealthy(inspectedWorkload) &&
+      state.k8sTarget?.targetKind === 'workload' &&
+      inspectedWorkload.namespace === state.k8sTarget.namespace &&
+      inspectedWorkload.name === state.k8sTarget.name &&
+      Boolean(inspectedWorkload.uid) &&
+      Boolean(activeWorkloadConnectorId) &&
+      (!expectedWorkloadClusterUid ||
+        (Boolean(inspectedWorkload.clusterUid) &&
+          inspectedWorkload.clusterUid === expectedWorkloadClusterUid)) &&
+      snapshotWorkloadUidMatches(
+        deps.store,
+        activeWorkloadConnectorId!,
+        state.k8sTarget.namespace,
+        state.k8sTarget.name,
+        inspectedWorkload.uid!,
+        state.k8sTarget.routedFrom?.id,
+        state.k8sTarget.entity.id,
+      ),
   );
 
   if (anyUncertain || verifiedUnhealthy) {
@@ -4600,17 +4697,23 @@ async function executeRemediationsAndConclude(
       Number.isFinite(obsAtVerificationMs) ? obsAtVerificationMs : -Infinity,
       Number.isFinite(targetObsAtVerificationMs) ? targetObsAtVerificationMs : -Infinity,
     );
+    const planBaselineMs = Math.max(
+      verificationCompletedAtMs,
+      Number.isFinite(planConnectorObsAtVerificationMs) ? planConnectorObsAtVerificationMs : -Infinity,
+    );
 
     if (anyExecuted) {
       const executedPlan = executedWorkloadPlan ?? executedNodePlan;
       const contradictionDetail = getExecutedPlanContradiction(
         incident,
         executedPlan,
+        deps.store,
         liveTopology,
         liveConnectors,
         liveEntity,
         latestObsMs,
         baselineObsMs,
+        planBaselineMs,
       );
       if (contradictionDetail) {
         incident.restored = false;

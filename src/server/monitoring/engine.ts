@@ -2165,6 +2165,30 @@ export class MonitorEngine {
           return undefined;
         }
 
+        const planConnectorSuccessMs = liveConnector.lastSuccessAt
+          ? Date.parse(liveConnector.lastSuccessAt)
+          : Number.NaN;
+        if (!Number.isFinite(planConnectorSuccessMs) || planConnectorSuccessMs <= referenceMs) {
+          return undefined;
+        }
+
+        const planSnapshot = this.store.snapshot(plan.connectorId);
+        if (planSnapshot) {
+          if (plan.resourceKind === 'Node') {
+            const rawNode = planSnapshot.entities.find((e) => e.id === `node:${plan.resourceName}`);
+            if (rawNode && rawNode.status !== 'up') {
+              return undefined;
+            }
+          } else {
+            const rawWorkload = planSnapshot.entities.find(
+              (e) => e.id === `workload:${plan.resourceUid}`,
+            );
+            if (rawWorkload && rawWorkload.status !== 'up') {
+              return undefined;
+            }
+          }
+        }
+
         if (plan.targetEntityId) {
           const liveTargetEntity = liveTopology.entities.find((e) => e.id === plan.targetEntityId);
           if (!liveTargetEntity || liveTargetEntity.status !== 'up') {
