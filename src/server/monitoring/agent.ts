@@ -32,7 +32,13 @@ import { generateAiJson, prepareAiConfig, type AiPrompts } from '../ai.ts';
 import { remediationAuthPolicyError, type ActorContext, type AuthConfig } from '../auth.ts';
 import { messageOf, text, type Config } from '../connectors/contract.ts';
 import { HttpError } from '../io.ts';
-import type { Store, StoredConnector } from '../store.ts';
+import type {
+  BeginRemediationExecutionResult,
+  ClaimReconciledTargetResult,
+  ReserveRemediationBudgetOptions,
+  Store,
+  StoredConnector,
+} from '../store.ts';
 import {
   KubernetesClientError,
   KubernetesConflictError,
@@ -82,6 +88,16 @@ export interface AgentDependencies {
   k8sClientFactory: K8sClientFactory;
   fetchImpl: typeof fetch;
   onPersist(incident: Incident): Incident;
+  beginRemediationExecution?(params: {
+    incident: Incident;
+    reconciledBudgetKey: string;
+    ledgerEntries: readonly RemediationLedgerEntry[];
+    budgetOptions: ReserveRemediationBudgetOptions;
+  }): BeginRemediationExecutionResult;
+  claimReconciledTargetOnIncident?(
+    incident: Incident,
+    reconciledBudgetKey: string,
+  ): ClaimReconciledTargetResult;
   commitRemediationOutcome?(params: {
     incident: Incident;
     operationId: string;
@@ -422,6 +438,42 @@ function appendTimeline(
 function persistIncident(incident: Incident, deps: AgentDependencies): void {
   const saved = deps.onPersist(incident);
   incident.version = saved.version;
+}
+
+function beginRemediationExecutionAtomic(
+  params: {
+    incident: Incident;
+    reconciledBudgetKey: string;
+    ledgerEntries: readonly RemediationLedgerEntry[];
+    budgetOptions: ReserveRemediationBudgetOptions;
+  },
+  deps: AgentDependencies,
+): BeginRemediationExecutionResult {
+  if (deps.beginRemediationExecution) {
+    return deps.beginRemediationExecution(params);
+  }
+  return deps.store.beginRemediationExecution({
+    incident: params.incident,
+    expectedVersion: params.incident.version,
+    reconciledBudgetKey: params.reconciledBudgetKey,
+    ledgerEntries: params.ledgerEntries,
+    budgetOptions: params.budgetOptions,
+  });
+}
+
+function claimReconciledTargetAtomic(
+  incident: Incident,
+  reconciledBudgetKey: string,
+  deps: AgentDependencies,
+): ClaimReconciledTargetResult {
+  if (deps.claimReconciledTargetOnIncident) {
+    return deps.claimReconciledTargetOnIncident(incident, reconciledBudgetKey);
+  }
+  return deps.store.claimReconciledTargetOnIncident(
+    incident,
+    incident.version,
+    reconciledBudgetKey,
+  );
 }
 
 function commitRemediationTerminalOutcome(
@@ -3438,83 +3490,119 @@ async function executeRemediationsAndConclude(
 
       // Re-check live authorization gates right before claiming target & reserving budget
       // so any block while awaiting_approval cleanly rolls back approval state without consuming budget.
-      for (const { remediation, plan, expectedClusterUid } of validated) {
-        assertDispatchAuthorized(plan, remediation, incident, deps, expectedClusterUid);
+      try {
+        for (const { remediation, plan, expectedClusterUid } of validated) {
+          assertDispatchAuthorized(plan, remediation, incident, deps, expectedClusterUid);
+        }
+      } catch (error) {
+        if (incident.status === 'awaiting_approval') {
+          for (const rem of incident.plannedRemediations) {
+            if (rem.status === 'approved') {
+              rem.status = 'pending_approval';
+            }
+          }
+        }
+        throw error;
       }
 
-      // Atomically claim the reconciled live UID target AND reserve SQLite remediation budget BEFORE transitioning to remediating.
+      // Atomically claim the reconciled live UID target, check duplicate operation_id, reserve SQLite remediation
+      // budget, transition to 'remediating', mark remediations 'executing', and increment attemptCount in ONE transaction.
       const reserveConfig = deps.store.getMonitoringConfig();
       const reserveNow = deps.now();
       const reserveNowIso = reserveNow.toISOString();
       const oneHourAgo = new Date(reserveNow.getTime() - 60 * 60_000).toISOString();
-      const reservedOperationIds: string[] = [];
-      const releaseReservations = (outcome: 'skipped' | 'failed' = 'skipped'): void => {
-        for (const opId of reservedOperationIds) {
-          deps.store.updateRemediationLedgerOutcome(opId, outcome);
-        }
-        reservedOperationIds.length = 0;
-      };
+      const primaryReconciledKey = validated[0]!.reconciledTargetKey;
+      const ledgerEntries: RemediationLedgerEntry[] = validated.map((item) => ({
+        id: crypto.randomUUID(),
+        timestamp: reserveNowIso,
+        canonicalTargetKey: item.reconciledTargetKey,
+        entityId: incident.entityId,
+        incidentId: incident.id,
+        operationId: item.plan.operationId,
+        action: item.remediation.action,
+        outcome: 'executing',
+      }));
 
-      for (const item of validated) {
-        const reservation = deps.store.reserveRemediationBudget(
-          {
-            id: crypto.randomUUID(),
-            timestamp: reserveNowIso,
-            canonicalTargetKey: item.reconciledTargetKey,
-            entityId: incident.entityId,
-            incidentId: incident.id,
-            operationId: item.plan.operationId,
-            action: item.remediation.action,
-            outcome: 'executing',
-          },
-          {
-            sinceIso: oneHourAgo,
-            maxAttemptsPerEntity: reserveConfig.maxAttemptsPerEntity,
-            maxMutationsPerHour: reserveConfig.maxMutationsPerHour,
-            claimTarget: {
-              incidentId: incident.id,
-              reconciledBudgetKey: item.reconciledTargetKey,
-            },
-          },
-        );
-        if (!reservation.ok) {
-          releaseReservations('skipped');
-          switch (reservation.reason) {
-            case 'active_incident_conflict':
-              throw new MonitoringConflictError(
-                `Another active incident (${reservation.conflictingIncidentId}, status=${reservation.conflictingStatus}) already claims target ${item.reconciledTargetKey}.`,
-              );
-            case 'entity_limit':
-              throw new MonitoringConflictError(
-                `Per-entity remediation budget exceeded (${reservation.count}/${reservation.limit} attempts in the last hour for ${item.reconciledTargetKey}).`,
-              );
-            case 'global_limit':
-              throw new MonitoringConflictError(
-                `Cluster-wide hourly remediation budget exceeded (${reservation.count}/${reservation.limit} mutations in the last hour).`,
-              );
-            default: {
-              const _exhaustive: never = reservation;
-              throw new MonitoringConflictError(
-                `Remediation reservation blocked: ${String(_exhaustive)}`,
-              );
+      const prevStatus = incident.status;
+      const prevUpdatedAt = incident.updatedAt;
+      const prevAttemptCount = incident.attemptCount;
+      const prevReconciledBudgetKey = incident.reconciledBudgetKey;
+      const prevRemStatuses = validated.map((item) => item.remediation.status);
+
+      const restoreInMemoryExecutionState = (): void => {
+        incident.status = prevStatus;
+        incident.updatedAt = prevUpdatedAt;
+        incident.attemptCount = prevAttemptCount;
+        incident.reconciledBudgetKey = prevReconciledBudgetKey;
+        for (let i = 0; i < validated.length; i++) {
+          validated[i]!.remediation.status = prevRemStatuses[i]!;
+        }
+        if (incident.status === 'awaiting_approval') {
+          for (const rem of incident.plannedRemediations) {
+            if (rem.status === 'approved') {
+              rem.status = 'pending_approval';
             }
           }
         }
-        reservedOperationIds.push(item.plan.operationId);
+      };
+
+      transitionIncident(incident, 'remediating', reserveNowIso);
+      incident.reconciledBudgetKey = primaryReconciledKey;
+      incident.attemptCount += validated.length;
+      for (const item of validated) {
+        item.remediation.status = 'executing';
       }
 
-      const primaryReconciledKey = validated[0]?.reconciledTargetKey;
-      if (primaryReconciledKey && incident.reconciledBudgetKey !== primaryReconciledKey) {
-        incident.reconciledBudgetKey = primaryReconciledKey;
-      }
-
+      let beginResult: BeginRemediationExecutionResult;
       try {
-        transitionIncident(incident, 'remediating', deps.now().toISOString());
-        persistIncident(incident, deps);
+        beginResult = beginRemediationExecutionAtomic(
+          {
+            incident,
+            reconciledBudgetKey: primaryReconciledKey,
+            ledgerEntries,
+            budgetOptions: {
+              sinceIso: oneHourAgo,
+              maxAttemptsPerEntity: reserveConfig.maxAttemptsPerEntity,
+              maxMutationsPerHour: reserveConfig.maxMutationsPerHour,
+            },
+          },
+          deps,
+        );
       } catch (error) {
-        releaseReservations('skipped');
+        restoreInMemoryExecutionState();
         throw error;
       }
+
+      if (!beginResult.ok) {
+        restoreInMemoryExecutionState();
+        switch (beginResult.reason) {
+          case 'active_incident_conflict':
+            throw new MonitoringConflictError(
+              `Another active incident (${beginResult.conflictingIncidentId}, status=${beginResult.conflictingStatus}) already claims target ${primaryReconciledKey}.`,
+            );
+          case 'duplicate_operation_id':
+            throw new MonitoringConflictError(
+              `Operation ${beginResult.operationId} was already recorded in remediation ledger (outcome=${beginResult.existingOutcome}); refusing replay.`,
+            );
+          case 'entity_limit':
+            throw new MonitoringConflictError(
+              `Per-entity remediation budget exceeded (${beginResult.count}/${beginResult.limit} attempts in the last hour for ${primaryReconciledKey}).`,
+            );
+          case 'global_limit':
+            throw new MonitoringConflictError(
+              `Cluster-wide hourly remediation budget exceeded (${beginResult.count}/${beginResult.limit} mutations in the last hour).`,
+            );
+          default: {
+            const _exhaustive: never = beginResult;
+            throw new MonitoringConflictError(
+              `Remediation reservation blocked: ${String(_exhaustive)}`,
+            );
+          }
+        }
+      }
+
+      incident.version = beginResult.incident.version;
+      incident.reconciledBudgetKey = beginResult.incident.reconciledBudgetKey;
 
       for (let idx = 0; idx < validated.length; idx++) {
         const {
@@ -3526,7 +3614,6 @@ async function executeRemediationsAndConclude(
           readK8s,
           writeK8s,
         } = validated[idx]!;
-        const remainingOpIds = validated.slice(idx).map((item) => item.plan.operationId);
         const targetType = plan.resourceKind.toLowerCase();
         const targetLabel = plan.namespace ? `${plan.namespace}/${plan.resourceName}` : plan.resourceName;
         const auditBaseMetadata: Record<string, unknown> = {
@@ -3544,8 +3631,10 @@ async function executeRemediationsAndConclude(
         };
 
         if (deps.isCancelled?.(incident.id) || deps.signal?.aborted) {
-          for (const opId of validated.slice(idx + 1).map((item) => item.plan.operationId)) {
-            deps.store.updateRemediationLedgerOutcome(opId, 'skipped');
+          for (const remaining of validated.slice(idx + 1)) {
+            remaining.remediation.status = 'skipped';
+            remaining.remediation.result = 'Cancelled before Kubernetes PATCH was dispatched.';
+            deps.store.updateRemediationLedgerOutcome(remaining.plan.operationId, 'skipped');
           }
           remediation.status = 'skipped';
           remediation.result = 'Cancelled before Kubernetes PATCH was dispatched.';
@@ -3572,17 +3661,6 @@ async function executeRemediationsAndConclude(
         }
 
         const preDispatchConfig = deps.store.getMonitoringConfig();
-        // Durable intent BEFORE sending any K8s PATCH!
-        remediation.status = 'executing';
-        incident.attemptCount += 1;
-        try {
-          persistIncident(incident, deps);
-        } catch (error) {
-          for (const opId of remainingOpIds) {
-            deps.store.updateRemediationLedgerOutcome(opId, 'skipped');
-          }
-          throw error;
-        }
 
         deps.recordAudit?.(
           'monitoring.remediation.intent',
@@ -4173,18 +4251,66 @@ export async function runPlaybookAgent(
       }
 
       case 'approval_required': {
+        const plan = planned[0]?.executionPlan;
+        const plannedReconciledKey =
+          plan?.clusterUid && plan.resourceUid
+            ? `k8s:${plan.clusterUid}:${plan.resourceKind.toLowerCase()}:${plan.resourceUid}`
+            : undefined;
+        const nowIso = deps.now().toISOString();
+
         for (const rem of incident.plannedRemediations) {
           rem.status = 'pending_approval';
         }
-        const expiresAt = planned[0]?.executionPlan?.expiresAt;
+        const prevStatus = incident.status;
+        const prevUpdatedAt = incident.updatedAt;
+        const prevApprovalExpiresAt = incident.approvalExpiresAt;
+        const prevReconciledBudgetKey = incident.reconciledBudgetKey;
+        const prevTimelineLength = incident.timeline.length;
+
+        const expiresAt = plan?.expiresAt;
         if (expiresAt) incident.approvalExpiresAt = expiresAt;
-        transitionIncident(incident, 'awaiting_approval', deps.now().toISOString());
-        appendTimeline(incident, deps.now().toISOString(), {
+        transitionIncident(incident, 'awaiting_approval', nowIso);
+        appendTimeline(incident, nowIso, {
           phase: 'approval',
           status: 'warning',
           title: 'Awaiting operator approval',
           detail: `Proposed ${planned.map((p) => `${p.title} (${p.target})`).join(', ')}. Review diagnostic evidence and approve or skip.`,
         });
+
+        if (plannedReconciledKey) {
+          incident.reconciledBudgetKey = plannedReconciledKey;
+          const claim = claimReconciledTargetAtomic(incident, plannedReconciledKey, deps);
+          if (claim.ok) {
+            incident.version = claim.incident.version;
+            incident.reconciledBudgetKey = claim.incident.reconciledBudgetKey;
+            return incident;
+          }
+
+          incident.status = prevStatus;
+          incident.updatedAt = prevUpdatedAt;
+          incident.approvalExpiresAt = prevApprovalExpiresAt;
+          incident.reconciledBudgetKey = prevReconciledBudgetKey;
+          incident.timeline.length = prevTimelineLength;
+
+          const conflictNow = deps.now().toISOString();
+          const skipNote = `Skipped because active incident ${claim.conflictingIncidentId} (status=${claim.conflictingStatus}) already claims target ${plannedReconciledKey}.`;
+          for (const rem of incident.plannedRemediations) {
+            rem.status = 'skipped';
+            rem.result = skipNote;
+          }
+          incident.restored = false;
+          incident.resolvedAt = undefined;
+          appendTimeline(incident, conflictNow, {
+            phase: 'decision',
+            status: 'warning',
+            title: 'Target already claimed by active incident',
+            detail: skipNote,
+          });
+          transitionIncident(incident, 'investigated', conflictNow);
+          persistIncident(incident, deps);
+          return incident;
+        }
+
         persistIncident(incident, deps);
         return incident;
       }
@@ -4193,7 +4319,6 @@ export async function runPlaybookAgent(
         for (const rem of incident.plannedRemediations) {
           rem.status = 'approved';
         }
-        persistIncident(incident, deps);
         break;
       }
 
@@ -4241,6 +4366,9 @@ export async function resumePlaybookAgent(
       if (authPolicyError) {
         throw new MonitoringForbiddenError(authPolicyError);
       }
+      const prevApprovedBy = incident.approvedBy;
+      const prevUpdatedAt = incident.updatedAt;
+      const prevTimelineLength = incident.timeline.length;
       for (const rem of incident.plannedRemediations) {
         if (rem.status === 'pending_approval') {
           rem.status = 'approved';
@@ -4255,23 +4383,18 @@ export async function resumePlaybookAgent(
           ? `${actorLabel} approved remediation: ${redactedNote}`
           : `${actorLabel} approved planned remediation.`,
       });
-      persistIncident(incident, deps);
       try {
         return await executeRemediationsAndConclude(incident, playbook, state, deps, k8sCache);
       } catch (error) {
         if (incident.status === 'awaiting_approval') {
-          let reverted = false;
           for (const rem of incident.plannedRemediations) {
             if (rem.status === 'approved') {
               rem.status = 'pending_approval';
-              reverted = true;
             }
           }
-          if (reverted || incident.approvedBy !== undefined) {
-            incident.approvedBy = undefined;
-            incident.updatedAt = deps.now().toISOString();
-            persistIncident(incident, deps);
-          }
+          incident.approvedBy = prevApprovedBy;
+          incident.updatedAt = prevUpdatedAt;
+          incident.timeline.length = prevTimelineLength;
         }
         throw error;
       }

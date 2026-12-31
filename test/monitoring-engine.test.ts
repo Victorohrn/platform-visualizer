@@ -4239,3 +4239,325 @@ test('Round 7 / Astra P1-6: approver skip and approval notes are redacted before
     db.close();
   }
 });
+
+test('Round 7 / Astra P1-1 & Fable P3: duplicate operation_id rejects replay (409) without second ledger row or suppressing audits, and startup reconciles interrupted awaiting_approval incidents', async () => {
+  enableRemediation();
+  currentSnapshot = {
+    entities: [{ id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } }],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+  const wlEntity = platform.topology().entities.find((e) => e.name === 'api')!;
+  const storedConn = store.get(connectorId)!;
+  const pb = BUILTIN_PLAYBOOKS[0]!;
+
+  // Part 1: Replay attempt against an awaiting_approval incident whose operation_id is already 'executed' in remediation_ledger -> HTTP 409!
+  const replayOpId = 'op-replay-already-executed';
+  const replayTargetKey = 'k8s:cluster-uid-test:deployment:dep-uid-api';
+  store.recordRemediationAttempt({
+    id: 'led-replay-orig',
+    timestamp: new Date(clockMs - 60_000).toISOString(),
+    canonicalTargetKey: replayTargetKey,
+    entityId: wlEntity.id,
+    incidentId: 'inc-replay-test',
+    operationId: replayOpId,
+    action: 'k8s_rollback_deployment',
+    outcome: 'executed',
+  });
+  store.appendAuditEvent({
+    id: 'aud-replay-orig',
+    timestamp: new Date(clockMs - 60_000).toISOString(),
+    actor: 'alice',
+    role: 'approver',
+    action: 'monitoring.remediation.outcome',
+    targetType: 'deployment',
+    targetId: 'prod/api',
+    outcome: 'succeeded',
+    detail: 'Original execution succeeded',
+    metadata: { operationId: replayOpId, incidentId: 'inc-replay-test', remediationStatus: 'executed' },
+  });
+  store.saveIncident({
+    id: 'inc-replay-test',
+    version: 1,
+    entityId: wlEntity.id,
+    canonicalTargetKey: `k8s:conn:${connectorId}:prod:Deployment:api`,
+    correlatedEntityIds: [],
+    entityName: 'api',
+    entityKind: 'workload',
+    group: 'prod',
+    connectorId,
+    connectorType: 'kubernetes',
+    playbookId: pb.id,
+    playbookName: pb.name,
+    mode: 'approval_required',
+    status: 'awaiting_approval',
+    severity: 'high',
+    triggerReason: 'Replay check',
+    attemptCount: 0,
+    openedAt: new Date(clockMs).toISOString(),
+    updatedAt: new Date(clockMs).toISOString(),
+    restored: false,
+    timeline: [],
+    plannedRemediations: [
+      {
+        stepId: 'rollback-deployment',
+        action: 'k8s_rollback_deployment',
+        title: 'Rollback deployment',
+        target: 'prod/api',
+        rationale: 'Bad rollout',
+        params: { targetRevision: 1 },
+        status: 'pending_approval',
+        executionPlan: {
+          operationId: replayOpId,
+          clusterName: storedConn.name,
+          clusterUid: 'cluster-uid-test',
+          connectorId,
+          namespace: 'prod',
+          resourceKind: 'Deployment',
+          resourceName: 'api',
+          resourceUid: 'dep-uid-api',
+          expectedGeneration: 2,
+          expectedResourceVersion: '100',
+          expectedReplicas: 2,
+          currentRevision: 2,
+          targetRevision: 1,
+          targetReplicaSet: 'api-rs1',
+          targetReplicaSetUid: 'rs-1',
+          targetTemplateHash: 'hash-rev-1',
+          restoredImages: ['api:v1'],
+          diffSummary: [],
+          capturedAt: new Date(clockMs).toISOString(),
+          expiresAt: new Date(clockMs + 60 * 60_000).toISOString(),
+          playbookId: pb.id,
+          connectorConfigHash: computeConnectorConfigHash(storedConn),
+          playbookFingerprint: computePlaybookFingerprint(pb),
+        },
+      },
+    ],
+  });
+
+  currentInspection = makeWorkloadInspection({ clusterUid: 'cluster-uid-test' });
+  const replayRes = await api('incidents/inc-replay-test/approve', 'POST', { decision: 'approve' });
+  assert.equal(replayRes.status, 409, 'duplicate operation_id replay must return HTTP 409');
+  assert.ok(!k8sCalls.some((c) => c.startsWith('rollbackDeployment')), 'replay must dispatch ZERO PATCHes');
+  assert.equal(store.listRemediationAttempts(replayTargetKey, 10).length, 1, 'replay must NOT create a second ledger row');
+  const origAudits = store
+    .listAuditEvents(50)
+    .filter((e) => e.action === 'monitoring.remediation.outcome' && e.metadata?.operationId === replayOpId);
+  assert.equal(origAudits.length, 1, 'existing outcome audit must remain intact');
+  assert.equal(origAudits[0]!.id, 'aud-replay-orig');
+  assert.equal(store.getIncident('inc-replay-test')!.status, 'awaiting_approval');
+  assert.equal(store.getIncident('inc-replay-test')!.plannedRemediations[0]!.status, 'pending_approval');
+
+  // Part 2: reconcileInterruptedIncidents on startup handles interrupted awaiting_approval incidents!
+  const makeApprovalInc = (
+    id: string,
+    opId: string,
+    remStatus: 'pending_approval' | 'approved' | 'executing',
+    approvedBy?: string,
+  ): Incident => ({
+    id,
+    version: 1,
+    entityId: wlEntity.id,
+    canonicalTargetKey: `k8s:conn:${connectorId}:prod:Deployment:${id}`,
+    correlatedEntityIds: [],
+    entityName: id,
+    entityKind: 'workload',
+    group: 'prod',
+    connectorId,
+    connectorType: 'kubernetes',
+    playbookId: pb.id,
+    playbookName: pb.name,
+    mode: 'approval_required',
+    status: 'awaiting_approval',
+    severity: 'high',
+    triggerReason: 'Restart recovery',
+    ...(approvedBy ? { approvedBy } : {}),
+    attemptCount: 0,
+    openedAt: new Date(clockMs).toISOString(),
+    updatedAt: new Date(clockMs).toISOString(),
+    restored: false,
+    timeline: [],
+    plannedRemediations: [
+      {
+        stepId: 'rollback-deployment',
+        action: 'k8s_rollback_deployment',
+        title: 'Rollback deployment',
+        target: `prod/${id}`,
+        rationale: 'Bad rollout',
+        status: remStatus,
+        executionPlan: {
+          operationId: opId,
+          clusterName: storedConn.name,
+          clusterUid: 'cluster-uid-test',
+          connectorId,
+          namespace: 'prod',
+          resourceKind: 'Deployment',
+          resourceName: id,
+          resourceUid: `uid-${id}`,
+          expectedResourceVersion: '100',
+          restoredImages: ['api:v1'],
+          diffSummary: [],
+          capturedAt: new Date(clockMs).toISOString(),
+          expiresAt: new Date(clockMs + 60 * 60_000).toISOString(),
+          playbookId: pb.id,
+          connectorConfigHash: computeConnectorConfigHash(storedConn),
+          playbookFingerprint: computePlaybookFingerprint(pb),
+        },
+      },
+    ],
+  });
+
+  // 2a. awaiting_approval whose operationId is 'executing' in remediation_ledger -> reconciled to remediated_unverified + uncertain + chained audit
+  store.recordRemediationAttempt({
+    id: 'led-interrupted-exec',
+    timestamp: new Date(clockMs).toISOString(),
+    canonicalTargetKey: 'k8s:cluster-uid-test:deployment:uid-exec',
+    entityId: wlEntity.id,
+    incidentId: 'inc-await-ledger-exec',
+    operationId: 'op-await-ledger-exec',
+    action: 'k8s_rollback_deployment',
+    outcome: 'executing',
+  });
+  store.saveIncident(makeApprovalInc('inc-await-ledger-exec', 'op-await-ledger-exec', 'approved', 'alice'));
+
+  // 2b. awaiting_approval whose operationId is already 'uncertain' in remediation_ledger -> reconciled to remediated_unverified
+  store.recordRemediationAttempt({
+    id: 'led-interrupted-unc',
+    timestamp: new Date(clockMs).toISOString(),
+    canonicalTargetKey: 'k8s:cluster-uid-test:deployment:uid-unc',
+    entityId: wlEntity.id,
+    incidentId: 'inc-await-ledger-unc',
+    operationId: 'op-await-ledger-unc',
+    action: 'k8s_rollback_deployment',
+    outcome: 'uncertain',
+  });
+  store.saveIncident(makeApprovalInc('inc-await-ledger-unc', 'op-await-ledger-unc', 'pending_approval'));
+
+  // 2c. awaiting_approval with orphan 'approved' remediation and NO ledger row -> reverted to pending_approval and approvedBy cleared!
+  store.saveIncident(makeApprovalInc('inc-await-orphan-approved', 'op-await-orphan-approved', 'approved', 'bob'));
+
+  // Restart platform -> triggers reconcileInterruptedIncidents()
+  platform.start();
+
+  // inc-replay-test had ledger outcome 'executed' -> reconciled to remediated_unverified preserving 'executed'!
+  const reconciledExec = store.getIncident('inc-replay-test')!;
+  assert.equal(reconciledExec.status, 'remediated_unverified');
+  assert.equal(reconciledExec.plannedRemediations[0]!.status, 'executed');
+
+  // 2a: executing -> remediated_unverified + uncertain + ledger uncertain + chained audit
+  const recA = store.getIncident('inc-await-ledger-exec')!;
+  assert.equal(recA.status, 'remediated_unverified');
+  assert.equal(recA.plannedRemediations[0]!.status, 'uncertain');
+  assert.equal(store.getRemediationLedgerOutcome('op-await-ledger-exec'), 'uncertain');
+  const recAAudits = store
+    .listAuditEvents(50)
+    .filter((e) => e.action === 'monitoring.remediation.outcome' && e.metadata?.operationId === 'op-await-ledger-exec');
+  assert.equal(recAAudits.length, 1);
+
+  // 2b: uncertain -> remediated_unverified + uncertain
+  const recB = store.getIncident('inc-await-ledger-unc')!;
+  assert.equal(recB.status, 'remediated_unverified');
+  assert.equal(recB.plannedRemediations[0]!.status, 'uncertain');
+
+  // 2c: orphan approved with no ledger entry -> reverted to pending_approval, stays awaiting_approval
+  const recC = store.getIncident('inc-await-orphan-approved')!;
+  assert.equal(recC.status, 'awaiting_approval');
+  assert.equal(recC.plannedRemediations[0]!.status, 'pending_approval');
+  assert.equal(recC.approvedBy, undefined);
+  assert.equal(store.verifyAuditLogChain().valid, true);
+});
+
+test('Round 7 / Astra P1-3: scan() requires fresh observation AND live verifyWorkloadHealth before discarding pending awaiting_approval Deployment rollback', async () => {
+  enableRemediation({ autoResolveOnRecovery: true });
+  // Cached topology already reports status='up' (e.g. 1 of 2 pods ready) BEFORE manual troubleshooting opens!
+  currentSnapshot = {
+    entities: [
+      {
+        id: 'workload:api',
+        kind: 'workload',
+        name: 'api',
+        group: 'prod',
+        status: 'up',
+        attributes: { Type: 'Deployment', 'Pods ready': '1 of 2' },
+      },
+    ],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+  const wlEntity = platform.topology().entities.find((e) => e.name === 'api')!;
+
+  // Set incident clock AFTER the cached connector snapshot's lastSuccessAt so the cached snapshot is stale relative to the incident!
+  const cachedSuccessMs = Date.parse(store.get(connectorId)!.lastSuccessAt!);
+  clockMs = cachedSuccessMs + 60_000;
+
+  let liveVerifyHealthy = false;
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async verifyWorkloadHealth(ns, name, kind) {
+      k8sCalls.push(`verifyWorkloadHealth:${ns}/${name}:${kind}`);
+      return {
+        healthy: liveVerifyHealthy,
+        timedOut: !liveVerifyHealthy,
+        readyReplicas: liveVerifyHealthy ? 2 : 1,
+        updatedReplicas: liveVerifyHealthy ? 2 : 1,
+        desiredReplicas: 2,
+        failingReasons: liveVerifyHealthy ? [] : ['ImagePullBackOff'],
+        summary: liveVerifyHealthy
+          ? 'Deployment prod/api is fully healthy (2/2 ready, rollout complete)'
+          : 'Deployment prod/api partial rollout: 1/2 pods ready, 1 unavailable',
+      };
+    },
+  };
+
+  currentInspection = makeWorkloadInspection({
+    clusterUid: 'cluster-uid-test',
+    desiredReplicas: 2,
+    readyReplicas: 1,
+    availableReplicas: 1,
+    unavailableReplicas: 1,
+    rolloutAt: new Date(clockMs - 5 * 60_000).toISOString(),
+  });
+
+  // Manual investigation opens an awaiting_approval Deployment rollback while cached topology is 'up' (stale timestamp <= updatedAt/evidenceCapturedAt)
+  const paused = await platform.triggerTroubleshooting({
+    entityId: wlEntity.id,
+    playbookId: 'builtin-k8s-workload-recovery',
+    mode: 'approval_required',
+  });
+  assert.equal(paused.status, 'awaiting_approval');
+  assert.equal(paused.plannedRemediations[0]!.action, 'k8s_rollback_deployment');
+  assert.equal(paused.plannedRemediations[0]!.status, 'pending_approval');
+
+  // 1. Next scan() with STALE cached snapshot (lastSuccessAt <= updatedAt/evidenceCapturedAt) MUST NOT discard pending rollback!
+  const staleScan = await platform.scanMonitoring();
+  assert.equal(staleScan.incidentsResolved, 0, 'stale cached snapshot must NOT discard pending rollback');
+  assert.equal(store.getIncident(paused.id)!.status, 'awaiting_approval');
+  assert.equal(store.getIncident(paused.id)!.plannedRemediations[0]!.status, 'pending_approval');
+  assert.ok(!k8sCalls.includes('verifyWorkloadHealth:prod/api:Deployment'), 'stale snapshot must skip recovery verification');
+
+  // 2. Now simulate a NEWER connector observation (lastSuccessAt > Math.max(updatedAt, evidenceCapturedAt)) while topology still reports 'up' (1 of 2 ready)
+  // and live verifyWorkloadHealth sees partial rollout (healthy: false) -> MUST NOT discard pending rollback!
+  const freshSyncIso = new Date(clockMs + 120_000).toISOString();
+  const db = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    db.prepare('UPDATE connectors SET last_success_at = ? WHERE id = ?').run(freshSyncIso, connectorId);
+  } finally {
+    db.close();
+  }
+  const partialScan = await platform.scanMonitoring();
+  assert.equal(partialScan.incidentsResolved, 0, 'partial rollout (verifyWorkloadHealth healthy=false) must NOT discard pending rollback');
+  assert.equal(store.getIncident(paused.id)!.status, 'awaiting_approval');
+  assert.equal(store.getIncident(paused.id)!.plannedRemediations[0]!.status, 'pending_approval');
+  assert.ok(k8sCalls.includes('verifyWorkloadHealth:prod/api:Deployment'), 'fresh observation must run live verifyWorkloadHealth');
+
+  // 3. Once live verifyWorkloadHealth confirms full rollout health (healthy: true) -> scan() resolves the pending approval!
+  liveVerifyHealthy = true;
+  const healthyScan = await platform.scanMonitoring();
+  assert.equal(healthyScan.incidentsResolved, 1, 'healthy live verifyWorkloadHealth must resolve pending rollback');
+  const resolved = store.getIncident(paused.id)!;
+  assert.equal(resolved.status, 'resolved');
+  assert.equal(resolved.restored, true);
+  assert.equal(resolved.plannedRemediations[0]!.status, 'skipped');
+});

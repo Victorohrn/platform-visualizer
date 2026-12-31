@@ -55,12 +55,36 @@ export interface ReserveRemediationBudgetOptions {
 export type ReserveRemediationBudgetResult =
   | { ok: true }
   | { ok: false; reason: 'entity_limit' | 'global_limit'; count: number; limit: number }
+  | { ok: false; reason: 'duplicate_operation_id'; operationId: string; existingOutcome: string }
   | {
       ok: false;
       reason: 'active_incident_conflict';
       conflictingIncidentId: string;
       conflictingStatus: string;
     };
+
+export interface BeginRemediationExecutionParams {
+  incident: Incident;
+  expectedVersion: number;
+  reconciledBudgetKey: string;
+  ledgerEntries: readonly RemediationLedgerEntry[];
+  budgetOptions: ReserveRemediationBudgetOptions;
+}
+
+export type BeginRemediationExecutionResult =
+  | { ok: true; incident: Incident }
+  | {
+      ok: false;
+      reason: 'active_incident_conflict';
+      conflictingIncidentId: string;
+      conflictingStatus: string;
+    }
+  | { ok: false; reason: 'duplicate_operation_id'; operationId: string; existingOutcome: string }
+  | { ok: false; reason: 'entity_limit' | 'global_limit'; count: number; limit: number };
+
+export type ClaimReconciledTargetResult =
+  | { ok: true; incident: Incident }
+  | { ok: false; conflictingIncidentId: string; conflictingStatus: string };
 
 export interface CommitRemediationOutcomeItem {
   operationId: string;
@@ -91,7 +115,7 @@ const MAX_AUDIT_LOG_ROWS = 10_000;
 const MAX_AUDIT_DENIAL_ROWS = 2_000;
 const DEFAULT_DENIAL_COALESCE_WINDOW_MS = 60_000;
 const MAX_REMEDIATION_LEDGER_ROWS = 5_000;
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 
 export interface StoreOptions {
   auditStdout?: (line: string) => void;
@@ -296,10 +320,15 @@ export class Store {
       this.db.exec('ALTER TABLE audit_log ADD COLUMN entry_hash TEXT;');
     }
     this.db.exec(
-      `CREATE INDEX IF NOT EXISTS idx_incidents_target_status ON incidents (canonical_target_key, status);
+      `DELETE FROM remediation_ledger
+       WHERE seq NOT IN (
+         SELECT MAX(seq) FROM remediation_ledger GROUP BY operation_id
+       );
+       DROP INDEX IF EXISTS idx_remediation_ledger_op;
+       CREATE UNIQUE INDEX IF NOT EXISTS idx_remediation_ledger_operation_id ON remediation_ledger (operation_id);
+       CREATE INDEX IF NOT EXISTS idx_incidents_target_status ON incidents (canonical_target_key, status);
        CREATE INDEX IF NOT EXISTS idx_incidents_reconciled_budget_status ON incidents (reconciled_budget_key, status);
        CREATE INDEX IF NOT EXISTS idx_incidents_prune ON incidents (status, has_protected_remediation, updated_at DESC);
-       CREATE INDEX IF NOT EXISTS idx_remediation_ledger_op ON remediation_ledger (operation_id);
        CREATE INDEX IF NOT EXISTS idx_audit_log_outcome_ts ON audit_log (outcome, timestamp DESC, seq DESC);
        CREATE INDEX IF NOT EXISTS idx_audit_denials_actor_action_ts ON audit_denials (actor, action, timestamp DESC);
        CREATE INDEX IF NOT EXISTS idx_audit_denials_timestamp ON audit_denials (timestamp DESC, seq DESC);
@@ -1144,6 +1173,19 @@ export class Store {
         }
       }
 
+      const dupRow = this.db
+        .prepare('SELECT outcome FROM remediation_ledger WHERE operation_id = ? LIMIT 1')
+        .get(validated.operationId) as Row | undefined;
+      if (dupRow) {
+        this.db.exec('ROLLBACK');
+        return {
+          ok: false,
+          reason: 'duplicate_operation_id',
+          operationId: validated.operationId,
+          existingOutcome: String(dupRow.outcome),
+        };
+      }
+
       const entityRow = this.db
         .prepare(
           "SELECT COUNT(*) AS count FROM remediation_ledger WHERE timestamp >= ? AND canonical_target_key = ? AND outcome IN ('executing', 'executed', 'failed', 'uncertain')",
@@ -1216,6 +1258,235 @@ export class Store {
 
       this.db.exec('COMMIT');
       return { ok: true };
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Already rolled back.
+      }
+      throw error;
+    }
+  }
+
+  claimReconciledTargetOnIncident(
+    incident: Incident,
+    expectedVersion: number,
+    reconciledBudgetKey: string,
+  ): ClaimReconciledTargetResult {
+    const parsedIncident = incidentSchema.parse(incident);
+    const nextVersion = expectedVersion + 1;
+    const updatedIncident: Incident = {
+      ...parsedIncident,
+      reconciledBudgetKey,
+      version: nextVersion,
+    };
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const conflictRow = this.db
+        .prepare(
+          "SELECT id, status FROM incidents WHERE id != ? AND status IN ('open', 'investigating', 'awaiting_approval', 'remediating', 'verifying', 'remediated_unverified', 'investigated') AND (reconciled_budget_key = ? OR canonical_target_key = ?) LIMIT 1",
+        )
+        .get(updatedIncident.id, reconciledBudgetKey, reconciledBudgetKey) as Row | undefined;
+      if (conflictRow) {
+        this.db.exec('ROLLBACK');
+        return {
+          ok: false,
+          conflictingIncidentId: String(conflictRow.id),
+          conflictingStatus: String(conflictRow.status),
+        };
+      }
+
+      const result = this.db
+        .prepare(
+          'UPDATE incidents SET entity_id = ?, canonical_target_key = ?, reconciled_budget_key = ?, status = ?, opened_at = ?, updated_at = ?, version = ?, has_protected_remediation = ?, incident = ? WHERE id = ? AND version = ?',
+        )
+        .run(
+          updatedIncident.entityId,
+          updatedIncident.canonicalTargetKey ?? null,
+          updatedIncident.reconciledBudgetKey ?? null,
+          updatedIncident.status,
+          updatedIncident.openedAt,
+          updatedIncident.updatedAt,
+          nextVersion,
+          hasProtectedRemediation(updatedIncident),
+          JSON.stringify(updatedIncident),
+          updatedIncident.id,
+          expectedVersion,
+        );
+      if (Number(result.changes) === 0) {
+        throw new IncidentConflictError(
+          `Incident ${updatedIncident.id} was modified concurrently (expected version ${expectedVersion}).`,
+        );
+      }
+
+      this.pruneTerminalIncidents();
+      this.db.exec('COMMIT');
+      return { ok: true, incident: updatedIncident };
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Already rolled back.
+      }
+      throw error;
+    }
+  }
+
+  beginRemediationExecution(params: BeginRemediationExecutionParams): BeginRemediationExecutionResult {
+    const parsedIncident = incidentSchema.parse(params.incident);
+    const validatedEntries = params.ledgerEntries.map((entry) => remediationLedgerEntrySchema.parse(entry));
+    const maxRows = params.budgetOptions.maxRows ?? MAX_REMEDIATION_LEDGER_ROWS;
+    const nextVersion = params.expectedVersion + 1;
+    const updatedIncident: Incident = {
+      ...parsedIncident,
+      reconciledBudgetKey: params.reconciledBudgetKey,
+      version: nextVersion,
+    };
+
+    const claimKeys = new Set<string>([
+      params.reconciledBudgetKey,
+      ...validatedEntries.map((entry) => entry.canonicalTargetKey),
+    ]);
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const checkConflict = this.db.prepare(
+        "SELECT id, status FROM incidents WHERE id != ? AND status IN ('open', 'investigating', 'awaiting_approval', 'remediating', 'verifying', 'remediated_unverified', 'investigated') AND (reconciled_budget_key = ? OR canonical_target_key = ?) LIMIT 1",
+      );
+      for (const claimKey of claimKeys) {
+        const conflictRow = checkConflict.get(updatedIncident.id, claimKey, claimKey) as Row | undefined;
+        if (conflictRow) {
+          this.db.exec('ROLLBACK');
+          return {
+            ok: false,
+            reason: 'active_incident_conflict',
+            conflictingIncidentId: String(conflictRow.id),
+            conflictingStatus: String(conflictRow.status),
+          };
+        }
+      }
+
+      const checkDupOp = this.db.prepare(
+        'SELECT outcome FROM remediation_ledger WHERE operation_id = ? LIMIT 1',
+      );
+      const seenOperationIds = new Set<string>();
+      for (const entry of validatedEntries) {
+        const dupRow = checkDupOp.get(entry.operationId) as Row | undefined;
+        if (dupRow) {
+          this.db.exec('ROLLBACK');
+          return {
+            ok: false,
+            reason: 'duplicate_operation_id',
+            operationId: entry.operationId,
+            existingOutcome: String(dupRow.outcome),
+          };
+        }
+        if (seenOperationIds.has(entry.operationId)) {
+          this.db.exec('ROLLBACK');
+          return {
+            ok: false,
+            reason: 'duplicate_operation_id',
+            operationId: entry.operationId,
+            existingOutcome: entry.outcome,
+          };
+        }
+        seenOperationIds.add(entry.operationId);
+      }
+
+      const requestedByTarget = new Map<string, number>();
+      for (const entry of validatedEntries) {
+        requestedByTarget.set(
+          entry.canonicalTargetKey,
+          (requestedByTarget.get(entry.canonicalTargetKey) ?? 0) + 1,
+        );
+      }
+      const checkEntityCount = this.db.prepare(
+        "SELECT COUNT(*) AS count FROM remediation_ledger WHERE timestamp >= ? AND canonical_target_key = ? AND outcome IN ('executing', 'executed', 'failed', 'uncertain')",
+      );
+      for (const [targetKey, requestedCount] of requestedByTarget) {
+        const entityRow = checkEntityCount.get(params.budgetOptions.sinceIso, targetKey) as Row | undefined;
+        const entityCount = Number(entityRow?.count ?? 0);
+        if (entityCount + requestedCount > params.budgetOptions.maxAttemptsPerEntity) {
+          this.db.exec('ROLLBACK');
+          return {
+            ok: false,
+            reason: 'entity_limit',
+            count: entityCount,
+            limit: params.budgetOptions.maxAttemptsPerEntity,
+          };
+        }
+      }
+
+      const globalRow = this.db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM remediation_ledger WHERE timestamp >= ? AND outcome IN ('executing', 'executed', 'failed', 'uncertain')",
+        )
+        .get(params.budgetOptions.sinceIso) as Row | undefined;
+      const globalCount = Number(globalRow?.count ?? 0);
+      if (globalCount + validatedEntries.length > params.budgetOptions.maxMutationsPerHour) {
+        this.db.exec('ROLLBACK');
+        return {
+          ok: false,
+          reason: 'global_limit',
+          count: globalCount,
+          limit: params.budgetOptions.maxMutationsPerHour,
+        };
+      }
+
+      const insertLedger = this.db.prepare(
+        'INSERT INTO remediation_ledger (id, timestamp, canonical_target_key, entity_id, incident_id, operation_id, action, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      );
+      for (const entry of validatedEntries) {
+        insertLedger.run(
+          entry.id,
+          entry.timestamp,
+          entry.canonicalTargetKey,
+          entry.entityId,
+          entry.incidentId,
+          entry.operationId,
+          entry.action,
+          entry.outcome,
+        );
+      }
+
+      if (maxRows >= 0) {
+        const countRow = this.db.prepare('SELECT COUNT(*) AS count FROM remediation_ledger').get() as Row | undefined;
+        if (Number(countRow?.count ?? 0) > maxRows) {
+          this.db
+            .prepare(
+              'DELETE FROM remediation_ledger WHERE seq IN (SELECT seq FROM remediation_ledger ORDER BY seq DESC LIMIT -1 OFFSET ?)',
+            )
+            .run(maxRows);
+        }
+      }
+
+      const result = this.db
+        .prepare(
+          'UPDATE incidents SET entity_id = ?, canonical_target_key = ?, reconciled_budget_key = ?, status = ?, opened_at = ?, updated_at = ?, version = ?, has_protected_remediation = ?, incident = ? WHERE id = ? AND version = ?',
+        )
+        .run(
+          updatedIncident.entityId,
+          updatedIncident.canonicalTargetKey ?? null,
+          updatedIncident.reconciledBudgetKey ?? null,
+          updatedIncident.status,
+          updatedIncident.openedAt,
+          updatedIncident.updatedAt,
+          nextVersion,
+          hasProtectedRemediation(updatedIncident),
+          JSON.stringify(updatedIncident),
+          updatedIncident.id,
+          params.expectedVersion,
+        );
+      if (Number(result.changes) === 0) {
+        throw new IncidentConflictError(
+          `Incident ${updatedIncident.id} was modified concurrently (expected version ${params.expectedVersion}).`,
+        );
+      }
+
+      this.pruneTerminalIncidents();
+      this.db.exec('COMMIT');
+      return { ok: true, incident: updatedIncident };
     } catch (error) {
       try {
         this.db.exec('ROLLBACK');

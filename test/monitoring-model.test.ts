@@ -698,7 +698,7 @@ test('Store enforces optimistic concurrency, quarantines corrupt rows, commits a
   const rawDb = new DatabaseSync(join(directory, 'platform-visualizer.db'));
   try {
     const versionRow = rawDb.prepare('PRAGMA user_version').get() as { user_version: number };
-    assert.equal(versionRow.user_version, 5);
+    assert.equal(versionRow.user_version, 6);
     rawDb
       .prepare(
         "INSERT INTO incidents (id, entity_id, status, opened_at, updated_at, version, incident) VALUES ('inc-corrupt-json', 'e1', 'open', '2026-01-01T10:00:00Z', '2026-01-01T10:03:00Z', 1, '{not-json')",
@@ -1606,4 +1606,226 @@ test('Round 6 / Astra P0-1 & P1-4: atomic UID claim in reserveRemediationBudget,
     .filter((e) => e.action === 'monitoring.remediation.outcome' && e.metadata?.operationId === 'op-rollback-c');
   assert.equal(orphanAudits.length, 1);
   assert.equal(store.verifyAuditLogChain().valid, true);
+});
+
+test('Round 7 / Astra P1-1, P1-2 & Fable P3: atomic beginRemediationExecution with rollback, unique operation_id & legacy migration dedupe, and atomic claimReconciledTargetOnIncident', () => {
+  // 1. claimReconciledTargetOnIncident atomically claims live UID and blocks second active incident
+  const claimKey = 'k8s:uid-r7:deployment:dep-r7';
+  const incA = makeIncident({
+    id: 'inc-r7-a',
+    entityId: 'connA:dep-r7',
+    canonicalTargetKey: 'k8s:api:https://alias-a:prod:Deployment:api',
+    status: 'investigating',
+    version: 1,
+  });
+  const incB = makeIncident({
+    id: 'inc-r7-b',
+    entityId: 'connB:dep-r7',
+    canonicalTargetKey: 'k8s:api:https://alias-b:prod:Deployment:api',
+    status: 'investigating',
+    version: 1,
+  });
+  store.createIncident(incA);
+  store.createIncident(incB);
+
+  const claimOk = store.claimReconciledTargetOnIncident(
+    { ...incA, status: 'awaiting_approval', updatedAt: '2026-12-30T19:01:00.000Z' },
+    1,
+    claimKey,
+  );
+  assert.equal(claimOk.ok, true);
+  if (claimOk.ok) {
+    assert.equal(claimOk.incident.version, 2);
+    assert.equal(claimOk.incident.status, 'awaiting_approval');
+    assert.equal(claimOk.incident.reconciledBudgetKey, claimKey);
+  }
+
+  const claimConflict = store.claimReconciledTargetOnIncident(
+    { ...incB, status: 'awaiting_approval', updatedAt: '2026-12-30T19:01:05.000Z' },
+    1,
+    claimKey,
+  );
+  assert.deepEqual(claimConflict, {
+    ok: false,
+    conflictingIncidentId: 'inc-r7-a',
+    conflictingStatus: 'awaiting_approval',
+  });
+  assert.equal(store.getIncident('inc-r7-b')?.status, 'investigating');
+  assert.equal(store.getIncident('inc-r7-b')?.reconciledBudgetKey, undefined);
+
+  // 2. beginRemediationExecution rolls back ALL (ledger + incident + reconciledBudgetKey) on stale expectedVersion
+  const staleExecInc: Incident = {
+    ...store.getIncident('inc-r7-a')!,
+    status: 'remediating',
+    attemptCount: 1,
+    updatedAt: '2026-12-30T19:02:00.000Z',
+  };
+  assert.throws(
+    () =>
+      store.beginRemediationExecution({
+        incident: staleExecInc,
+        expectedVersion: 1, // stale (DB has version 2)
+        reconciledBudgetKey: claimKey,
+        ledgerEntries: [
+          {
+            id: 'led-r7-stale',
+            timestamp: '2026-12-30T19:02:00.000Z',
+            canonicalTargetKey: claimKey,
+            entityId: incA.entityId,
+            incidentId: incA.id,
+            operationId: 'op-r7-stale',
+            action: 'k8s_rollback_deployment',
+            outcome: 'executing',
+          },
+        ],
+        budgetOptions: {
+          sinceIso: '2026-12-30T18:00:00.000Z',
+          maxAttemptsPerEntity: 5,
+          maxMutationsPerHour: 20,
+        },
+      }),
+    IncidentConflictError,
+  );
+  assert.equal(store.getIncident('inc-r7-a')?.status, 'awaiting_approval', 'stale beginRemediationExecution must roll back incident status');
+  assert.equal(store.getIncident('inc-r7-a')?.attemptCount, 0, 'stale beginRemediationExecution must roll back attemptCount');
+  assert.equal(store.getRemediationLedgerOutcome('op-r7-stale'), undefined, 'stale beginRemediationExecution must roll back ledger insert');
+
+  // 3. beginRemediationExecution commits ledger + remediating + executing + reconciledBudgetKey atomically
+  const beginOk = store.beginRemediationExecution({
+    incident: {
+      ...store.getIncident('inc-r7-a')!,
+      status: 'remediating',
+      attemptCount: 1,
+      updatedAt: '2026-12-30T19:02:10.000Z',
+      plannedRemediations: [
+        {
+          stepId: 's1',
+          action: 'k8s_rollback_deployment',
+          title: 'Rollback',
+          target: 'prod/api',
+          rationale: 'Bad rollout',
+          status: 'executing',
+        },
+      ],
+    },
+    expectedVersion: 2,
+    reconciledBudgetKey: claimKey,
+    ledgerEntries: [
+      {
+        id: 'led-r7-ok',
+        timestamp: '2026-12-30T19:02:10.000Z',
+        canonicalTargetKey: claimKey,
+        entityId: incA.entityId,
+        incidentId: incA.id,
+        operationId: 'op-r7-unique',
+        action: 'k8s_rollback_deployment',
+        outcome: 'executing',
+      },
+    ],
+    budgetOptions: {
+      sinceIso: '2026-12-30T18:00:00.000Z',
+      maxAttemptsPerEntity: 5,
+      maxMutationsPerHour: 20,
+    },
+  });
+  assert.equal(beginOk.ok, true);
+  if (beginOk.ok) {
+    assert.equal(beginOk.incident.version, 3);
+    assert.equal(beginOk.incident.status, 'remediating');
+    assert.equal(beginOk.incident.attemptCount, 1);
+    assert.equal(beginOk.incident.plannedRemediations[0]?.status, 'executing');
+  }
+  assert.equal(store.getRemediationLedgerOutcome('op-r7-unique'), 'executing');
+
+  // 4. Duplicate operation_id is cleanly rejected in both beginRemediationExecution and reserveRemediationBudget
+  const dupBegin = store.beginRemediationExecution({
+    incident: { ...store.getIncident('inc-r7-a')!, status: 'remediating' },
+    expectedVersion: 3,
+    reconciledBudgetKey: claimKey,
+    ledgerEntries: [
+      {
+        id: 'led-r7-dup',
+        timestamp: '2026-12-30T19:02:20.000Z',
+        canonicalTargetKey: claimKey,
+        entityId: incA.entityId,
+        incidentId: incA.id,
+        operationId: 'op-r7-unique',
+        action: 'k8s_rollback_deployment',
+        outcome: 'executing',
+      },
+    ],
+    budgetOptions: {
+      sinceIso: '2026-12-30T18:00:00.000Z',
+      maxAttemptsPerEntity: 5,
+      maxMutationsPerHour: 20,
+    },
+  });
+  assert.deepEqual(dupBegin, {
+    ok: false,
+    reason: 'duplicate_operation_id',
+    operationId: 'op-r7-unique',
+    existingOutcome: 'executing',
+  });
+  assert.equal(store.listRemediationAttempts(claimKey, 10).length, 1, 'duplicate operation_id must not create a second ledger row');
+
+  const dupReserve = store.reserveRemediationBudget(
+    {
+      id: 'led-r7-dup-2',
+      timestamp: '2026-12-30T19:02:25.000Z',
+      canonicalTargetKey: claimKey,
+      entityId: incA.entityId,
+      incidentId: incA.id,
+      operationId: 'op-r7-unique',
+      action: 'k8s_rollback_deployment',
+      outcome: 'executing',
+    },
+    {
+      sinceIso: '2026-12-30T18:00:00.000Z',
+      maxAttemptsPerEntity: 5,
+      maxMutationsPerHour: 20,
+    },
+  );
+  assert.deepEqual(dupReserve, {
+    ok: false,
+    reason: 'duplicate_operation_id',
+    operationId: 'op-r7-unique',
+    existingOutcome: 'executing',
+  });
+
+  // 5. Legacy DB migration deduplicates older duplicate operation_id rows keeping highest seq and enforces unique index
+  const legacyDir = mkdtempSync(join(tmpdir(), 'pv-mon-legacy-v6-'));
+  try {
+    const legacyDb = new DatabaseSync(join(legacyDir, 'platform-visualizer.db'));
+    legacyDb.exec(`
+      CREATE TABLE remediation_ledger (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        timestamp TEXT NOT NULL,
+        canonical_target_key TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        incident_id TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        outcome TEXT NOT NULL
+      ) STRICT;
+      INSERT INTO remediation_ledger (id, timestamp, canonical_target_key, entity_id, incident_id, operation_id, action, outcome)
+      VALUES
+        ('l1', '2026-12-30T18:00:00Z', 'k8s:u:deployment:d', 'e1', 'i1', 'op-legacy-dup', 'k8s_rollback_deployment', 'executing'),
+        ('l2', '2026-12-30T18:01:00Z', 'k8s:u:deployment:d', 'e1', 'i1', 'op-legacy-dup', 'k8s_rollback_deployment', 'executed');
+      PRAGMA user_version = 5;
+    `);
+    legacyDb.close();
+
+    const migrated = new Store(legacyDir);
+    try {
+      const rows = migrated.listRemediationAttempts('k8s:u:deployment:d', 10);
+      assert.equal(rows.length, 1, 'migration must deduplicate legacy operation_id rows');
+      assert.equal(rows[0]!.id, 'l2', 'migration must keep highest seq row');
+      assert.equal(rows[0]!.outcome, 'executed');
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    rmSync(legacyDir, { recursive: true, force: true });
+  }
 });

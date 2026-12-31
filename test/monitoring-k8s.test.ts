@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
 import { kubernetes } from '../src/server/connectors/kubernetes.ts';
 import type { ConnectorDefinition, Snapshot } from '../src/server/connectors/contract.ts';
+import { computeConnectorConfigHash } from '../src/server/monitoring/agent.ts';
 import {
   KubernetesClientError,
   KubernetesConflictError,
@@ -3685,16 +3686,45 @@ test('Round 6 / Astra P0-1: cross-alias active remediated_unverified incident at
   state.pods = freshBad.pods;
   state.rolloutMode = 'immediate_healthy';
 
-  // 2. Connector B (different URL alias to same cluster UID uid-1) opens approval and tries to mutate dep-1 -> blocked with 409 active_incident_conflict and ZERO second PATCH!
-  const pausedB = await platform.triggerTroubleshooting({ entityId: entB.id, mode: 'approval_required' });
-  assert.equal(pausedB.status, 'awaiting_approval');
+  // 2. Connector B (different URL alias to same cluster UID uid-1) tries to open approval against dep-1 -> blocked at planning time (investigated + skipped, ZERO second PATCH!)
+  const blockedB = await platform.triggerTroubleshooting({ entityId: entB.id, mode: 'approval_required' });
+  assert.equal(blockedB.status, 'investigated', 'planning-time UID claim conflict must prevent awaiting_approval');
+  assert.equal(blockedB.plannedRemediations[0]!.status, 'skipped');
+  assert.match(blockedB.plannedRemediations[0]!.result ?? '', new RegExp(incA.id));
+  assert.equal(state.patches.length, 1, 'second alias connector must NOT send a second PATCH while active incident claims UID');
 
+  // 3. Defense-in-depth: even a pre-existing unclaimed awaiting_approval incident on Connector B is blocked at dispatch time (409 active_incident_conflict, ZERO second PATCH, ZERO extra ledger row)
+  await platform.resolveIncident(blockedB.id);
+  const legacyUnclaimed = store.createIncident({
+    ...pausedA,
+    id: 'inc-legacy-unclaimed-b',
+    version: 1,
+    entityId: entB.id,
+    canonicalTargetKey: `k8s:api:${aliasUrl}:prod:Deployment:checkout`,
+    reconciledBudgetKey: undefined,
+    connectorId: connB,
+    status: 'awaiting_approval',
+    plannedRemediations: [
+      {
+        ...pausedA.plannedRemediations[0]!,
+        status: 'pending_approval',
+        executionPlan: {
+          ...pausedA.plannedRemediations[0]!.executionPlan!,
+          operationId: 'op-legacy-unclaimed-b',
+          connectorId: connB,
+          clusterName: 'Cluster Alias B',
+          connectorConfigHash: computeConnectorConfigHash(store.get(connB)!),
+        },
+      },
+    ],
+  });
   await assert.rejects(
-    () => platform.approveRemediation(pausedB.id, { decision: 'approve' }),
+    () => platform.approveRemediation(legacyUnclaimed.id, { decision: 'approve' }),
     (err) => err instanceof Error && /Another active incident .* already claims target k8s:uid-1:deployment:dep-1/i.test(err.message),
   );
-  assert.equal(state.patches.length, 1, 'second alias connector must NOT send a second PATCH while active incident claims UID');
-  assert.equal(store.getIncident(pausedB.id)?.status, 'awaiting_approval', 'conflict must leave Connector B incident unmutated');
+  assert.equal(state.patches.length, 1, 'dispatch-time defense-in-depth must NOT send a second PATCH');
+  assert.equal(store.getIncident(legacyUnclaimed.id)?.status, 'awaiting_approval', 'conflict must leave Connector B incident unmutated');
+  assert.equal(store.getIncident(legacyUnclaimed.id)?.plannedRemediations[0]?.status, 'pending_approval');
   const ledger = store.listRemediationAttempts('k8s:uid-1:deployment:dep-1', 10);
   assert.equal(ledger.length, 1, 'blocked cross-alias conflict must NOT consume budget or add ledger row');
   await platform.stop();
@@ -4087,5 +4117,119 @@ test('Round 7 / Astra P1-5: lowering maxCordonedNodePercent during cordonNode /a
     .find((e) => e.action === 'monitoring.remediation.outcome' && e.metadata?.operationId === opId);
   assert.equal(audit?.metadata?.patchDispatched, false);
   assert.equal(audit?.metadata?.uncertain, false);
+  await platform.stop();
+});
+
+test('Round 7 / Astra P1-2: awaiting_approval claims live UID atomically at planning time and blocks cross-alias approval plans and autonomous runs with ZERO PATCH', async () => {
+  const state = createBadImageRolloutState();
+  state.kubeSystemUid = 'uid-1';
+  state.deployment.metadata.uid = 'dep-1';
+  for (const rs of state.replicaSets) {
+    rs.metadata.ownerReferences[0].uid = 'dep-1';
+  }
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const aliasUrl = url.replace('127.0.0.1', 'localhost');
+  assert.notEqual(aliasUrl, url);
+
+  const kube1Path = join(directory, 'kube-r7-p12-a.yaml');
+  const kube2Path = join(directory, 'kube-r7-p12-b.yaml');
+  writeFileSync(kube1Path, makeKubeconfig(url));
+  writeFileSync(kube2Path, makeKubeconfig(aliasUrl));
+
+  const snap1: Snapshot = {
+    entities: [
+      { id: 'cluster:r7-a', kind: 'cluster', name: 'Prod A', status: 'up', attributes: { 'API server': url } },
+      { id: 'workload:r7-a:checkout', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+    ],
+    links: [{ from: 'workload:r7-a:checkout', to: 'cluster:r7-a', relation: 'part_of' }],
+  };
+  const snap2: Snapshot = {
+    entities: [
+      { id: 'cluster:r7-b', kind: 'cluster', name: 'Prod B', status: 'up', attributes: { 'API server': aliasUrl } },
+      { id: 'workload:r7-b:checkout', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+    ],
+    links: [{ from: 'workload:r7-b:checkout', to: 'cluster:r7-b', relation: 'part_of' }],
+  };
+
+  const staticK8sConnector: ConnectorDefinition = {
+    ...kubernetes,
+    collect: async () => snap1,
+  };
+
+  const platform = new Platform(store, new Map([['kubernetes', staticK8sConnector]]), {
+    monitoring: {
+      now: () => new Date('2026-12-30T19:00:00Z'),
+      verifyOptions: { timeoutMs: 80, pollIntervalMs: 10 },
+    },
+  });
+
+  const connA = store.create({
+    type: 'kubernetes',
+    name: 'Cluster Alias A',
+    enabled: true,
+    intervalMinutes: 15,
+    config: { path: kube1Path, kubeconfig: '', context: 'test-cluster', exclude: '' },
+  });
+  const connB = store.create({
+    type: 'kubernetes',
+    name: 'Cluster Alias B',
+    enabled: true,
+    intervalMinutes: 15,
+    config: { path: kube2Path, kubeconfig: '', context: 'test-cluster', exclude: '' },
+  });
+  store.recordSuccess(connA, snap1, []);
+  store.recordSuccess(connB, snap2, []);
+
+  // Ample budget (maxAttemptsPerEntity=5) so budget alone would never block Connector B
+  store.saveMonitoringConfig({
+    ...DEFAULT_MONITORING_CONFIG,
+    remediationEnabled: true,
+    maxAttemptsPerEntity: 5,
+    maxMutationsPerHour: 20,
+  });
+
+  const autoPb = platform.createPlaybook({
+    name: 'Autonomous K8s Recovery',
+    description: 'Autonomous workload recovery',
+    instructions: '',
+    enabled: true,
+    mode: 'autonomous',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['workload'], triggerStatus: ['down'] },
+    steps: BUILTIN_PLAYBOOKS[0]!.steps,
+  });
+
+  const entities = platform.topology().entities.filter((e) => e.kind === 'workload');
+  const entA = entities.find((e) => e.sources.includes(connA))!;
+  const entB = entities.find((e) => e.sources.includes(connB))!;
+
+  // 1. Connector A opens an awaiting_approval incident -> claims k8s:uid-1:deployment:dep-1 IMMEDIATELY at planning time!
+  const pausedA = await platform.triggerTroubleshooting({ entityId: entA.id, mode: 'approval_required' });
+  assert.equal(pausedA.status, 'awaiting_approval');
+  assert.equal(pausedA.reconciledBudgetKey, 'k8s:uid-1:deployment:dep-1');
+  assert.equal(state.patches.length, 0);
+
+  // 2. Connector B (different API URL alias to SAME cluster UID uid-1) tries to open an approval_required plan -> blocked at planning time with ZERO PATCH!
+  const blockedApprovalB = await platform.triggerTroubleshooting({ entityId: entB.id, mode: 'approval_required' });
+  assert.equal(blockedApprovalB.status, 'investigated', 'conflicting approval plan must transition to investigated instead of awaiting_approval');
+  assert.equal(blockedApprovalB.plannedRemediations[0]!.status, 'skipped');
+  assert.match(blockedApprovalB.plannedRemediations[0]!.result ?? '', new RegExp(pausedA.id));
+  assert.equal(blockedApprovalB.reconciledBudgetKey, undefined);
+  assert.equal(state.patches.length, 0, 'planning-time conflict must send ZERO PATCHes');
+
+  // Resolve Connector B's investigated incident so Connector B can attempt autonomous execution while Connector A is STILL awaiting_approval
+  await platform.resolveIncident(blockedApprovalB.id);
+
+  // 3. Connector B tries to execute autonomous remediation against dep-1 -> blocked by Connector A's pending claim with ZERO PATCH and ZERO ledger rows!
+  const blockedAutoB = await platform.triggerTroubleshooting({
+    entityId: entB.id,
+    playbookId: autoPb.id,
+    mode: 'autonomous',
+  });
+  assert.equal(blockedAutoB.status, 'failed');
+  assert.match(blockedAutoB.lastError ?? '', new RegExp(`Another active incident \\(${pausedA.id}, status=awaiting_approval\\) already claims target k8s:uid-1:deployment:dep-1`));
+  assert.equal(state.patches.length, 0, 'autonomous remediation must send ZERO PATCHes while Connector A holds awaiting_approval claim');
+  assert.equal(store.listRemediationAttempts('k8s:uid-1:deployment:dep-1', 10).length, 0, 'blocked autonomous attempt must create ZERO ledger rows');
   await platform.stop();
 });
