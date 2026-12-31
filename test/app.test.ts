@@ -318,10 +318,23 @@ describe('access', () => {
           host: 'viz.example',
           'x-auth-proxy-secret': 's3cr3t',
           'x-auth-request-user': 'alice',
-          'x-auth-request-groups': 'pv-admins',
+          'x-auth-request-groups': 'Billing Admin, pv-admins',
         },
       );
       assert.equal(allowedCreate.status, 201);
+
+      const spaceGroupDenied = await call(
+        '/api/connectors',
+        'POST',
+        { type: 'fake', name: 'space-blocked', config: { url: 'https://x' } },
+        {
+          host: 'viz.example',
+          'x-auth-proxy-secret': 's3cr3t',
+          'x-auth-request-user': 'charlie',
+          'x-auth-request-groups': 'Billing Admin, super pv-admins',
+        },
+      );
+      assert.equal(spaceGroupDenied.status, 403);
     } finally {
       if (prevRoleHeader === undefined) delete process.env.AUTH_PROXY_ROLE_HEADER;
       else process.env.AUTH_PROXY_ROLE_HEADER = prevRoleHeader;

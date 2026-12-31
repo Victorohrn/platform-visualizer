@@ -82,11 +82,13 @@ Put your TLS-terminating reverse proxy in front of `127.0.0.1:4180`. For local H
 
 ## Kubernetes
 
-The manifests in `deploy/k8s/` deploy a PersistentVolumeClaim, a single-replica Deployment, a ClusterIP Service, and a NetworkPolicy.
+The manifests in `deploy/k8s/` deploy into the `platform-visualizer` namespace (configured in `deploy/k8s/kustomization.yaml`) with a ServiceAccount, PersistentVolumeClaim, single-replica Deployment, ClusterIP Service, dedicated in-namespace reverse auth proxy (`deploy/k8s/auth-proxy.yaml`), and NetworkPolicy.
 
 1. Build and push the container image to your registry.
 2. Override the image name in `deploy/k8s/deployment.yaml` or in your own Kustomize overlay.
-3. Adjust the `ingress.from` selectors in `deploy/k8s/networkpolicy.yaml` if your ingress controller or auth proxy uses labels other than `ingress-nginx`.
+3. Create the `platform-visualizer` namespace and the required secrets before applying:
+   - `platform-visualizer-proxy-secret` with key `shared-secret` (for example `openssl rand -hex 32`), shared between `platform-visualizer` and `platform-visualizer-auth-proxy`.
+   - `platform-visualizer-oauth2-proxy` with keys `oidc-issuer-url`, `client-id`, `client-secret`, `cookie-secret`, `redirect-url`, and `email-domains`.
 4. Apply the manifests:
 
 ```sh
@@ -96,21 +98,24 @@ kubectl apply -k deploy/k8s
 The Deployment sets these defaults for production safety:
 
 - `replicas: 1` and `strategy.type: Recreate` so only one pod opens the SQLite database at a time.
-- `serviceAccountName: platform-visualizer` with `automountServiceAccountToken: false`, non-root UID and GID `1000`, `fsGroup: 1000`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, and all Linux capabilities dropped.
+- `serviceAccountName: platform-visualizer` with `automountServiceAccountToken: false`, non-root UID and GID `1000`, `fsGroup: 1000`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, and all Linux capabilities dropped. Because `automountServiceAccountToken` is `false`, Kubernetes connector discovery and remediation kubeconfigs must be supplied explicitly (via connector configuration, mounted secret files, or `env:PV_*`) rather than relying on an auto-mounted pod token.
 - A PersistentVolumeClaim mounted at `/data` and an `emptyDir` mounted at `/tmp`.
 - Liveness and readiness probes on `GET /healthz`.
-- `AUTH_MODE=proxy`, `AUTH_PROXY_HEADER=X-Auth-Request-User`, and `AUTH_PROXY_ROLE_HEADER=X-Auth-Request-Groups` (with commented examples for `AUTH_PROXY_SHARED_SECRET` from a Kubernetes Secret and `AUTH_PROXY_ROLE_MAP`).
+- `AUTH_MODE=proxy`, `AUTH_PROXY_HEADER=X-Auth-Request-User`, `AUTH_PROXY_ROLE_HEADER=X-Auth-Request-Groups`, `AUTH_PROXY_SHARED_SECRET` (from `platform-visualizer-proxy-secret`), and `AUTH_PROXY_ROLE_MAP` (`pv-admins=admin,pv-approvers=approver,pv-operators=operator,pv-viewers=viewer`) all enabled by default.
+- Structured JSON audit logs emitted to `stdout` (`AUDIT_LOG_STDOUT`, enabled by default). Ship container `stdout` logs to an external SIEM or WORM archive as the tamper-evidence anchor against SQLite database pruning, truncation, or local file replacement.
 
-### Exposing with an Ingress and auth proxy
+Both discovery and remediation Kubernetes credentials must include `get` permission on `namespaces/kube-system` (provided by the `platform-visualizer-cluster-identity` `ClusterRole` in `deploy/k8s/rbac-remediation.yaml`) so mandatory cluster-identity verification succeeds without granting broader cluster-wide access.
 
-`deploy/k8s/ingress-auth-proxy.yaml` is an example nginx Ingress manifest. It is excluded from `deploy/k8s/kustomization.yaml` because hostnames, TLS secrets, and auth URLs differ per cluster.
+### Dedicated in-namespace reverse auth proxy and Ingress
 
-Update the host, `secretName`, `auth-url`, and `auth-signin` annotations before applying it:
+`deploy/k8s/auth-proxy.yaml` (included in `deploy/k8s/kustomization.yaml`) deploys `platform-visualizer-auth-proxy` in the `platform-visualizer` namespace. Each pod runs two hardened containers:
 
-- For `oauth2-proxy`, keep `auth-url` pointed at `/oauth2/auth`, `auth-signin` at `/oauth2/start?rd=$scheme://$best_http_host$escaped_request_uri`, and `auth-response-headers: "X-Auth-Request-User,X-Auth-Request-Groups"`.
-- For Authelia, point `auth-url` at `/api/authz/auth-request`, set `auth-response-headers: "Remote-User,Remote-Groups"`, and set `AUTH_PROXY_HEADER=Remote-User` and `AUTH_PROXY_ROLE_HEADER=Remote-Groups` on the Deployment.
+- **`oauth2-proxy`** listening strictly on loopback (`127.0.0.1:4180`) with `--reverse-proxy=true`, `--set-xauthrequest=true`, `--pass-user-headers=true`, and `--upstream=static://202`.
+- **`nginx`** listening on port `8080`, running `auth_request /oauth2/auth` against `127.0.0.1:4180`, unconditionally overwriting `X-Auth-Request-User` and `X-Auth-Request-Groups` from the auth subrequest (stripping any client-supplied values), injecting `X-Auth-Proxy-Secret` from `platform-visualizer-proxy-secret`, and proxying to `http://platform-visualizer:4680`.
 
-`deploy/k8s/networkpolicy.yaml` is included in `deploy/k8s/kustomization.yaml` and restricts ingress on port `4680` to the ingress controller namespace and pods (`ingress-nginx` by default), while allowing egress for connectors to reach your infrastructure. Update its `namespaceSelector` and `podSelector` labels to match your cluster's ingress controller or auth proxy.
+`deploy/k8s/networkpolicy.yaml` restricts ingress on TCP port `4680` **only** to pods labeled `app.kubernetes.io/name: platform-visualizer-auth-proxy` in the same namespace. **Never admit a shared ingress controller directly to `platform-visualizer:4680`** (unless it is a dedicated controller configured with `--disable-svc-external-name` and restricted Ingress creation): in a multi-tenant cluster, another namespace could create an `ExternalName` Service or Ingress targeting `platform-visualizer:4680` without `auth-url`, letting the shared controller reach port `4680` and bypass authentication.
+
+`deploy/k8s/ingress-auth-proxy.yaml` is an example nginx Ingress manifest (excluded from `deploy/k8s/kustomization.yaml` because hostnames and TLS secrets differ per cluster). It terminates TLS and routes directly to the `platform-visualizer-auth-proxy` Service rather than to `platform-visualizer:4680`, keeping authentication and header injection inside the dedicated in-namespace proxy pod. Update `host` and `secretName` before applying it.
 
 ## Production auth proxy setup
 
@@ -122,11 +127,11 @@ In Docker, keep Platform Visualizer on a bridge network with no `ports` entry so
 
 ### Identity headers, shared secret, role mapping, and CSRF checks
 
-Your auth proxy **must set or strip both `AUTH_PROXY_HEADER` and `AUTH_PROXY_ROLE_HEADER` on every request** after authentication succeeds. If the proxy only overwrites the user header (for example, listing only `X-Auth-Request-User` in nginx `auth-response-headers`), an external client can spoof `AUTH_PROXY_ROLE_HEADER` to escalate privileges. Always include both headers in `nginx.ingress.kubernetes.io/auth-response-headers` (such as `"X-Auth-Request-User,X-Auth-Request-Groups"`) or the equivalent strip-and-set directive in your proxy.
+Your auth proxy **must set or strip both `AUTH_PROXY_HEADER` and `AUTH_PROXY_ROLE_HEADER` on every request** after authentication succeeds. If the proxy only overwrites the user header, an external client can spoof `AUTH_PROXY_ROLE_HEADER` to escalate privileges. In Kubernetes, [`deploy/k8s/auth-proxy.yaml`](../deploy/k8s/auth-proxy.yaml) handles this inside the dedicated in-namespace proxy pod by overwriting `X-Auth-Request-User` and `X-Auth-Request-Groups` from `oauth2-proxy` (`--set-xauthrequest=true`) on every upstream request.
 
-For defense-in-depth against direct pod or network bypass, configure `AUTH_PROXY_SHARED_SECRET` (and optionally `AUTH_PROXY_SHARED_SECRET_HEADER`, default `X-Auth-Proxy-Secret`) on Platform Visualizer and inject the same header from your ingress controller or auth proxy. Requests missing or mismatching the shared secret are rejected with HTTP `401` using constant-time comparison. `AUTH_PROXY_SHARED_SECRET` is only accepted in `proxy` mode.
+For defense-in-depth against direct pod or network bypass, configure `AUTH_PROXY_SHARED_SECRET` (and optionally `AUTH_PROXY_SHARED_SECRET_HEADER`, default `X-Auth-Proxy-Secret`) on Platform Visualizer and inject the same header from your dedicated auth proxy (enabled by default in `deploy/k8s/deployment.yaml` and `deploy/k8s/auth-proxy.yaml`). Requests missing or mismatching the shared secret are rejected with HTTP `401` using constant-time comparison. `AUTH_PROXY_SHARED_SECRET` is only accepted in `proxy` mode.
 
-When your identity provider emits broad group names (such as a generic `admin` group), set `AUTH_PROXY_ROLE_MAP` to a comma-separated list of `group=role` entries (for example `pv-admins=admin,pv-approvers=approver,pv-ops=operator,pv-viewers=viewer`, matched case-insensitively). When `AUTH_PROXY_ROLE_MAP` is set, only explicitly mapped groups grant roles; unmapped groups (including `admin`) resolve to `viewer`. When `AUTH_PROXY_ROLE_MAP` is unset, `AUTH_PROXY_ROLE_HEADER` tokens match Platform Visualizer role names directly.
+`AUTH_PROXY_ROLE_HEADER` values are split only on commas (`,`) and semicolons (`;`), never on whitespace, so IdP group names containing spaces (such as `"Billing Admin"`) stay intact and never match `"admin"` by accident. Always set `AUTH_PROXY_ROLE_MAP` in production (enabled by default in `deploy/k8s/deployment.yaml`) to a comma-separated list of `group=role` entries (for example `pv-admins=admin,pv-approvers=approver,pv-operators=operator,pv-viewers=viewer`, matched case-insensitively). Startup fails fast if `AUTH_PROXY_ROLE_MAP` contains malformed entries or unknown roles. When `AUTH_PROXY_ROLE_MAP` is set, only explicitly mapped groups grant roles; unmapped groups (including `admin`) resolve to `viewer`. When `AUTH_PROXY_ROLE_MAP` is unset, `AUTH_PROXY_ROLE_HEADER` entries match Platform Visualizer role names directly.
 
 On non-GET requests, Platform Visualizer checks `Sec-Fetch-Site` and `Origin` to block cross-site requests. In `proxy` mode, it compares `Origin` against the first host in `X-Forwarded-Host` and falls back to `Host`. Ensure your proxy forwards `X-Forwarded-Host` or preserves the public `Host` header.
 

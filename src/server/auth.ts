@@ -3,7 +3,13 @@ import { MONITORING_ROLES, hasMonitoringRole, type MonitoringRole } from '../sha
 export type AuthConfig =
   | { mode: 'loopback' }
   | { mode: 'password'; password: string }
-  | { mode: 'proxy'; userHeader?: string; sharedSecret?: string; sharedSecretHeader?: string };
+  | {
+      mode: 'proxy';
+      userHeader?: string;
+      sharedSecret?: string;
+      sharedSecretHeader?: string;
+      roleMap?: Readonly<Record<string, MonitoringRole>>;
+    };
 
 export interface ActorContext {
   actor: string;
@@ -33,22 +39,38 @@ function parseHeaderName(value: string, envName = 'AUTH_PROXY_HEADER'): string {
   return value.toLowerCase();
 }
 
-function parseRoleMap(raw: string | undefined): Map<string, MonitoringRole> | undefined {
+function parseRoleMap(raw: string | undefined): Readonly<Record<string, MonitoringRole>> | undefined {
   const trimmed = raw?.trim();
   if (!trimmed) return undefined;
-  const map = new Map<string, MonitoringRole>();
+  const map: Record<string, MonitoringRole> = {};
   for (const entry of trimmed.split(',')) {
     const item = entry.trim();
-    if (!item) continue;
+    if (!item) {
+      throw new Error('AUTH_PROXY_ROLE_MAP contains an empty entry. Use comma-separated "group=role" entries.');
+    }
     const eq = item.lastIndexOf('=');
-    if (eq <= 0) continue;
+    if (eq === -1) {
+      throw new Error(`AUTH_PROXY_ROLE_MAP entry "${item}" is invalid. Expected "group=role".`);
+    }
     const group = item.slice(0, eq).trim().toLowerCase();
     const role = item.slice(eq + 1).trim().toLowerCase();
-    if (!group || !ROLE_SET.has(role)) continue;
+    if (!group) {
+      throw new Error(`AUTH_PROXY_ROLE_MAP entry "${item}" has an empty group name.`);
+    }
+    if (!ROLE_SET.has(role)) {
+      throw new Error(
+        `AUTH_PROXY_ROLE_MAP entry "${item}" has unknown role "${role}". Allowed roles: ${MONITORING_ROLES.join(', ')}.`,
+      );
+    }
     const candidate = role as MonitoringRole;
-    const existing = map.get(group);
+    const existing = Object.hasOwn(map, group) ? map[group] : undefined;
     if (!existing || hasMonitoringRole(candidate, existing)) {
-      map.set(group, candidate);
+      Object.defineProperty(map, group, {
+        value: candidate,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
   }
   return map;
@@ -104,6 +126,7 @@ export function parseAuthConfig(env: NodeJS.ProcessEnv, host: string): AuthConfi
   const rawHeader = env.AUTH_PROXY_HEADER?.trim() || undefined;
   const rawSharedSecret = env.AUTH_PROXY_SHARED_SECRET?.trim() || undefined;
   const rawSharedSecretHeader = env.AUTH_PROXY_SHARED_SECRET_HEADER?.trim() || undefined;
+  const rawRoleMap = env.AUTH_PROXY_ROLE_MAP?.trim() || undefined;
 
   let config: AuthConfig;
   switch (rawMode) {
@@ -151,17 +174,28 @@ export function parseAuthConfig(env: NodeJS.ProcessEnv, host: string): AuthConfi
     if (rawSharedSecretHeader) {
       throw new Error('AUTH_PROXY_SHARED_SECRET_HEADER can only be used in proxy auth mode.');
     }
-  } else if (rawSharedSecret) {
-    config = {
-      ...config,
-      sharedSecret: rawSharedSecret,
-      sharedSecretHeader: rawSharedSecretHeader
-        ? parseHeaderName(rawSharedSecretHeader, 'AUTH_PROXY_SHARED_SECRET_HEADER')
-        : 'x-auth-proxy-secret',
-    };
-  } else if (rawSharedSecretHeader) {
-    parseHeaderName(rawSharedSecretHeader, 'AUTH_PROXY_SHARED_SECRET_HEADER');
-    throw new Error('AUTH_PROXY_SHARED_SECRET_HEADER requires AUTH_PROXY_SHARED_SECRET to be set.');
+    if (rawRoleMap) {
+      throw new Error('AUTH_PROXY_ROLE_MAP can only be used in proxy auth mode.');
+    }
+  } else {
+    if (rawSharedSecret) {
+      config = {
+        ...config,
+        sharedSecret: rawSharedSecret,
+        sharedSecretHeader: rawSharedSecretHeader
+          ? parseHeaderName(rawSharedSecretHeader, 'AUTH_PROXY_SHARED_SECRET_HEADER')
+          : 'x-auth-proxy-secret',
+      };
+    } else if (rawSharedSecretHeader) {
+      parseHeaderName(rawSharedSecretHeader, 'AUTH_PROXY_SHARED_SECRET_HEADER');
+      throw new Error('AUTH_PROXY_SHARED_SECRET_HEADER requires AUTH_PROXY_SHARED_SECRET to be set.');
+    }
+    if (rawRoleMap) {
+      config = {
+        ...config,
+        roleMap: parseRoleMap(rawRoleMap),
+      };
+    }
   }
 
   if (config.mode === 'loopback' && !isLoopbackHost(host)) {
@@ -206,6 +240,7 @@ function resolveEnvRole(actor: string, env: NodeJS.ProcessEnv): { configured: bo
 function resolveProxyHeaderRole(
   headers: HeaderLookup,
   env: NodeJS.ProcessEnv,
+  configuredRoleMap?: Readonly<Record<string, MonitoringRole>>,
 ): { configured: boolean; role?: MonitoringRole } {
   const rawHeaderName = env.AUTH_PROXY_ROLE_HEADER?.trim();
   if (!rawHeaderName || !HEADER_NAME.test(rawHeaderName)) {
@@ -213,14 +248,14 @@ function resolveProxyHeaderRole(
   }
   const value = headers.get(rawHeaderName.toLowerCase()) ?? headers.get(rawHeaderName);
   if (!value) return { configured: true };
-  const roleMap = parseRoleMap(env.AUTH_PROXY_ROLE_MAP);
+  const roleMap = configuredRoleMap ?? parseRoleMap(env.AUTH_PROXY_ROLE_MAP);
   let best: MonitoringRole | undefined;
-  for (const token of value.split(/[\s,;]+/)) {
+  for (const token of value.split(/[,;]+/)) {
     const normalized = token.trim().toLowerCase();
     if (!normalized) continue;
     let candidate: MonitoringRole | undefined;
     if (roleMap !== undefined) {
-      candidate = roleMap.get(normalized);
+      candidate = Object.hasOwn(roleMap, normalized) ? roleMap[normalized] : undefined;
     } else if (ROLE_SET.has(normalized)) {
       candidate = normalized as MonitoringRole;
     }
@@ -255,7 +290,7 @@ export function resolveActor(
       if (!actor) {
         return { actor: 'anonymous-proxy', role: 'viewer', authMode: 'proxy', verifiedIdentity: false };
       }
-      const headerRole = resolveProxyHeaderRole(headers, env);
+      const headerRole = resolveProxyHeaderRole(headers, env, auth.roleMap);
       const envRole = resolveEnvRole(actor, env);
       const roleEnforcementEnabled = headerRole.configured || envRole.configured;
       if (roleEnforcementEnabled) {

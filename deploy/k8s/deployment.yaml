@@ -39,17 +39,13 @@ spec:
               value: X-Auth-Request-User
             - name: AUTH_PROXY_ROLE_HEADER
               value: X-Auth-Request-Groups
-            # Optional defense-in-depth: require a shared secret injected by the auth proxy /
-            # ingress controller (default header: X-Auth-Proxy-Secret) so direct pod requests fail with 401.
-            # - name: AUTH_PROXY_SHARED_SECRET
-            #   valueFrom:
-            #     secretKeyRef:
-            #       name: platform-visualizer-proxy-secret
-            #       key: shared-secret
-            # Optional explicit group-to-role mapping (prevents unmapped IdP groups named "admin"
-            # from granting Platform Visualizer admin access).
-            # - name: AUTH_PROXY_ROLE_MAP
-            #   value: pv-admins=admin,pv-approvers=approver,pv-ops=operator,pv-viewers=viewer
+            - name: AUTH_PROXY_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: platform-visualizer-proxy-secret
+                  key: shared-secret
+            - name: AUTH_PROXY_ROLE_MAP
+              value: "pv-admins=admin,pv-approvers=approver,pv-operators=operator,pv-viewers=viewer"
             - name: MONITORING_DISALLOW_EXEC_KUBECONFIG
               value: "true"
             - name: KUBECONFIG_DISALLOW_FILE_REFS

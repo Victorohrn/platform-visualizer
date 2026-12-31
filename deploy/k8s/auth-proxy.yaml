@@ -1,0 +1,231 @@
+# Dedicated in-namespace authenticating reverse proxy for Platform Visualizer.
+# Runs oauth2-proxy on loopback (127.0.0.1:4180) alongside an nginx reverse proxy
+# that runs auth_request, strips/overwrites X-Auth-Request-User and
+# X-Auth-Request-Groups, and injects X-Auth-Proxy-Secret from the shared Secret
+# before forwarding to http://platform-visualizer:4680.
+#
+# Create these Secrets in the platform-visualizer namespace before applying:
+#   - platform-visualizer-proxy-secret (key: shared-secret)
+#   - platform-visualizer-oauth2-proxy (keys: oidc-issuer-url, client-id, client-secret, cookie-secret, redirect-url, email-domains)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: platform-visualizer-auth-proxy-nginx
+  labels:
+    app.kubernetes.io/name: platform-visualizer-auth-proxy
+data:
+  default.conf.template: |
+    map $http_x_forwarded_proto $forwarded_proto {
+      default $http_x_forwarded_proto;
+      "" $scheme;
+    }
+
+    server {
+      listen 8080;
+      server_name _;
+      server_tokens off;
+
+      location = /proxy-healthz {
+        access_log off;
+        proxy_pass http://127.0.0.1:4180/ping;
+      }
+
+      location = /oauth2/auth {
+        internal;
+        proxy_pass http://127.0.0.1:4180;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Uri $request_uri;
+      }
+
+      location /oauth2/ {
+        proxy_pass http://127.0.0.1:4180;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Auth-Request-Redirect $request_uri;
+      }
+
+      location / {
+        auth_request /oauth2/auth;
+        error_page 401 =302 /oauth2/start?rd=$request_uri;
+
+        auth_request_set $auth_user $upstream_http_x_auth_request_user;
+        auth_request_set $auth_groups $upstream_http_x_auth_request_groups;
+
+        proxy_pass http://platform-visualizer:4680;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Auth-Request-User $auth_user;
+        proxy_set_header X-Auth-Request-Groups $auth_groups;
+        proxy_set_header X-Auth-Proxy-Secret "${AUTH_PROXY_SHARED_SECRET}";
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: platform-visualizer-auth-proxy
+  labels:
+    app.kubernetes.io/name: platform-visualizer-auth-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: platform-visualizer-auth-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: platform-visualizer-auth-proxy
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: oauth2-proxy
+          image: quay.io/oauth2-proxy/oauth2-proxy:v7
+          args:
+            - --http-address=127.0.0.1:4180
+            - --reverse-proxy=true
+            - --set-xauthrequest=true
+            - --pass-user-headers=true
+            - --upstream=static://202
+          env:
+            - name: OAUTH2_PROXY_PROVIDER
+              value: oidc
+            - name: OAUTH2_PROXY_COOKIE_SECURE
+              value: "true"
+            - name: OAUTH2_PROXY_OIDC_ISSUER_URL
+              valueFrom:
+                secretKeyRef:
+                  name: platform-visualizer-oauth2-proxy
+                  key: oidc-issuer-url
+            - name: OAUTH2_PROXY_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: platform-visualizer-oauth2-proxy
+                  key: client-id
+            - name: OAUTH2_PROXY_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: platform-visualizer-oauth2-proxy
+                  key: client-secret
+            - name: OAUTH2_PROXY_COOKIE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: platform-visualizer-oauth2-proxy
+                  key: cookie-secret
+            - name: OAUTH2_PROXY_REDIRECT_URL
+              valueFrom:
+                secretKeyRef:
+                  name: platform-visualizer-oauth2-proxy
+                  key: redirect-url
+            - name: OAUTH2_PROXY_EMAIL_DOMAINS
+              valueFrom:
+                secretKeyRef:
+                  name: platform-visualizer-oauth2-proxy
+                  key: email-domains
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            runAsUser: 2000
+            runAsGroup: 2000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+        - name: nginx
+          image: nginxinc/nginx-unprivileged:1.27-alpine
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: NGINX_ENVSUBST_FILTER
+              value: "^AUTH_PROXY_SHARED_SECRET$"
+            - name: AUTH_PROXY_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: platform-visualizer-proxy-secret
+                  key: shared-secret
+          livenessProbe:
+            httpGet:
+              path: /proxy-healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 30
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /proxy-healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            runAsUser: 101
+            runAsGroup: 101
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: nginx-templates
+              mountPath: /etc/nginx/templates
+              readOnly: true
+            - name: nginx-conf-d
+              mountPath: /etc/nginx/conf.d
+            - name: nginx-cache
+              mountPath: /var/cache/nginx
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: nginx-templates
+          configMap:
+            name: platform-visualizer-auth-proxy-nginx
+        - name: nginx-conf-d
+          emptyDir: {}
+        - name: nginx-cache
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: platform-visualizer-auth-proxy
+  labels:
+    app.kubernetes.io/name: platform-visualizer-auth-proxy
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: platform-visualizer-auth-proxy
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP

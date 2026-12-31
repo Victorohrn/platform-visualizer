@@ -191,6 +191,54 @@ describe('parseAuthConfig', () => {
       /AUTH_PROXY_SHARED_SECRET can only be used in proxy auth mode/,
     );
   });
+
+  test('parses and strictly validates AUTH_PROXY_ROLE_MAP in proxy mode', () => {
+    assert.deepEqual(
+      parseAuthConfig(
+        {
+          AUTH_MODE: 'proxy',
+          AUTH_PROXY_HEADER: 'X-Auth-Request-User',
+          AUTH_PROXY_ROLE_MAP: 'PV-Admins=admin, Platform Approvers = approver, pv-ops=operator, pv-viewers=viewer',
+        },
+        '0.0.0.0',
+      ),
+      {
+        mode: 'proxy',
+        userHeader: 'x-auth-request-user',
+        roleMap: {
+          'pv-admins': 'admin',
+          'platform approvers': 'approver',
+          'pv-ops': 'operator',
+          'pv-viewers': 'viewer',
+        },
+      },
+    );
+
+    assert.throws(
+      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_ROLE_MAP: 'badentry' }, '0.0.0.0'),
+      /AUTH_PROXY_ROLE_MAP.*Expected "group=role"/,
+    );
+    assert.throws(
+      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_ROLE_MAP: '=admin' }, '0.0.0.0'),
+      /AUTH_PROXY_ROLE_MAP.*empty group name/,
+    );
+    assert.throws(
+      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_ROLE_MAP: 'grp=superadmin' }, '0.0.0.0'),
+      /AUTH_PROXY_ROLE_MAP.*unknown role "superadmin"/,
+    );
+    assert.throws(
+      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_ROLE_MAP: 'grp=' }, '0.0.0.0'),
+      /AUTH_PROXY_ROLE_MAP.*unknown role ""/,
+    );
+    assert.throws(
+      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_ROLE_MAP: 'pv-admins=admin,,pv-ops=operator' }, '0.0.0.0'),
+      /AUTH_PROXY_ROLE_MAP.*empty entry/,
+    );
+    assert.throws(
+      () => parseAuthConfig({ AUTH_MODE: 'loopback', AUTH_PROXY_ROLE_MAP: 'pv-admins=admin' }, '127.0.0.1'),
+      /AUTH_PROXY_ROLE_MAP can only be used in proxy auth mode/,
+    );
+  });
 });
 
 describe('resolveActor', () => {
@@ -284,7 +332,15 @@ describe('resolveActor', () => {
     assert.deepEqual(
       resolveActor(
         { mode: 'proxy', userHeader: 'x-forwarded-user' },
-        headersOf({ 'x-forwarded-user': 'carol', 'x-roles': 'viewer, operator approver' }),
+        headersOf({ 'x-forwarded-user': 'carol', 'x-roles': 'viewer, operator, approver' }),
+        { AUTH_PROXY_ROLE_HEADER: 'X-Roles' },
+      ),
+      { actor: 'carol', role: 'approver', authMode: 'proxy', verifiedIdentity: true },
+    );
+    assert.deepEqual(
+      resolveActor(
+        { mode: 'proxy', userHeader: 'x-forwarded-user' },
+        headersOf({ 'x-forwarded-user': 'carol', 'x-roles': 'viewer; operator; approver' }),
         { AUTH_PROXY_ROLE_HEADER: 'X-Roles' },
       ),
       { actor: 'carol', role: 'approver', authMode: 'proxy', verifiedIdentity: true },
@@ -296,6 +352,63 @@ describe('resolveActor', () => {
         { AUTH_PROXY_ROLE_HEADER: 'X-Roles' },
       ),
       { actor: 'guest', role: 'viewer', authMode: 'proxy', verifiedIdentity: true },
+    );
+  });
+
+  test('preserves spaces inside proxy group names and never splits on whitespace', () => {
+    // Without AUTH_PROXY_ROLE_MAP: "Billing Admin" must stay intact and not grant "admin"
+    assert.deepEqual(
+      resolveActor(
+        { mode: 'proxy', userHeader: 'x-auth-request-user' },
+        headersOf({ 'x-auth-request-user': 'dave', 'x-auth-request-groups': 'Billing Admin' }),
+        { AUTH_PROXY_ROLE_HEADER: 'X-Auth-Request-Groups' },
+      ),
+      { actor: 'dave', role: 'viewer', authMode: 'proxy', verifiedIdentity: true },
+    );
+
+    // With AUTH_PROXY_ROLE_MAP via parseAuthConfig and via env
+    const authWithMap = parseAuthConfig(
+      {
+        AUTH_MODE: 'proxy',
+        AUTH_PROXY_HEADER: 'X-Auth-Request-User',
+        AUTH_PROXY_ROLE_MAP: 'pv-admins=admin',
+      },
+      '0.0.0.0',
+    );
+    const headerEnv = { AUTH_PROXY_ROLE_HEADER: 'X-Auth-Request-Groups' };
+    const envWithMap = { AUTH_PROXY_ROLE_HEADER: 'X-Auth-Request-Groups', AUTH_PROXY_ROLE_MAP: 'pv-admins=admin' };
+
+    assert.deepEqual(
+      resolveActor(
+        authWithMap,
+        headersOf({ 'x-auth-request-user': 'dave', 'x-auth-request-groups': 'Billing Admin' }),
+        headerEnv,
+      ),
+      { actor: 'dave', role: 'viewer', authMode: 'proxy', verifiedIdentity: true },
+    );
+    assert.deepEqual(
+      resolveActor(
+        { mode: 'proxy', userHeader: 'x-auth-request-user' },
+        headersOf({ 'x-auth-request-user': 'dave', 'x-auth-request-groups': 'super pv-admins' }),
+        envWithMap,
+      ),
+      { actor: 'dave', role: 'viewer', authMode: 'proxy', verifiedIdentity: true },
+    );
+    assert.deepEqual(
+      resolveActor(
+        authWithMap,
+        headersOf({ 'x-auth-request-user': 'erin', 'x-auth-request-groups': 'Billing Admin, pv-admins' }),
+        headerEnv,
+      ),
+      { actor: 'erin', role: 'admin', authMode: 'proxy', verifiedIdentity: true },
+    );
+    assert.deepEqual(
+      resolveActor(
+        { mode: 'proxy', userHeader: 'x-auth-request-user' },
+        headersOf({ 'x-auth-request-user': 'erin', 'x-auth-request-groups': 'Billing Admin; pv-admins' }),
+        envWithMap,
+      ),
+      { actor: 'erin', role: 'admin', authMode: 'proxy', verifiedIdentity: true },
     );
   });
 
@@ -396,22 +509,38 @@ describe('deploy/k8s trust boundary manifests', () => {
   const k8sDir = resolve(import.meta.dirname, '../deploy/k8s');
   const readManifest = (name: string) => readFileSync(resolve(k8sDir, name), 'utf8');
 
-  test('ingress-auth-proxy.yaml forwards both user and group headers in auth-response-headers', () => {
-    const ingress = readManifest('ingress-auth-proxy.yaml');
-    assert.match(
-      ingress,
-      /nginx\.ingress\.kubernetes\.io\/auth-response-headers:\s*"[^"]*X-Auth-Request-User[^"]*X-Auth-Request-Groups[^"]*"/,
-    );
+  test('auth-proxy.yaml runs oauth2-proxy with --set-xauthrequest=true and injects identity, group, and shared-secret headers', () => {
+    const authProxy = readManifest('auth-proxy.yaml');
+    assert.match(authProxy, /--set-xauthrequest=true/);
+    assert.match(authProxy, /--reverse-proxy=true/);
+    assert.match(authProxy, /proxy_set_header\s+X-Auth-Request-User\s+/);
+    assert.match(authProxy, /proxy_set_header\s+X-Auth-Request-Groups\s+/);
+    assert.match(authProxy, /proxy_set_header\s+X-Auth-Proxy-Secret\s+/);
+    assert.match(authProxy, /name:\s+platform-visualizer-proxy-secret/);
+    assert.match(authProxy, /proxy_pass\s+http:\/\/platform-visualizer:4680;/);
   });
 
-  test('networkpolicy.yaml restricts ingress with a from selector and is included in kustomization.yaml', () => {
+  test('ingress-auth-proxy.yaml routes to platform-visualizer-auth-proxy instead of directly to platform-visualizer', () => {
+    const ingress = readManifest('ingress-auth-proxy.yaml');
+    assert.match(ingress, /service:\s*\n\s*name:\s+platform-visualizer-auth-proxy\b/);
+    assert.doesNotMatch(ingress, /service:\s*\n\s*name:\s+platform-visualizer\s*$/m);
+    assert.doesNotMatch(ingress, /nginx\.ingress\.kubernetes\.io\/auth-url/);
+  });
+
+  test('networkpolicy.yaml admits only platform-visualizer-auth-proxy in-namespace (not ingress-nginx)', () => {
     const netpol = readManifest('networkpolicy.yaml');
     assert.match(netpol, /ingress:\s*(?:\n\s*#.*)*\n\s*-\s+from:/);
-    assert.match(netpol, /namespaceSelector:/);
-    assert.match(netpol, /podSelector:/);
+    assert.match(netpol, /podSelector:\s*\n\s*matchLabels:\s*\n\s*app\.kubernetes\.io\/name:\s+platform-visualizer-auth-proxy/);
+    assert.doesNotMatch(netpol, /ingress-nginx/);
+    assert.doesNotMatch(netpol, /namespaceSelector:/);
+  });
 
+  test('kustomization.yaml sets namespace: platform-visualizer and includes serviceaccount, networkpolicy, and auth-proxy', () => {
     const kustomization = readManifest('kustomization.yaml');
+    assert.match(kustomization, /^namespace:\s+platform-visualizer\s*$/m);
+    assert.match(kustomization, /-\s+serviceaccount\.yaml/);
     assert.match(kustomization, /-\s+networkpolicy\.yaml/);
+    assert.match(kustomization, /-\s+auth-proxy\.yaml/);
   });
 
   test('rbac-remediation.yaml grants get on kube-system namespace for cluster-identity verification', () => {
@@ -424,9 +553,12 @@ describe('deploy/k8s trust boundary manifests', () => {
     assert.match(rbac, /kind:\s+ClusterRoleBinding\b[\s\S]*name:\s+platform-visualizer-cluster-identity/);
   });
 
-  test('deployment.yaml sets serviceAccountName and disables automountServiceAccountToken', () => {
+  test('deployment.yaml sets serviceAccountName, disables automountServiceAccountToken, and enables AUTH_PROXY_SHARED_SECRET and AUTH_PROXY_ROLE_MAP', () => {
     const deployment = readManifest('deployment.yaml');
     assert.match(deployment, /serviceAccountName:\s+platform-visualizer/);
     assert.match(deployment, /automountServiceAccountToken:\s+false/);
+    assert.match(deployment, /^\s*-\s+name:\s+AUTH_PROXY_SHARED_SECRET\s*$/m);
+    assert.match(deployment, /^\s*name:\s+platform-visualizer-proxy-secret\s*$/m);
+    assert.match(deployment, /^\s*-\s+name:\s+AUTH_PROXY_ROLE_MAP\s*$/m);
   });
 });
