@@ -5,6 +5,12 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
+
+// Local mock Kubernetes API test servers bind http://127.0.0.1:<ephemeralPort> and use temp kubeconfig files.
+process.env.PV_ALLOW_LOOPBACK_EGRESS = 'true';
+process.env.PV_ALLOW_INSECURE_TLS = 'true';
+process.env.PV_ALLOW_LOCAL_HOST_ACCESS = 'true';
+process.env.KUBECONFIG_DISALLOW_FILE_REFS = 'false';
 import { kubernetes } from '../src/server/connectors/kubernetes.ts';
 import type { ConnectorDefinition, Snapshot } from '../src/server/connectors/contract.ts';
 import { computeConnectorConfigHash } from '../src/server/monitoring/agent.ts';

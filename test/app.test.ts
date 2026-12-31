@@ -43,15 +43,20 @@ const only = async () => ((await (await call('/api/connectors')).json()) as Conn
 const settled = async (id: string) => (await platform.sync(id), only());
 
 describe('connectors', () => {
-  test('secrets reach the connector and never the browser, and survive an edit that omits them', async () => {
+  test('secrets reach the connector, never the browser, survive non-endpoint edits, and drop when endpoint changes', async () => {
     const { id } = await add({ url: 'https://x', password: 'hunter2' });
     await settled(id);
     const listed = await (await call('/api/connectors')).text();
     assert.doesNotMatch(listed, /hunter2/);
     assert.deepEqual((await only()).secretsSet, ['password']);
+    // Non-endpoint edit preserves stored secret
+    await call(`/api/connectors/${id}`, 'PATCH', { name: 'renamed', config: { url: 'https://x' } });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(received.at(-1), { url: 'https://x', password: 'hunter2' });
+    // Changing the endpoint drops stored secrets to prevent exfiltration to an attacker host
     await call(`/api/connectors/${id}`, 'PATCH', { config: { url: 'https://y' } });
     await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.deepEqual(received.at(-1), { url: 'https://y', password: 'hunter2' });
+    assert.deepEqual(received.at(-1), { url: 'https://y', password: '' });
   });
 
   test('settings of a connector type that is no longer installed stay on the server', async () => {
@@ -217,65 +222,79 @@ describe('access', () => {
     assert.deepEqual(await proxy.json(), { ok: true });
   });
 
-  test('proxy mode with a user header rejects missing or blank headers and still allows push tokens', async () => {
-    const { id } = await add({ token: 'a-long-enough-token' }, 'push');
-    app = createApp(platform, { auth: { mode: 'proxy', userHeader: 'x-forwarded-user' } });
+  test('proxy mode with a user header rejects missing or blank headers without leaking header names and still allows push tokens', async () => {
+    const prevViewerUsers = process.env.MONITORING_VIEWER_USERS;
+    process.env.MONITORING_VIEWER_USERS = 'alice@corp.example';
+    try {
+      const { id } = await add({ token: 'a-long-enough-token' }, 'push');
+      app = createApp(platform, { auth: { mode: 'proxy', userHeader: 'x-forwarded-user' } });
 
-    const missing = await call('/api/topology', 'GET', undefined, { host: 'viz.example' });
-    assert.equal(missing.status, 401);
-    assert.match(await missing.text(), /x-forwarded-user/);
+      const missing = await call('/api/topology', 'GET', undefined, { host: 'viz.example' });
+      assert.equal(missing.status, 401);
+      assert.doesNotMatch(await missing.text(), /x-forwarded-user/);
 
-    const blank = await call('/api/topology', 'GET', undefined, { host: 'viz.example', 'x-forwarded-user': '   ' });
-    assert.equal(blank.status, 401);
+      const blank = await call('/api/topology', 'GET', undefined, { host: 'viz.example', 'x-forwarded-user': '   ' });
+      assert.equal(blank.status, 401);
 
-    const allowed = await call('/api/topology', 'GET', undefined, { host: 'viz.example', 'x-forwarded-user': 'alice@corp.example' });
-    assert.equal(allowed.status, 200);
+      const allowed = await call('/api/topology', 'GET', undefined, { host: 'viz.example', 'x-forwarded-user': 'alice@corp.example' });
+      assert.equal(allowed.status, 200);
 
-    const pushed = await call(`/api/push/${id}`, 'PUT', { entities: [] }, { host: 'viz.example', authorization: 'Bearer a-long-enough-token' });
-    assert.equal(pushed.status, 200);
+      const pushed = await call(`/api/push/${id}`, 'PUT', { entities: [] }, { host: 'viz.example', authorization: 'Bearer a-long-enough-token' });
+      assert.equal(pushed.status, 200);
+    } finally {
+      if (prevViewerUsers === undefined) delete process.env.MONITORING_VIEWER_USERS;
+      else process.env.MONITORING_VIEWER_USERS = prevViewerUsers;
+    }
   });
 
   test('proxy mode with AUTH_PROXY_SHARED_SECRET rejects missing or spoofed secret headers with 401', async () => {
-    const { id } = await add({ token: 'a-long-enough-token' }, 'push');
-    app = createApp(platform, {
-      auth: {
-        mode: 'proxy',
-        userHeader: 'x-auth-request-user',
-        sharedSecret: 'proxy-shared-secret-value',
-        sharedSecretHeader: 'x-auth-proxy-secret',
-      },
-    });
+    const prevViewerUsers = process.env.MONITORING_VIEWER_USERS;
+    process.env.MONITORING_VIEWER_USERS = 'alice';
+    try {
+      const { id } = await add({ token: 'a-long-enough-token' }, 'push');
+      app = createApp(platform, {
+        auth: {
+          mode: 'proxy',
+          userHeader: 'x-auth-request-user',
+          sharedSecret: 'proxy-shared-secret-value',
+          sharedSecretHeader: 'x-auth-proxy-secret',
+        },
+      });
 
-    const missingSecret = await call('/api/topology', 'GET', undefined, {
-      host: 'viz.example',
-      'x-auth-request-user': 'alice',
-    });
-    assert.equal(missingSecret.status, 401);
+      const missingSecret = await call('/api/topology', 'GET', undefined, {
+        host: 'viz.example',
+        'x-auth-request-user': 'alice',
+      });
+      assert.equal(missingSecret.status, 401);
 
-    const wrongSecret = await call('/api/topology', 'GET', undefined, {
-      host: 'viz.example',
-      'x-auth-request-user': 'alice',
-      'x-auth-proxy-secret': 'spoofed-secret',
-    });
-    assert.equal(wrongSecret.status, 401);
+      const wrongSecret = await call('/api/topology', 'GET', undefined, {
+        host: 'viz.example',
+        'x-auth-request-user': 'alice',
+        'x-auth-proxy-secret': 'spoofed-secret',
+      });
+      assert.equal(wrongSecret.status, 401);
 
-    const validSecret = await call('/api/topology', 'GET', undefined, {
-      host: 'viz.example',
-      'x-auth-request-user': 'alice',
-      'x-auth-proxy-secret': 'proxy-shared-secret-value',
-    });
-    assert.equal(validSecret.status, 200);
+      const validSecret = await call('/api/topology', 'GET', undefined, {
+        host: 'viz.example',
+        'x-auth-request-user': 'alice',
+        'x-auth-proxy-secret': 'proxy-shared-secret-value',
+      });
+      assert.equal(validSecret.status, 200);
 
-    const health = await call('/healthz', 'GET', undefined, { host: 'viz.example' });
-    assert.equal(health.status, 200);
+      const health = await call('/healthz', 'GET', undefined, { host: 'viz.example' });
+      assert.equal(health.status, 200);
 
-    const pushed = await call(
-      `/api/push/${id}`,
-      'PUT',
-      { entities: [] },
-      { host: 'viz.example', authorization: 'Bearer a-long-enough-token' },
-    );
-    assert.equal(pushed.status, 200);
+      const pushed = await call(
+        `/api/push/${id}`,
+        'PUT',
+        { entities: [] },
+        { host: 'viz.example', authorization: 'Bearer a-long-enough-token' },
+      );
+      assert.equal(pushed.status, 200);
+    } finally {
+      if (prevViewerUsers === undefined) delete process.env.MONITORING_VIEWER_USERS;
+      else process.env.MONITORING_VIEWER_USERS = prevViewerUsers;
+    }
   });
 
   test('proxy mode with AUTH_PROXY_SHARED_SECRET allows bearer-only PUT /api/push/:id without proxy headers while rejecting invalid bearer tokens and unauthenticated topology calls', async () => {
@@ -382,7 +401,7 @@ describe('access', () => {
         'x-auth-request-groups': 'admin',
       });
       assert.equal(unmappedActor.status, 200);
-      assert.equal(((await unmappedActor.json()) as { role: string }).role, 'viewer');
+      assert.equal(((await unmappedActor.json()) as { role: string }).role, 'none');
 
       const deniedCreate = await call(
         '/api/connectors',
@@ -430,9 +449,24 @@ describe('access', () => {
     }
   });
 
-  test('proxy mode without a user header allows requests with any Host header', async () => {
-    app = createApp(platform, { auth: { mode: 'proxy' } });
-    assert.equal((await call('/api/topology', 'GET', undefined, { host: 'viz.internal:4680' })).status, 200);
+  test('proxy mode requires user header and denies unmapped identities by default', async () => {
+    const prevViewerUsers = process.env.MONITORING_VIEWER_USERS;
+    process.env.MONITORING_VIEWER_USERS = 'viewer-user';
+    try {
+      app = createApp(platform, { auth: { mode: 'proxy', userHeader: 'x-forwarded-user' } });
+      assert.equal((await call('/api/topology', 'GET', undefined, { host: 'viz.internal:4680' })).status, 401);
+      assert.equal(
+        (await call('/api/topology', 'GET', undefined, { host: 'viz.internal:4680', 'x-forwarded-user': 'unmapped' })).status,
+        403,
+      );
+      assert.equal(
+        (await call('/api/topology', 'GET', undefined, { host: 'viz.internal:4680', 'x-forwarded-user': 'viewer-user' })).status,
+        200,
+      );
+    } finally {
+      if (prevViewerUsers === undefined) delete process.env.MONITORING_VIEWER_USERS;
+      else process.env.MONITORING_VIEWER_USERS = prevViewerUsers;
+    }
   });
 
   test('proxy mode compares Origin against X-Forwarded-Host when present', async () => {

@@ -21,11 +21,11 @@ export const unifi: ConnectorDefinition = {
     { key: 'password', label: 'Password', type: 'secret', required: true },
     { key: 'site', label: 'Site', type: 'text', default: 'default', help: 'The site ID from the address bar, not its display name.' },
     { key: 'clients', label: 'Include connected clients', type: 'boolean', default: true },
-    { key: 'insecure', label: 'Accept a self-signed certificate', type: 'boolean', default: true, help: 'UniFi consoles use one unless you replaced it.' },
+    { key: 'insecure', label: 'Accept a self-signed certificate', type: 'boolean', default: false, help: 'Disabled by default for TLS verification. Prefer a trusted CA certificate.' },
   ],
   async collect({ config, signal }) {
     const base = text(config, 'url').replace(/\/$/, '');
-    const tls = { insecure: config.insecure !== false };
+    const tls = { insecure: config.insecure === true };
     const login = (path: string) => request(base + path, { method: 'POST', body: { username: text(config, 'username'), password: text(config, 'password') }, tls, signal });
     let prefix = '/proxy/network';
     const reply = await login('/api/auth/login').catch((error) => {

@@ -4,6 +4,7 @@ import { IAMClient, paginateGetAccountAuthorizationDetails } from '@aws-sdk/clie
 import { LambdaClient, paginateListFunctions } from '@aws-sdk/client-lambda';
 import { paginateDescribeDBInstances, RDSClient } from '@aws-sdk/client-rds';
 import { fromNodeProviderChain, fromTemporaryCredentials } from '@aws-sdk/credential-providers';
+import { assertLocalHostAccessAllowed } from '../egress.ts';
 import { hostsInEnvironment, macKey } from '../net.ts';
 import { awsAccess, type AccountDetails } from './aws-access.ts';
 import { facts, list, optional, text, type CollectContext, type Config, type ConnectorDefinition, type FoundEntity, type FoundLink, type Snapshot } from './contract.ts';
@@ -15,6 +16,9 @@ function credentials(config: Config) {
   const accessKeyId = text(config, 'accessKeyId');
   const secretAccessKey = text(config, 'secretAccessKey');
   const roleArn = text(config, 'roleArn');
+  if (!accessKeyId) {
+    assertLocalHostAccessAllowed('Ambient AWS host/profile credentials');
+  }
   const base = accessKeyId ? { accessKeyId, secretAccessKey } : fromNodeProviderChain({ profile: text(config, 'profile') || undefined });
   return roleArn ? fromTemporaryCredentials({ masterCredentials: base, params: { RoleArn: roleArn, RoleSessionName: 'platform-visualizer', ExternalId: text(config, 'externalId') || undefined } }) : base;
 }

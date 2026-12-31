@@ -1,4 +1,5 @@
 import { hostname } from 'node:os';
+import { assertLocalHostAccessAllowed } from '../egress.ts';
 import { classify, ipv4Cidr, listenAddress, macKey, normalizeAddress, splitHostPort, uuidKey } from '../net.ts';
 import { run, sshArgs } from '../io.ts';
 import { facts, text, type ConnectorDefinition, type FoundEntity, type FoundLink, type Snapshot } from './contract.ts';
@@ -243,7 +244,14 @@ export const linux: ConnectorDefinition = {
   async collect({ config, signal, warn }) {
     const destination = text(config, 'destination');
     const input = script(config.sudo ? 'sudo -n' : '');
-    const identityFile = text(config, 'identityFile').replace(/^~(?=\/)/, process.env.HOME ?? '~');
+    const rawIdentityFile = text(config, 'identityFile');
+    if (rawIdentityFile) {
+      assertLocalHostAccessAllowed('Local SSH identity file access');
+    }
+    if (!destination) {
+      assertLocalHostAccessAllowed('Local Linux host shell inspection');
+    }
+    const identityFile = rawIdentityFile.replace(/^~(?=\/)/, process.env.HOME ?? '~');
     const output = destination
       ? await run('ssh', [...sshArgs(destination, identityFile), 'sh -s'], { input, signal }).catch((error: Error) => {
           throw /host key verification failed/i.test(error.message)

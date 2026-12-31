@@ -628,9 +628,18 @@ test('mode escalation, namespace policy, roles, remediated_unverified, and enter
     isNamespaceAllowed('prod', { allowedNamespaces: ['prod'], deniedNamespaces: ['kube-system'] }),
     true,
   );
+  // Protected system namespaces and deniedNamespaces ALWAYS take precedence over allowedNamespaces
   assert.equal(
     isNamespaceAllowed('kube-system', { allowedNamespaces: ['kube-system'], deniedNamespaces: ['kube-system'] }),
-    true,
+    false,
+  );
+  assert.equal(
+    isNamespaceAllowed('platform-visualizer', { allowedNamespaces: ['platform-visualizer'], deniedNamespaces: [] }),
+    false,
+  );
+  assert.equal(
+    isNamespaceAllowed('payments', { allowedNamespaces: ['payments'], deniedNamespaces: ['payments'] }),
+    false,
   );
 
   assert.equal(hasMonitoringRole('admin', 'approver'), true);
@@ -698,7 +707,7 @@ test('Store enforces optimistic concurrency, quarantines corrupt rows, commits a
   const rawDb = new DatabaseSync(join(directory, 'platform-visualizer.db'));
   try {
     const versionRow = rawDb.prepare('PRAGMA user_version').get() as { user_version: number };
-    assert.equal(versionRow.user_version, 7);
+    assert.equal(versionRow.user_version, 8);
     rawDb
       .prepare(
         "INSERT INTO incidents (id, entity_id, status, opened_at, updated_at, version, incident) VALUES ('inc-corrupt-json', 'e1', 'open', '2026-01-01T10:00:00Z', '2026-01-01T10:03:00Z', 1, '{not-json')",
@@ -1294,24 +1303,35 @@ users: [{ name: u1, user: { exec: { apiVersion: client.authentication.k8s.io/v1,
 `;
   const prevExecFlag = process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG;
   const prevAllowExec = process.env.KUBECONFIG_ALLOW_EXEC;
+  const prevFileRefFlag = process.env.KUBECONFIG_DISALLOW_FILE_REFS;
+  const prevLocalHost = process.env.PV_ALLOW_LOCAL_HOST_ACCESS;
   delete process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG;
   delete process.env.KUBECONFIG_ALLOW_EXEC;
+  delete process.env.KUBECONFIG_DISALLOW_FILE_REFS;
+  delete process.env.PV_ALLOW_LOCAL_HOST_ACCESS;
   try {
-    // Inline kubeconfig with user.exec is denied by default
+    // Exec credential plugins are disabled by default (both inline and file-based)
+    await assert.rejects(
+      readKubeconfig(execConfig, '', directory, undefined, { inlineSource: true }),
+      /exec credential plugins are disabled/,
+    );
+    await assert.rejects(
+      connectionFromConnectorConfig({ kubeconfig: execConfig }, undefined, 'read'),
+      /exec credential plugins are disabled/,
+    );
+    await assert.rejects(
+      connectionFromConnectorConfig({ remediationKubeconfig: execConfig }, undefined, 'write'),
+      /exec credential plugins are disabled/,
+    );
+
+    // Even when MONITORING_DISALLOW_EXEC_KUBECONFIG=false, inline user.exec still requires KUBECONFIG_ALLOW_EXEC=true
+    process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG = 'false';
     await assert.rejects(
       readKubeconfig(execConfig, '', directory, undefined, { inlineSource: true }),
       /KUBECONFIG_ALLOW_EXEC=true/,
     );
-    await assert.rejects(
-      connectionFromConnectorConfig({ kubeconfig: execConfig }, undefined, 'read'),
-      /KUBECONFIG_ALLOW_EXEC=true/,
-    );
-    await assert.rejects(
-      connectionFromConnectorConfig({ remediationKubeconfig: execConfig }, undefined, 'write'),
-      /KUBECONFIG_ALLOW_EXEC=true/,
-    );
 
-    // Explicitly setting KUBECONFIG_ALLOW_EXEC=true allows inline user.exec
+    // Explicitly setting MONITORING_DISALLOW_EXEC_KUBECONFIG=false + KUBECONFIG_ALLOW_EXEC=true allows inline user.exec
     process.env.KUBECONFIG_ALLOW_EXEC = 'true';
     const allowedInline = await readKubeconfig(execConfig, '', directory, undefined, { inlineSource: true });
     assert.equal(allowedInline.headers.authorization, 'Bearer tok');
@@ -1322,21 +1342,25 @@ users: [{ name: u1, user: { exec: { apiVersion: client.authentication.k8s.io/v1,
     process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG = 'true';
     await assert.rejects(
       readKubeconfig(execConfig, '', directory),
-      /MONITORING_DISALLOW_EXEC_KUBECONFIG=true/,
+      /MONITORING_DISALLOW_EXEC_KUBECONFIG/,
     );
     await assert.rejects(
       readKubeconfig(execConfig, '', directory, undefined, { inlineSource: true }),
-      /MONITORING_DISALLOW_EXEC_KUBECONFIG=true/,
+      /MONITORING_DISALLOW_EXEC_KUBECONFIG/,
     );
     await assert.rejects(
       connectionFromConnectorConfig({ remediationKubeconfig: execConfig }, undefined, 'write'),
-      /MONITORING_DISALLOW_EXEC_KUBECONFIG=true/,
+      /MONITORING_DISALLOW_EXEC_KUBECONFIG/,
     );
   } finally {
     if (prevExecFlag === undefined) delete process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG;
     else process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG = prevExecFlag;
     if (prevAllowExec === undefined) delete process.env.KUBECONFIG_ALLOW_EXEC;
     else process.env.KUBECONFIG_ALLOW_EXEC = prevAllowExec;
+    if (prevFileRefFlag === undefined) delete process.env.KUBECONFIG_DISALLOW_FILE_REFS;
+    else process.env.KUBECONFIG_DISALLOW_FILE_REFS = prevFileRefFlag;
+    if (prevLocalHost === undefined) delete process.env.PV_ALLOW_LOCAL_HOST_ACCESS;
+    else process.env.PV_ALLOW_LOCAL_HOST_ACCESS = prevLocalHost;
   }
 
   const fileRefTokenConfig = `
@@ -1358,31 +1382,39 @@ clusters: [{ name: c1, cluster: { server: "https://k8s.local:6443", certificate-
 users: [{ name: u1, user: { token: "inline-tok" } }]
 `;
 
-  // File-based kubeconfig still allows tokenFile when not inline
-  const diskConn = await readKubeconfig(fileRefTokenConfig, '', directory);
-  assert.equal(diskConn.headers.authorization, 'Bearer top-secret-file-contents');
-
-  // Inline pasted kubeconfig rejects tokenFile and certificate-authority file references
+  // File refs are blocked by default even on file-based kubeconfigs; explicit opt-in allows local tokenFile
   await assert.rejects(
-    readKubeconfig(fileRefTokenConfig, '', directory, undefined, { inlineSource: true }),
-    /tokenFile.*not allowed/i,
-  );
-  await assert.rejects(
-    readKubeconfig(fileRefCaConfig, '', directory, undefined, { inlineSource: true }),
-    /certificate-authority.*not allowed/i,
+    readKubeconfig(fileRefTokenConfig, '', directory),
+    /KUBECONFIG_DISALLOW_FILE_REFS/,
   );
 
-  // KUBECONFIG_DISALLOW_FILE_REFS=true rejects file references even without inlineSource
-  const prevFileRefFlag = process.env.KUBECONFIG_DISALLOW_FILE_REFS;
-  process.env.KUBECONFIG_DISALLOW_FILE_REFS = 'true';
+  process.env.KUBECONFIG_DISALLOW_FILE_REFS = 'false';
+  process.env.PV_ALLOW_LOCAL_HOST_ACCESS = 'true';
   try {
+    const diskConn = await readKubeconfig(fileRefTokenConfig, '', directory);
+    assert.equal(diskConn.headers.authorization, 'Bearer top-secret-file-contents');
+
+    // Inline pasted kubeconfig STILL rejects tokenFile and certificate-authority file references
+    await assert.rejects(
+      readKubeconfig(fileRefTokenConfig, '', directory, undefined, { inlineSource: true }),
+      /tokenFile.*not allowed/i,
+    );
+    await assert.rejects(
+      readKubeconfig(fileRefCaConfig, '', directory, undefined, { inlineSource: true }),
+      /certificate-authority.*not allowed/i,
+    );
+
+    // KUBECONFIG_DISALLOW_FILE_REFS=true rejects file references even without inlineSource
+    process.env.KUBECONFIG_DISALLOW_FILE_REFS = 'true';
     await assert.rejects(
       readKubeconfig(fileRefTokenConfig, '', directory),
-      /KUBECONFIG_DISALLOW_FILE_REFS=true/,
+      /KUBECONFIG_DISALLOW_FILE_REFS/,
     );
   } finally {
     if (prevFileRefFlag === undefined) delete process.env.KUBECONFIG_DISALLOW_FILE_REFS;
     else process.env.KUBECONFIG_DISALLOW_FILE_REFS = prevFileRefFlag;
+    if (prevLocalHost === undefined) delete process.env.PV_ALLOW_LOCAL_HOST_ACCESS;
+    else process.env.PV_ALLOW_LOCAL_HOST_ACCESS = prevLocalHost;
   }
 
   // Inline base64 *-data and inline token remain allowed with inlineSource: true
@@ -1400,11 +1432,19 @@ test('io.request enforces maxBytes limit on incoming responses', async () => {
   const address = server.address();
   assert.ok(address && typeof address === 'object');
   const url = `http://127.0.0.1:${address.port}/big`;
+  const prevLoopback = process.env.PV_ALLOW_LOOPBACK_EGRESS;
+  const prevInsecure = process.env.PV_ALLOW_INSECURE_TLS;
+  process.env.PV_ALLOW_LOOPBACK_EGRESS = 'true';
+  process.env.PV_ALLOW_INSECURE_TLS = 'true';
   try {
     await assert.rejects(request(url, { maxBytes: 512 }), /exceeded the 512 byte limit/);
     const ok = await request(url, { maxBytes: 4096 });
     assert.equal(ok.body.byteLength, 2048);
   } finally {
+    if (prevLoopback === undefined) delete process.env.PV_ALLOW_LOOPBACK_EGRESS;
+    else process.env.PV_ALLOW_LOOPBACK_EGRESS = prevLoopback;
+    if (prevInsecure === undefined) delete process.env.PV_ALLOW_INSECURE_TLS;
+    else process.env.PV_ALLOW_INSECURE_TLS = prevInsecure;
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
@@ -2009,7 +2049,7 @@ test('Round 9 / Astra R8 P1-3: v6 -> v7 migration paginates >250 incidents via b
       const checkDb = new DatabaseSync(join(batchDir, 'platform-visualizer.db'));
       try {
         const ver = checkDb.prepare('PRAGMA user_version').get() as { user_version: number };
-        assert.equal(ver.user_version, 7, 'schema must migrate to version 7');
+        assert.equal(ver.user_version, 8, 'schema must migrate to latest version 8');
         const count = checkDb.prepare('SELECT COUNT(*) AS n FROM incidents').get() as { n: number };
         assert.equal(count.n, totalIncidents);
         const leaked = checkDb

@@ -346,6 +346,7 @@ test('monitoring config and playbook CRUD (create, update, built-in override & r
     enabled: false,
     cooldownMinutes: 5,
     autoResolveOnRecovery: false,
+    updatedBy: 'local-operator',
   });
 
   const listRes = await api('playbooks');
@@ -739,12 +740,13 @@ test('RBAC roles, anti-escalation, separate approver, disabled playbook rejectio
 
   app = createApp(platform, { auth: { mode: 'proxy', userHeader: 'x-user' } });
 
-  // Viewer can read actor, incidents, audit -> 200; denied on troubleshoot & config update -> 403
+  // Viewer can read actor & incidents -> 200; denied on troubleshoot, config update, and audit log -> 403
   const actorRes = await api('actor', 'GET', undefined, { 'x-user': 'valerie', 'x-role': 'viewer' });
   assert.equal(actorRes.status, 200);
   assert.deepEqual(await actorRes.json(), {
     actor: 'valerie',
     role: 'viewer',
+    roles: ['viewer'],
     authMode: 'proxy',
     verifiedIdentity: true,
   });
@@ -815,8 +817,10 @@ test('RBAC roles, anti-escalation, separate approver, disabled playbook rejectio
   assert.equal(approved.status, 'resolved');
   assert.equal(approved.approvedBy, 'alice');
 
-  // Audit log records denials + trigger + approval with actor and role
-  const auditRes = await api('audit', 'GET', undefined, { 'x-user': 'valerie', 'x-role': 'viewer' });
+  // Viewer cannot read audit log -> 403; auditor/admin can read audit log -> 200
+  const viewerAuditRes = await api('audit', 'GET', undefined, { 'x-user': 'valerie', 'x-role': 'viewer' });
+  assert.equal(viewerAuditRes.status, 403);
+  const auditRes = await api('audit', 'GET', undefined, { 'x-user': 'audrey', 'x-role': 'auditor' });
   assert.equal(auditRes.status, 200);
   const auditEvents = (await auditRes.json()) as AuditEvent[];
   assert.ok(auditEvents.some((e) => e.actor === 'valerie' && e.outcome === 'denied'));
@@ -2102,9 +2106,15 @@ test('GET /api/monitoring/audit?outcome= filters out denials and validates outco
       assert.equal(denyRes.status, 403);
     }
 
+    // Viewer is denied access to audit log -> 403; auditor/admin can query filtered outcomes -> 200
+    const viewerBlocked = await proxyApp.request('http://localhost/api/monitoring/audit?outcome=succeeded', {
+      headers: { host: 'localhost', 'x-user': 'valerie', 'x-roles': 'viewer' },
+    });
+    assert.equal(viewerBlocked.status, 403);
+
     // Filtered ?outcome=succeeded excludes all denials and returns hash-chained operational records
     const succeededRes = await proxyApp.request('http://localhost/api/monitoring/audit?outcome=succeeded', {
-      headers: { host: 'localhost', 'x-user': 'valerie', 'x-roles': 'viewer' },
+      headers: { host: 'localhost', 'x-user': 'audrey', 'x-roles': 'auditor' },
     });
     assert.equal(succeededRes.status, 200);
     const succeededEvents = (await succeededRes.json()) as AuditEvent[];
@@ -2114,17 +2124,18 @@ test('GET /api/monitoring/audit?outcome= filters out denials and validates outco
 
     // Filtered ?outcome=denied returns only coalesced denials with count=10
     const deniedRes = await proxyApp.request('http://localhost/api/monitoring/audit?outcome=denied', {
-      headers: { host: 'localhost', 'x-user': 'valerie', 'x-roles': 'viewer' },
+      headers: { host: 'localhost', 'x-user': 'audrey', 'x-roles': 'auditor' },
     });
     assert.equal(deniedRes.status, 200);
     const deniedEvents = (await deniedRes.json()) as AuditEvent[];
-    assert.equal(deniedEvents.length, 1);
-    assert.equal(deniedEvents[0]!.actor, 'valerie');
-    assert.equal(deniedEvents[0]!.metadata?.coalescedCount, 10);
+    const configDenial = deniedEvents.find((e) => e.action === 'monitoring.config.update');
+    assert.ok(configDenial);
+    assert.equal(configDenial.actor, 'valerie');
+    assert.equal(configDenial.metadata?.coalescedCount, 10);
 
     // Invalid outcome returns 400
     const badRes = await proxyApp.request('http://localhost/api/monitoring/audit?outcome=unknown', {
-      headers: { host: 'localhost', 'x-user': 'valerie', 'x-roles': 'viewer' },
+      headers: { host: 'localhost', 'x-user': 'audrey', 'x-roles': 'auditor' },
     });
     assert.equal(badRes.status, 400);
   } finally {
@@ -5004,7 +5015,7 @@ test('Round 8 / Astra P1-4: v6 -> v7 SQLite migration scrubs historical unredact
     const verifyDb = new DatabaseSync(join(v6Dir, 'platform-visualizer.db'));
     try {
       const ver = verifyDb.prepare('PRAGMA user_version').get() as { user_version: number };
-      assert.equal(ver.user_version, 7, 'database must migrate to schema version 7');
+      assert.equal(ver.user_version, 8, 'database must migrate to latest schema version 8');
       const row = verifyDb.prepare('SELECT incident FROM incidents WHERE id = ?').get('inc-v6-secret') as {
         incident: string;
       };

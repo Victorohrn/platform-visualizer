@@ -2,6 +2,7 @@ import { createSign } from 'node:crypto';
 import { isIPv4 } from 'node:net';
 import { nameSome, type IdentityKind, type Level } from '../../shared/access.ts';
 import type { Kind } from '../../shared/model.ts';
+import { assertLocalHostAccessAllowed } from '../egress.ts';
 import { requestJson, run } from '../io.ts';
 import { hostsInEnvironment, macKey } from '../net.ts';
 import { parseJson } from '../parse.ts';
@@ -198,6 +199,9 @@ export const gcp: ConnectorDefinition = {
     const { config, signal, warn } = context;
     const project = text(config, 'project');
     const key = text(config, 'serviceAccount');
+    if (!key) {
+      assertLocalHostAccessAllowed('Ambient Google Cloud CLI ("gcloud") credentials');
+    }
     const token = key ? await serviceAccountToken(key, signal) : (await run('gcloud', ['auth', 'print-access-token'], { signal })).trim();
     const headers = { authorization: `Bearer ${token}`, 'x-goog-user-project': project };
     const list = async <T>(contentType: string, assetTypes: string[]): Promise<T[]> => {

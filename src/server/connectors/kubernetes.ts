@@ -1,8 +1,12 @@
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { Status } from '../../shared/model.ts';
+import {
+  isExecKubeconfigDisallowed,
+  isKubeconfigFileRefsDisallowed,
+  safeReadLocalFile,
+} from '../egress.ts';
 import { requestJson, run, type RequestOptions } from '../io.ts';
 import { parseJson, parseYaml } from '../parse.ts';
 import { classify, hostsInEnvironment, uuidKey } from '../net.ts';
@@ -53,7 +57,7 @@ export async function readKubeconfig(
   const user = config.users?.find((u) => u.name === context.user)?.user ?? {};
 
   const disallowFileRefs =
-    process.env.KUBECONFIG_DISALLOW_FILE_REFS === 'true' ||
+    isKubeconfigFileRefsDisallowed() ||
     options?.allowFileRefs === false ||
     (options?.inlineSource === true && options?.allowFileRefs !== true);
 
@@ -62,10 +66,10 @@ export async function readKubeconfig(
     if (holder[key]) {
       if (disallowFileRefs) {
         throw new Error(
-          `Kubeconfig file reference "${key}" is not allowed for inline kubeconfigs or when KUBECONFIG_DISALLOW_FILE_REFS=true. Embed "${key}-data" inline instead.`,
+          `Kubeconfig file reference "${key}" is not allowed (KUBECONFIG_DISALLOW_FILE_REFS is enabled by default). Embed "${key}-data" inline instead.`,
         );
       }
-      return readFile(resolve(baseDirectory, String(holder[key])), 'utf8');
+      return safeReadLocalFile(resolve(baseDirectory, String(holder[key])), `Kubeconfig file reference "${key}"`);
     }
     return undefined;
   };
@@ -75,15 +79,15 @@ export async function readKubeconfig(
   if (!token && user.tokenFile) {
     if (disallowFileRefs) {
       throw new Error(
-        'Kubeconfig file reference "tokenFile" is not allowed for inline kubeconfigs or when KUBECONFIG_DISALLOW_FILE_REFS=true. Embed "token" inline instead.',
+        'Kubeconfig file reference "tokenFile" is not allowed (KUBECONFIG_DISALLOW_FILE_REFS is enabled by default). Embed "token" inline instead.',
       );
     }
-    token = (await readFile(resolve(baseDirectory, String(user.tokenFile)), 'utf8')).trim();
+    token = (await safeReadLocalFile(resolve(baseDirectory, String(user.tokenFile)), 'Kubeconfig tokenFile reading')).trim();
   }
   if (user.exec) {
-    if (process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG === 'true') {
+    if (isExecKubeconfigDisallowed()) {
       throw new Error(
-        'Kubeconfig exec credential plugins are disabled by MONITORING_DISALLOW_EXEC_KUBECONFIG=true.',
+        'Kubeconfig exec credential plugins are disabled by default (set MONITORING_DISALLOW_EXEC_KUBECONFIG=false only in non-enterprise environments).',
       );
     }
     if (options?.inlineSource === true && process.env.KUBECONFIG_ALLOW_EXEC !== 'true') {
@@ -124,18 +128,30 @@ export const kubernetes: ConnectorDefinition = {
     const { config, signal } = context;
     const inlineKubeconfig = text(config, 'kubeconfig');
     const path = (text(config, 'path') || DEFAULT_KUBECONFIG).replace(/^~(?=\/)/, homedir());
+    if (!inlineKubeconfig && isKubeconfigFileRefsDisallowed()) {
+      throw new Error(
+        'Local kubeconfig file path loading is disabled by KUBECONFIG_DISALLOW_FILE_REFS (default). Provide an inline kubeconfig (or env:PV_* reference) instead.',
+      );
+    }
+    const source = inlineKubeconfig || (await safeReadLocalFile(path, 'Local kubeconfig file reading'));
     const connection = await readKubeconfig(
-      inlineKubeconfig || (await readFile(path, 'utf8')),
+      source,
       text(config, 'context'),
       dirname(path),
       signal,
       { inlineSource: Boolean(inlineKubeconfig) },
     );
 
+    const MAX_K8S_LIST_PAGES = 200;
     const all = async <T>(resource: string): Promise<T[]> => {
       const items: T[] = [];
       let next: string | undefined;
+      let pages = 0;
       do {
+        pages += 1;
+        if (pages > MAX_K8S_LIST_PAGES) {
+          throw new Error(`Kubernetes API pagination for ${resource} exceeded ${MAX_K8S_LIST_PAGES} pages.`);
+        }
         const query = new URLSearchParams({ limit: '500', ...(next ? { continue: next } : {}) });
         const page = await requestJson<{ items: T[]; metadata: { continue?: string } }>(`${connection.server}${resource}?${query}`, { ...connection, signal });
         items.push(...page.items);
@@ -285,7 +301,12 @@ export const kubernetes: ConnectorDefinition = {
   },
   async detect() {
     if (!existsSync(DEFAULT_KUBECONFIG)) return undefined;
-    const current = parseYaml<{ 'current-context'?: string } | null>('The kubeconfig', await readFile(DEFAULT_KUBECONFIG, 'utf8'))?.['current-context'];
-    return current ? { name: current, reason: `Current context in ${DEFAULT_KUBECONFIG}`, config: { path: DEFAULT_KUBECONFIG, exclude: 'kube-system kube-public kube-node-lease' } } : undefined;
+    try {
+      const content = await safeReadLocalFile(DEFAULT_KUBECONFIG, 'Local kubeconfig auto-detection');
+      const current = parseYaml<{ 'current-context'?: string } | null>('The kubeconfig', content)?.['current-context'];
+      return current ? { name: current, reason: `Current context in ${DEFAULT_KUBECONFIG}`, config: { path: DEFAULT_KUBECONFIG, exclude: 'kube-system kube-public kube-node-lease' } } : undefined;
+    } catch {
+      return undefined;
+    }
   },
 };

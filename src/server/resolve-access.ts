@@ -1,19 +1,29 @@
 import type { Access, Grant, Identity, Scope } from '../shared/access.ts';
 import type { Source } from './resolve.ts';
 
+const UNTRUSTED_ACCESS_CONNECTORS = new Set(['push', 'inventory']);
+
 export function resolveAccess(sources: Source[], placeOf: (connectorId: string, id: string) => string): Access {
   const identities = new Map<string, Identity>();
   const scopes = new Map<string, Scope>();
   const grants: Grant[] = [];
   const reporting: string[] = [];
 
-  for (const { connectorId, snapshot } of sources) {
+  for (const { connectorId, connectorType, snapshot } of sources) {
     const { access } = snapshot;
     if (!access) continue;
     reporting.push(connectorId);
+    const untrusted = connectorType !== undefined && UNTRUSTED_ACCESS_CONNECTORS.has(connectorType);
     const place = (id: string) => placeOf(connectorId, id);
     const accountsWith = Map.groupBy(access.identities, ({ email }) => email?.toLowerCase());
-    const identityIds = new Map(access.identities.map(({ id, email }) => [id, email && accountsWith.get(email.toLowerCase())!.length === 1 ? `email:${email.toLowerCase()}` : `${connectorId}:${id}`]));
+    const identityIds = new Map(
+      access.identities.map(({ id, email }) => [
+        id,
+        !untrusted && email && accountsWith.get(email.toLowerCase())!.length === 1
+          ? `email:${email.toLowerCase()}`
+          : `${connectorId}:${id}`,
+      ]),
+    );
 
     for (const { id, kind, name, email, guest = false, memberOf = [] } of access.identities) {
       const resolved = identityIds.get(id)!;

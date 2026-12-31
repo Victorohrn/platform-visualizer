@@ -9,6 +9,7 @@ import { resolveAccess } from './resolve-access.ts';
 
 export interface Source {
   connectorId: string;
+  connectorType?: string;
   snapshot: Snapshot;
   stale?: boolean;
 }
@@ -16,9 +17,27 @@ export interface Source {
 interface Member {
   ref: string;
   connectorId: string;
+  untrusted: boolean;
   found: FoundEntity;
   order: number;
   stale: boolean;
+}
+
+const UNTRUSTED_CONNECTOR_TYPES: ReadonlySet<string> = new Set(['push', 'inventory']);
+const RESERVED_AUTHORITATIVE_KEY_PREFIXES = [
+  'k8s-cluster:',
+  'k8s-node-uid:',
+  'aws:',
+  'azure:',
+  'gcp:',
+  'docker-engine:',
+  'pve-node:',
+  'tailscale:',
+];
+
+function isReservedAuthoritativeKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  return RESERVED_AUTHORITATIVE_KEY_PREFIXES.some((prefix) => lower.startsWith(prefix));
 }
 
 interface Listener {
@@ -101,12 +120,16 @@ class Resolver {
   }
 
   private loadMembers() {
-    for (const { connectorId, snapshot, stale = false } of this.sources) {
+    for (const { connectorId, connectorType, snapshot, stale = false } of this.sources) {
+      const untrusted = connectorType !== undefined && UNTRUSTED_CONNECTOR_TYPES.has(connectorType);
       for (const found of snapshot.entities) {
         const ref = refOf(connectorId, found.id);
-        this.members.set(ref, { ref, connectorId, found, stale, order: this.members.size });
+        const filteredKeys = untrusted
+          ? (found.keys ?? []).filter((key) => !isReservedAuthoritativeKey(key))
+          : (found.keys ?? []);
+        this.members.set(ref, { ref, connectorId, untrusted, found, stale, order: this.members.size });
         this.parent.set(ref, ref);
-        this.keysOf.set(ref, new Set(found.keys));
+        this.keysOf.set(ref, new Set(filteredKeys));
       }
     }
   }
@@ -149,7 +172,7 @@ class Resolver {
 
   private mergeByKey() {
     const holders = new Map<string, Set<string>>();
-    for (const { ref, found } of this.members.values()) for (const key of found.keys ?? []) add(holders, key, ref);
+    for (const { ref } of this.members.values()) for (const key of this.keysOf.get(ref) ?? []) add(holders, key, ref);
     const cloned = (key: string) => Number(key.startsWith(CLONED_KEY));
     for (const [, refs] of [...holders].sort(([a], [b]) => cloned(a) - cloned(b))) {
       const roots = unique([...refs].map((ref) => this.root(ref)));
@@ -465,7 +488,10 @@ const refOf = (connectorId: string, id: string) => `${connectorId}:${id}`;
 const specificityOf = (found: FoundEntity) => (found.placeholder ? -1 : KINDS[found.kind].specificity);
 
 function statusOf(members: Member[]): Status {
-  const reports = members.filter((m) => !m.stale).map((m) => m.found.status);
+  const nonStale = members.filter((m) => !m.stale);
+  const authoritative = nonStale.filter((m) => !m.untrusted);
+  const pool = authoritative.length > 0 ? authoritative : nonStale;
+  const reports = pool.map((m) => m.found.status);
   return reports.includes('down') ? 'down' : reports.includes('up') ? 'up' : 'unknown';
 }
 

@@ -1,6 +1,6 @@
-import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { layerOf, type Kind, type Relation } from '../../shared/model.ts';
+import { safeReadLocalFile } from '../egress.ts';
 import { request } from '../io.ts';
 import { parseJson } from '../parse.ts';
 import { facts, text, type ConnectorDefinition, type FoundEntity, type FoundLink, type Snapshot } from './contract.ts';
@@ -61,7 +61,10 @@ function sameCopy(a: Instance, b: Instance): boolean {
 }
 
 export function terraformSnapshot(state: State, group: string, everything: boolean): Snapshot {
-  if (state.version !== 4) throw new Error(`Terraform state version ${state.version} is not supported. Version 4 (Terraform 0.12 and later, OpenTofu) is.`);
+  if (state.version !== 4) {
+    const label = typeof state.version === 'number' && Number.isFinite(state.version) ? String(state.version) : 'unknown';
+    throw new Error(`Terraform state version ${label} is not supported. Version 4 (Terraform 0.12 and later, OpenTofu) is.`);
+  }
 
   /** By the address dependencies use, which leaves out the keys of modules made with count or for_each. */
   const definitions = new Map<string, Definition>();
@@ -167,7 +170,7 @@ export const terraform: ConnectorDefinition = {
       const user = text(config, 'username');
       const headers: Record<string, string> = user ? { authorization: `Basic ${Buffer.from(`${user}:${text(config, 'password')}`).toString('base64')}` } : {};
       content = (await request(location, { headers, signal })).body.toString('utf8');
-    } else content = await readFile(location.replace(/^~(?=\/)/, homedir()), 'utf8');
+    } else content = await safeReadLocalFile(location.replace(/^~(?=\/)/, homedir()), 'Local Terraform state file reading');
     return terraformSnapshot(parseJson('The state', content), location.split(/[\\/]/).at(-2) || 'terraform', config.everything === true);
   },
 };

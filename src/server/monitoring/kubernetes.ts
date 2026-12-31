@@ -1,8 +1,13 @@
-import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { messageOf, text, type Config } from '../connectors/contract.ts';
 import { readKubeconfig } from '../connectors/kubernetes.ts';
+import { isEnterpriseMode } from '../crypto.ts';
+import {
+  isExecKubeconfigDisallowed,
+  isKubeconfigFileRefsDisallowed,
+  safeReadLocalFile,
+} from '../egress.ts';
 import { HttpError, request, requestJson, type RequestOptions } from '../io.ts';
 import { parseYaml } from '../parse.ts';
 import { redactText, sha256Hex } from './redact.ts';
@@ -642,7 +647,7 @@ function assertExecAllowed(
   contextName: string,
   options?: { inlineSource?: boolean },
 ): void {
-  const disallowAll = process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG === 'true';
+  const disallowAll = isExecKubeconfigDisallowed();
   const disallowInline =
     options?.inlineSource === true && process.env.KUBECONFIG_ALLOW_EXEC !== 'true';
   if (!disallowAll && !disallowInline) return;
@@ -657,7 +662,9 @@ function assertExecAllowed(
   const user = ctx ? parsed.users?.find((u) => u.name === ctx.user)?.user : undefined;
   if (user?.exec) {
     if (disallowAll) {
-      throw new Error('Kubeconfig exec credential plugins are disabled by MONITORING_DISALLOW_EXEC_KUBECONFIG=true.');
+      throw new Error(
+        'Kubeconfig exec credential plugins are disabled by default (MONITORING_DISALLOW_EXEC_KUBECONFIG=true; set MONITORING_DISALLOW_EXEC_KUBECONFIG=false only in non-enterprise environments).',
+      );
     }
     throw new Error(
       'Kubeconfig exec credential plugins are disabled for inline kubeconfigs by default. Set KUBECONFIG_ALLOW_EXEC=true to allow them, or use a file-based kubeconfig.',
@@ -687,7 +694,7 @@ export async function connectionFromConnectorConfig(
         throw new Error(redactText(messageOf(error)));
       }
     }
-    if (process.env.MONITORING_REQUIRE_SEPARATE_KUBECONFIG === 'true') {
+    if (process.env.MONITORING_REQUIRE_SEPARATE_KUBECONFIG === 'true' || isEnterpriseMode()) {
       throw new KubernetesClientError(
         'MONITORING_REQUIRE_SEPARATE_KUBECONFIG=true requires a dedicated remediationKubeconfig on the Kubernetes connector before executing cluster mutations.',
       );
@@ -697,7 +704,12 @@ export async function connectionFromConnectorConfig(
   const inlineKubeconfig = text(config, 'kubeconfig');
   const inlineSource = Boolean(inlineKubeconfig);
   const path = (text(config, 'path') || DEFAULT_KUBECONFIG).replace(/^~(?=\/)/, homedir());
-  const source = inlineKubeconfig || (await readFile(path, 'utf8'));
+  if (!inlineKubeconfig && isKubeconfigFileRefsDisallowed()) {
+    throw new Error(
+      'Local kubeconfig file path loading is disabled by KUBECONFIG_DISALLOW_FILE_REFS (default). Provide an inline kubeconfig (or env:PV_* reference) instead.',
+    );
+  }
+  const source = inlineKubeconfig || (await safeReadLocalFile(path, 'Local kubeconfig file reading'));
   const contextName = text(config, 'context');
   assertExecAllowed(source, contextName, { inlineSource });
   try {

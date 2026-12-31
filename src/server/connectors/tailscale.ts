@@ -1,3 +1,4 @@
+import { assertLocalHostAccessAllowed } from '../egress.ts';
 import { requestJson, run } from '../io.ts';
 import { ipv4Cidr } from '../net.ts';
 import { facts, text, type ConnectorDefinition, type FoundEntity, type FoundLink, type Snapshot } from './contract.ts';
@@ -33,6 +34,7 @@ export function tailnetSnapshot(tailnet: string, devices: Device[]): Snapshot {
 }
 
 async function localStatus(signal?: AbortSignal) {
+  assertLocalHostAccessAllowed('Local Tailscale CLI inspection');
   const status = JSON.parse(await run('tailscale', ['status', '--json'], { signal, timeoutMs: 10_000 })) as {
     BackendState: string; Self: LocalPeer; Peer?: Record<string, LocalPeer>; CurrentTailnet?: { Name: string };
   };

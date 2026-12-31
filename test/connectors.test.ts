@@ -30,10 +30,17 @@ test('a mistake in a file with secrets is located without quoting it', async () 
       assert.doesNotMatch(error.message, /hunter2/);
       return true;
     });
-  await refuses(kubernetes, { kubeconfig: 'users:\n- name: a\n  user: b\n    token: hunter2' }, /kubeconfig is not valid YAML \(line \d+/);
-  await refuses(gcp, { project: 'p', serviceAccount: 'hunter2' }, /service account key is not valid JSON/);
-  await refuses(terraform, { location: state }, /state is not valid JSON/);
-  await refuses(inventory, { content: 'a: b: hunter2' }, /inventory is not valid YAML \(line 1/);
+  const prevLocal = process.env.PV_ALLOW_LOCAL_HOST_ACCESS;
+  process.env.PV_ALLOW_LOCAL_HOST_ACCESS = 'true';
+  try {
+    await refuses(kubernetes, { kubeconfig: 'users:\n- name: a\n  user: b\n    token: hunter2' }, /kubeconfig is not valid YAML \(line \d+/);
+    await refuses(gcp, { project: 'p', serviceAccount: 'hunter2' }, /service account key is not valid JSON/);
+    await refuses(terraform, { location: state }, /state is not valid JSON/);
+    await refuses(inventory, { content: 'a: b: hunter2' }, /inventory is not valid YAML \(line 1/);
+  } finally {
+    if (prevLocal === undefined) delete process.env.PV_ALLOW_LOCAL_HOST_ACCESS;
+    else process.env.PV_ALLOW_LOCAL_HOST_ACCESS = prevLocal;
+  }
   rmSync(directory, { recursive: true });
 });
 
@@ -192,7 +199,16 @@ users:
   - { name: u1, user: { token: t1 } }
   - { name: u2, user: { exec: { apiVersion: client.authentication.k8s.io/v1, command: echo, args: ['{"status":{"token":"from-exec"}}'] } } }`;
   assert.deepEqual(await readKubeconfig(config, '', '/'), { name: 'a', server: 'https://k8s:6443', tls: { ca: 'CA', cert: undefined, key: undefined, insecure: false }, headers: { authorization: 'Bearer t1' } });
-  assert.deepEqual((await readKubeconfig(config, 'b', '/')).headers, { authorization: 'Bearer from-exec' });
+  // Exec credential plugins are blocked by default; opt-in allows execution in trusted local dev
+  await assert.rejects(readKubeconfig(config, 'b', '/'), /exec credential plugins are disabled/);
+  const prevExec = process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG;
+  process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG = 'false';
+  try {
+    assert.deepEqual((await readKubeconfig(config, 'b', '/')).headers, { authorization: 'Bearer from-exec' });
+  } finally {
+    if (prevExec === undefined) delete process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG;
+    else process.env.MONITORING_DISALLOW_EXEC_KUBECONFIG = prevExec;
+  }
   await assert.rejects(readKubeconfig(config, 'nope', '/'), /no context named "nope"/);
 });
 

@@ -1,6 +1,7 @@
 import { nameSome, type IdentityKind, type Level } from '../../shared/access.ts';
 import type { Kind } from '../../shared/model.ts';
 import { globMatches } from '../glob.ts';
+import { assertLocalHostAccessAllowed } from '../egress.ts';
 import { requestJson, run } from '../io.ts';
 import { macKey } from '../net.ts';
 import { parseJson } from '../parse.ts';
@@ -376,7 +377,10 @@ const PERSON = '$select=id,displayName,mail,userPrincipalName,userType,visibilit
 
 async function tokenFor(resource: string, config: Config, signal: AbortSignal): Promise<string> {
   const clientId = text(config, 'clientId');
-  if (!clientId) return parseJson<{ accessToken: string }>('The answer of "az"', await run('az', ['account', 'get-access-token', '--resource', resource, '--output', 'json'], { signal })).accessToken;
+  if (!clientId) {
+    assertLocalHostAccessAllowed('Ambient Azure CLI ("az") credentials');
+    return parseJson<{ accessToken: string }>('The answer of "az"', await run('az', ['account', 'get-access-token', '--resource', resource, '--output', 'json'], { signal })).accessToken;
+  }
   const body = new URLSearchParams({ grant_type: 'client_credentials', client_id: clientId, client_secret: text(config, 'clientSecret'), scope: `${resource}/.default` });
   return (await requestJson<{ access_token: string }>(`https://login.microsoftonline.com/${encodeURIComponent(text(config, 'tenantId'))}/oauth2/v2.0/token`, { method: 'POST', signal, body })).access_token;
 }

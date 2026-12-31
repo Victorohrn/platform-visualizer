@@ -142,11 +142,12 @@ test('Anthropic separates the system instruction and combines text blocks', asyn
   checkPrompts(body.system, body.messages[0].content);
 });
 
-test('Gemini requests JSON and encodes model and key in the URL', async () => {
+test('Gemini requests JSON, encodes model in URL, and passes API key via x-goog-api-key header', async () => {
   respond = () => Response.json({ candidates: [{ content: { parts: [{ text: content }] } }] });
   const body = await runProvider(
     { provider: 'gemini', model: 'pro/test', apiKey: 'key+&' },
-    'https://generativelanguage.googleapis.com/v1beta/models/pro%2Ftest:generateContent?key=key%2B%26', {},
+    'https://generativelanguage.googleapis.com/v1beta/models/pro%2Ftest:generateContent',
+    { 'x-goog-api-key': 'key+&' },
   );
   assert.deepEqual(body.generationConfig, { responseMimeType: 'application/json' });
   assert.equal(body.contents[0].role, 'user');
@@ -238,7 +239,10 @@ test('analysis uses live Azure topology, filters links, orders severity and pers
   for (const id of report.pillars) assert.ok(system.includes(PILLARS[id].description));
   const { context } = JSON.parse(payload.messages[1].content);
   assert.equal(context.sampleEntities[0].id, entity);
-  assert.equal(context.accessSummary.topFindings[0].identityId, identity);
+  // External LLM payload pseudonymizes identity PII by default while preserving report mapping locally
+  assert.match(context.accessSummary.topFindings[0].identityId, /^user-[0-9a-f]{10}$/);
+  assert.notEqual(context.accessSummary.topFindings[0].identityId, identity);
+  assert.doesNotMatch(JSON.stringify(payload), /Guest user/);
   assert.deepEqual(context.connectors, [{ name: 'Production', type: 'custom' }]);
   assert.deepEqual(await (await call('report')).json(), {
     report, detection: { platforms: report.detectedPlatforms, recommendedFrameworks: report.frameworks },

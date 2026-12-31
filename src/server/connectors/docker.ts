@@ -3,6 +3,11 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
+import {
+  assertLocalHostAccessAllowed,
+  isDockerExecDisallowed,
+  isInsecureTlsAllowed,
+} from '../egress.ts';
 import { request, requestJson, run, sshArgs, type RequestOptions } from '../io.ts';
 import { classify, hostsInEnvironment, listenAddress } from '../net.ts';
 import { facts, mapLimit, optional, text, type CollectContext, type ConnectorDefinition, type FoundEntity, type FoundLink } from './contract.ts';
@@ -153,20 +158,24 @@ async function collectDocker(context: CollectContext, call: (path: string, optio
   }
 
   if (config.connections === true) {
-    const running = containers.filter((c) => c.State.Status === 'running' && c.HostConfig.NetworkMode !== 'host');
-    let unreadable = 0;
-    await mapLimit(running, 4, async (container) => {
-      try {
-        for (const peer of await connectionsOf(call, container.Id)) {
-          if (classify(peer.address) === 'loopback') continue;
-          links.push({ from: container.Id, to: peer, relation: 'connects_to', evidence: 'observed', detail: classify(peer.address) === 'public' ? undefined : `port ${peer.port}` });
+    if (isDockerExecDisallowed()) {
+      warn('Live container connection inspection via docker exec is disabled by policy (PV_DISALLOW_DOCKER_EXEC / PV_ENTERPRISE_MODE).');
+    } else {
+      const running = containers.filter((c) => c.State.Status === 'running' && c.HostConfig.NetworkMode !== 'host');
+      let unreadable = 0;
+      await mapLimit(running, 4, async (container) => {
+        try {
+          for (const peer of await connectionsOf(call, container.Id)) {
+            if (classify(peer.address) === 'loopback') continue;
+            links.push({ from: container.Id, to: peer, relation: 'connects_to', evidence: 'observed', detail: classify(peer.address) === 'public' ? undefined : `port ${peer.port}` });
+          }
+        } catch {
+          context.signal.throwIfAborted();
+          unreadable++;
         }
-      } catch {
-        context.signal.throwIfAborted();
-        unreadable++;
-      }
-    });
-    if (unreadable > 0) warn(`Could not read live connections of ${unreadable} containers. Images without "cat" do not support it.`);
+      });
+      if (unreadable > 0) warn(`Could not read live connections of ${unreadable} containers. Images without "cat" do not support it.`);
+    }
   }
   return { entities, links };
 }
@@ -221,10 +230,12 @@ export const docker: ConnectorDefinition = {
       return throughSsh(endpoint, signal, (socketPath) => collectDocker(context, overSocket(socketPath), machineId.trim()));
     }
     if (endpoint.startsWith('unix://') || endpoint.startsWith('/')) {
+      assertLocalHostAccessAllowed('Local Docker Unix socket access');
       const machineId = await readFile('/etc/machine-id', 'utf8').catch(() => '');
       return collectDocker(context, overSocket(endpoint.replace(/^unix:\/\//, '')), machineId.trim() || undefined);
     }
-    const base = endpoint.replace(/^tcp:/, text(config, 'cert') ? 'https:' : 'http:').replace(/\/$/, '');
+    const useHttpsForTcp = Boolean(text(config, 'cert')) || !isInsecureTlsAllowed();
+    const base = endpoint.replace(/^tcp:/, useHttpsForTcp ? 'https:' : 'http:').replace(/\/$/, '');
     const tls = { ca: text(config, 'ca') || undefined, cert: text(config, 'cert') || undefined, key: text(config, 'key') || undefined };
     return collectDocker(context, async (path, options) => (await request(`${base}${path}`, { ...options, tls, signal })).body, undefined);
   },

@@ -23,6 +23,9 @@ describe('isLoopbackHost', () => {
   });
 });
 
+const STRONG_PASSWORD = 'correct-horse-battery-staple-99';
+const STRONG_PROXY_SECRET = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6';
+
 describe('parseAuthConfig', () => {
   test('defaults to loopback on loopback hosts when no auth env vars are set', () => {
     assert.deepEqual(parseAuthConfig({}, '127.0.0.1'), { mode: 'loopback' });
@@ -33,28 +36,42 @@ describe('parseAuthConfig', () => {
   test('rejects loopback mode on non-loopback hosts', () => {
     assert.throws(
       () => parseAuthConfig({}, '0.0.0.0'),
-      /PLATFORM_PASSWORD.*AUTH_MODE=proxy/,
+      /AUTH_MODE=proxy/,
     );
     assert.throws(
       () => parseAuthConfig({ AUTH_MODE: 'loopback' }, '0.0.0.0'),
-      /PLATFORM_PASSWORD.*AUTH_MODE=proxy/,
+      /AUTH_MODE=proxy/,
     );
   });
 
-  test('infers password or proxy mode when AUTH_MODE is unset', () => {
+  test('infers password or proxy mode when AUTH_MODE is unset and enforces strength/secret policies', () => {
     assert.deepEqual(
-      parseAuthConfig({ PLATFORM_PASSWORD: 'open sesame' }, '0.0.0.0'),
-      { mode: 'password', password: 'open sesame' },
+      parseAuthConfig({ PLATFORM_PASSWORD: STRONG_PASSWORD, AUTH_ALLOW_SHARED_PASSWORD: 'true' }, '0.0.0.0'),
+      { mode: 'password', password: STRONG_PASSWORD },
     );
     assert.deepEqual(
-      parseAuthConfig({ AUTH_PROXY_HEADER: ' X-Forwarded-User ' }, '0.0.0.0'),
-      { mode: 'proxy', userHeader: 'x-forwarded-user' },
+      parseAuthConfig({ AUTH_PROXY_HEADER: ' X-Forwarded-User ', AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET }, '0.0.0.0'),
+      {
+        mode: 'proxy',
+        userHeader: 'x-forwarded-user',
+        sharedSecret: STRONG_PROXY_SECRET,
+        sharedSecretHeader: 'x-auth-proxy-secret',
+      },
+    );
+    assert.throws(() => parseAuthConfig({ PLATFORM_PASSWORD: 'short' }, '127.0.0.1'), /at least 16 characters/);
+    assert.throws(
+      () => parseAuthConfig({ PLATFORM_PASSWORD: STRONG_PASSWORD }, '0.0.0.0'),
+      /AUTH_ALLOW_SHARED_PASSWORD=true/,
+    );
+    assert.throws(
+      () => parseAuthConfig({ AUTH_PROXY_HEADER: 'X-Forwarded-User' }, '0.0.0.0'),
+      /AUTH_PROXY_SHARED_SECRET/,
     );
   });
 
   test('rejects combining PLATFORM_PASSWORD and AUTH_PROXY_HEADER when AUTH_MODE is unset', () => {
     assert.throws(
-      () => parseAuthConfig({ PLATFORM_PASSWORD: 'secret', AUTH_PROXY_HEADER: 'X-Forwarded-User' }, '0.0.0.0'),
+      () => parseAuthConfig({ PLATFORM_PASSWORD: STRONG_PASSWORD, AUTH_PROXY_HEADER: 'X-Forwarded-User' }, '0.0.0.0'),
       /cannot be set together/,
     );
   });
@@ -62,13 +79,28 @@ describe('parseAuthConfig', () => {
   test('accepts explicit AUTH_MODE values regardless of case or surrounding whitespace', () => {
     assert.deepEqual(parseAuthConfig({ AUTH_MODE: '  Loopback ' }, '127.0.0.1'), { mode: 'loopback' });
     assert.deepEqual(
-      parseAuthConfig({ AUTH_MODE: 'PASSWORD', PLATFORM_PASSWORD: 'secret' }, '0.0.0.0'),
-      { mode: 'password', password: 'secret' },
+      parseAuthConfig(
+        { AUTH_MODE: 'PASSWORD', PLATFORM_PASSWORD: STRONG_PASSWORD, AUTH_ALLOW_SHARED_PASSWORD: 'true' },
+        '0.0.0.0',
+      ),
+      { mode: 'password', password: STRONG_PASSWORD },
     );
-    assert.deepEqual(parseAuthConfig({ AUTH_MODE: ' Proxy ' }, '0.0.0.0'), { mode: 'proxy' });
+    assert.throws(() => parseAuthConfig({ AUTH_MODE: ' Proxy ' }, '0.0.0.0'), /requires AUTH_PROXY_HEADER/);
     assert.deepEqual(
-      parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'X-Auth-Request-User' }, '0.0.0.0'),
-      { mode: 'proxy', userHeader: 'x-auth-request-user' },
+      parseAuthConfig(
+        {
+          AUTH_MODE: 'proxy',
+          AUTH_PROXY_HEADER: 'X-Auth-Request-User',
+          AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET,
+        },
+        '0.0.0.0',
+      ),
+      {
+        mode: 'proxy',
+        userHeader: 'x-auth-request-user',
+        sharedSecret: STRONG_PROXY_SECRET,
+        sharedSecretHeader: 'x-auth-proxy-secret',
+      },
     );
   });
 
@@ -83,15 +115,15 @@ describe('parseAuthConfig', () => {
     assert.throws(() => parseAuthConfig({ AUTH_MODE: 'password' }, '0.0.0.0'), /PLATFORM_PASSWORD/);
     assert.throws(() => parseAuthConfig({ AUTH_MODE: 'password', PLATFORM_PASSWORD: '' }, '0.0.0.0'), /PLATFORM_PASSWORD/);
     assert.throws(
-      () => parseAuthConfig({ AUTH_MODE: 'password', PLATFORM_PASSWORD: 'secret', AUTH_PROXY_HEADER: 'X-User' }, '0.0.0.0'),
+      () => parseAuthConfig({ AUTH_MODE: 'password', PLATFORM_PASSWORD: STRONG_PASSWORD, AUTH_PROXY_HEADER: 'X-User' }, '0.0.0.0'),
       /AUTH_PROXY_HEADER/,
     );
     assert.throws(
-      () => parseAuthConfig({ AUTH_MODE: 'proxy', PLATFORM_PASSWORD: 'secret' }, '0.0.0.0'),
+      () => parseAuthConfig({ AUTH_MODE: 'proxy', PLATFORM_PASSWORD: STRONG_PASSWORD }, '0.0.0.0'),
       /PLATFORM_PASSWORD/,
     );
     assert.throws(
-      () => parseAuthConfig({ AUTH_MODE: 'loopback', PLATFORM_PASSWORD: 'secret' }, '127.0.0.1'),
+      () => parseAuthConfig({ AUTH_MODE: 'loopback', PLATFORM_PASSWORD: STRONG_PASSWORD }, '127.0.0.1'),
       /AUTH_MODE=loopback/,
     );
     assert.throws(
@@ -102,23 +134,35 @@ describe('parseAuthConfig', () => {
 
   test('validates AUTH_PROXY_HEADER against HTTP header name syntax', () => {
     assert.deepEqual(
-      parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'Cf-Access-Authenticated-User-Email' }, '0.0.0.0'),
-      { mode: 'proxy', userHeader: 'cf-access-authenticated-user-email' },
+      parseAuthConfig(
+        {
+          AUTH_MODE: 'proxy',
+          AUTH_PROXY_HEADER: 'Cf-Access-Authenticated-User-Email',
+          AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET,
+        },
+        '0.0.0.0',
+      ),
+      {
+        mode: 'proxy',
+        userHeader: 'cf-access-authenticated-user-email',
+        sharedSecret: STRONG_PROXY_SECRET,
+        sharedSecretHeader: 'x-auth-proxy-secret',
+      },
     );
-    assert.throws(() => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'bad header' }, '0.0.0.0'), /valid HTTP header name/);
-    assert.throws(() => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'X-User:foo' }, '0.0.0.0'), /valid HTTP header name/);
-    assert.throws(() => parseAuthConfig({ AUTH_PROXY_HEADER: 'X-User\r\nInjected' }, '0.0.0.0'), /valid HTTP header name/);
+    assert.throws(() => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'bad header', AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET }, '0.0.0.0'), /valid HTTP header name/);
+    assert.throws(() => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'X-User:foo', AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET }, '0.0.0.0'), /valid HTTP header name/);
+    assert.throws(() => parseAuthConfig({ AUTH_PROXY_HEADER: 'X-User\r\nInjected', AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET }, '0.0.0.0'), /valid HTTP header name/);
   });
 
   test('refuses per-user RBAC and separate-approver policies in shared password mode', () => {
     const rbacEnvs: NodeJS.ProcessEnv[] = [
-      { PLATFORM_PASSWORD: 'secret', MONITORING_ADMIN_USERS: 'alice' },
-      { PLATFORM_PASSWORD: 'secret', MONITORING_APPROVER_USERS: 'bob' },
-      { PLATFORM_PASSWORD: 'secret', MONITORING_OPERATOR_USERS: 'carol' },
-      { PLATFORM_PASSWORD: 'secret', MONITORING_VIEWER_USERS: 'dave' },
-      { PLATFORM_PASSWORD: 'secret', AUTH_PROXY_ROLE_HEADER: 'X-Roles' },
-      { PLATFORM_PASSWORD: 'secret', MONITORING_REQUIRE_SEPARATE_APPROVER: 'true' },
-      { AUTH_MODE: 'password', PLATFORM_PASSWORD: 'secret', MONITORING_REQUIRE_SEPARATE_APPROVER: 'true' },
+      { PLATFORM_PASSWORD: STRONG_PASSWORD, AUTH_ALLOW_SHARED_PASSWORD: 'true', MONITORING_ADMIN_USERS: 'alice' },
+      { PLATFORM_PASSWORD: STRONG_PASSWORD, AUTH_ALLOW_SHARED_PASSWORD: 'true', MONITORING_APPROVER_USERS: 'bob' },
+      { PLATFORM_PASSWORD: STRONG_PASSWORD, AUTH_ALLOW_SHARED_PASSWORD: 'true', MONITORING_OPERATOR_USERS: 'carol' },
+      { PLATFORM_PASSWORD: STRONG_PASSWORD, AUTH_ALLOW_SHARED_PASSWORD: 'true', MONITORING_VIEWER_USERS: 'dave' },
+      { PLATFORM_PASSWORD: STRONG_PASSWORD, AUTH_ALLOW_SHARED_PASSWORD: 'true', AUTH_PROXY_ROLE_HEADER: 'X-Roles' },
+      { PLATFORM_PASSWORD: STRONG_PASSWORD, AUTH_ALLOW_SHARED_PASSWORD: 'true', MONITORING_REQUIRE_SEPARATE_APPROVER: 'true' },
+      { AUTH_MODE: 'password', PLATFORM_PASSWORD: STRONG_PASSWORD, AUTH_ALLOW_SHARED_PASSWORD: 'true', MONITORING_REQUIRE_SEPARATE_APPROVER: 'true' },
     ];
     for (const env of rbacEnvs) {
       assert.throws(
@@ -134,13 +178,13 @@ describe('parseAuthConfig', () => {
   test('parses AUTH_PROXY_SHARED_SECRET and optional AUTH_PROXY_SHARED_SECRET_HEADER only in proxy mode', () => {
     assert.deepEqual(
       parseAuthConfig(
-        { AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'X-Auth-Request-User', AUTH_PROXY_SHARED_SECRET: '  top-secret  ' },
+        { AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'X-Auth-Request-User', AUTH_PROXY_SHARED_SECRET: `  ${STRONG_PROXY_SECRET}  ` },
         '0.0.0.0',
       ),
       {
         mode: 'proxy',
         userHeader: 'x-auth-request-user',
-        sharedSecret: 'top-secret',
+        sharedSecret: STRONG_PROXY_SECRET,
         sharedSecretHeader: 'x-auth-proxy-secret',
       },
     );
@@ -148,14 +192,16 @@ describe('parseAuthConfig', () => {
       parseAuthConfig(
         {
           AUTH_MODE: 'proxy',
-          AUTH_PROXY_SHARED_SECRET: 'top-secret',
+          AUTH_PROXY_HEADER: 'X-Auth-Request-User',
+          AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET,
           AUTH_PROXY_SHARED_SECRET_HEADER: 'X-Custom-Proxy-Secret',
         },
         '0.0.0.0',
       ),
       {
         mode: 'proxy',
-        sharedSecret: 'top-secret',
+        userHeader: 'x-auth-request-user',
+        sharedSecret: STRONG_PROXY_SECRET,
         sharedSecretHeader: 'x-custom-proxy-secret',
       },
     );
@@ -164,7 +210,32 @@ describe('parseAuthConfig', () => {
         parseAuthConfig(
           {
             AUTH_MODE: 'proxy',
-            AUTH_PROXY_SHARED_SECRET: 'top-secret',
+            AUTH_PROXY_HEADER: 'X-Auth-Request-User',
+            AUTH_PROXY_SHARED_SECRET: 'too-short',
+          },
+          '0.0.0.0',
+        ),
+      /at least 32 characters/,
+    );
+    assert.throws(
+      () =>
+        parseAuthConfig(
+          {
+            AUTH_MODE: 'proxy',
+            AUTH_PROXY_HEADER: 'X-Auth-Request-User',
+            AUTH_PROXY_SHARED_SECRET: `${STRONG_PROXY_SECRET}$injected`,
+          },
+          '0.0.0.0',
+        ),
+      /AUTH_PROXY_SHARED_SECRET/,
+    );
+    assert.throws(
+      () =>
+        parseAuthConfig(
+          {
+            AUTH_MODE: 'proxy',
+            AUTH_PROXY_HEADER: 'X-Auth-Request-User',
+            AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET,
             AUTH_PROXY_SHARED_SECRET_HEADER: 'bad header',
           },
           '0.0.0.0',
@@ -172,21 +243,21 @@ describe('parseAuthConfig', () => {
       /AUTH_PROXY_SHARED_SECRET_HEADER.*valid HTTP header name/,
     );
     assert.throws(
-      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_SHARED_SECRET_HEADER: 'X-Secret' }, '0.0.0.0'),
+      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'X-Auth-Request-User', AUTH_PROXY_SHARED_SECRET_HEADER: 'X-Secret' }, '0.0.0.0'),
       /AUTH_PROXY_SHARED_SECRET_HEADER requires AUTH_PROXY_SHARED_SECRET/,
     );
     assert.throws(
-      () => parseAuthConfig({ AUTH_MODE: 'loopback', AUTH_PROXY_SHARED_SECRET: 'top-secret' }, '127.0.0.1'),
+      () => parseAuthConfig({ AUTH_MODE: 'loopback', AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET }, '127.0.0.1'),
       /AUTH_PROXY_SHARED_SECRET can only be used in proxy auth mode/,
     );
     assert.throws(
-      () => parseAuthConfig({ AUTH_PROXY_SHARED_SECRET: 'top-secret' }, '127.0.0.1'),
+      () => parseAuthConfig({ AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET }, '127.0.0.1'),
       /AUTH_PROXY_SHARED_SECRET can only be used in proxy auth mode/,
     );
     assert.throws(
       () =>
         parseAuthConfig(
-          { AUTH_MODE: 'password', PLATFORM_PASSWORD: 'secret', AUTH_PROXY_SHARED_SECRET: 'top-secret' },
+          { AUTH_MODE: 'password', PLATFORM_PASSWORD: STRONG_PASSWORD, AUTH_ALLOW_SHARED_PASSWORD: 'true', AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET },
           '0.0.0.0',
         ),
       /AUTH_PROXY_SHARED_SECRET can only be used in proxy auth mode/,
@@ -199,40 +270,44 @@ describe('parseAuthConfig', () => {
         {
           AUTH_MODE: 'proxy',
           AUTH_PROXY_HEADER: 'X-Auth-Request-User',
-          AUTH_PROXY_ROLE_MAP: 'PV-Admins=admin, Platform Approvers = approver, pv-ops=operator, pv-viewers=viewer',
+          AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET,
+          AUTH_PROXY_ROLE_MAP: 'PV-Admins=admin, Platform Approvers = approver, pv-ops=operator, pv-auditors=auditor, pv-viewers=viewer',
         },
         '0.0.0.0',
       ),
       {
         mode: 'proxy',
         userHeader: 'x-auth-request-user',
+        sharedSecret: STRONG_PROXY_SECRET,
+        sharedSecretHeader: 'x-auth-proxy-secret',
         roleMap: {
           'pv-admins': 'admin',
           'platform approvers': 'approver',
           'pv-ops': 'operator',
+          'pv-auditors': 'auditor',
           'pv-viewers': 'viewer',
         },
       },
     );
 
     assert.throws(
-      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_ROLE_MAP: 'badentry' }, '0.0.0.0'),
+      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'X-User', AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET, AUTH_PROXY_ROLE_MAP: 'badentry' }, '0.0.0.0'),
       /AUTH_PROXY_ROLE_MAP.*Expected "group=role"/,
     );
     assert.throws(
-      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_ROLE_MAP: '=admin' }, '0.0.0.0'),
+      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'X-User', AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET, AUTH_PROXY_ROLE_MAP: '=admin' }, '0.0.0.0'),
       /AUTH_PROXY_ROLE_MAP.*empty group name/,
     );
     assert.throws(
-      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_ROLE_MAP: 'grp=superadmin' }, '0.0.0.0'),
+      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'X-User', AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET, AUTH_PROXY_ROLE_MAP: 'grp=superadmin' }, '0.0.0.0'),
       /AUTH_PROXY_ROLE_MAP.*unknown role "superadmin"/,
     );
     assert.throws(
-      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_ROLE_MAP: 'grp=' }, '0.0.0.0'),
+      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'X-User', AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET, AUTH_PROXY_ROLE_MAP: 'grp=' }, '0.0.0.0'),
       /AUTH_PROXY_ROLE_MAP.*unknown role ""/,
     );
     assert.throws(
-      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_ROLE_MAP: 'pv-admins=admin,,pv-ops=operator' }, '0.0.0.0'),
+      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'X-User', AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET, AUTH_PROXY_ROLE_MAP: 'pv-admins=admin,,pv-ops=operator' }, '0.0.0.0'),
       /AUTH_PROXY_ROLE_MAP.*empty entry/,
     );
     assert.throws(
@@ -252,56 +327,54 @@ describe('resolveActor', () => {
     assert.deepEqual(resolveActor({ mode: 'loopback' }, headersOf({}), {}), {
       actor: 'local-operator',
       role: 'admin',
+      roles: ['admin', 'approver', 'operator', 'auditor', 'viewer'],
       authMode: 'loopback',
       verifiedIdentity: true,
     });
   });
 
   test('resolves password auth always as shared-password-operator ignoring Basic username', () => {
-    const basicAlice = `Basic ${Buffer.from('alice:secret').toString('base64')}`;
+    const basicAlice = `Basic ${Buffer.from(`alice:${STRONG_PASSWORD}`).toString('base64')}`;
     assert.deepEqual(
-      resolveActor({ mode: 'password', password: 'secret' }, headersOf({ authorization: basicAlice }), {}),
+      resolveActor({ mode: 'password', password: STRONG_PASSWORD }, headersOf({ authorization: basicAlice }), {}),
       {
         actor: 'shared-password-operator',
         role: 'admin',
+        roles: ['admin'],
         authMode: 'password',
         verifiedIdentity: false,
       },
     );
     assert.deepEqual(
       resolveActor(
-        { mode: 'password', password: 'secret' },
+        { mode: 'password', password: STRONG_PASSWORD },
         headersOf({ authorization: basicAlice }),
         { MONITORING_APPROVER_USERS: 'bob, alice', MONITORING_ADMIN_USERS: 'root' },
       ),
       {
         actor: 'shared-password-operator',
         role: 'admin',
+        roles: ['admin'],
         authMode: 'password',
         verifiedIdentity: false,
       },
     );
   });
 
-  test('fails closed to viewer in headerless proxy mode or missing user header', () => {
-    assert.deepEqual(resolveActor({ mode: 'proxy' }, headersOf({}), {}), {
-      actor: 'anonymous-proxy',
-      role: 'viewer',
-      authMode: 'proxy',
-      verifiedIdentity: false,
-    });
+  test('fails closed to none when proxy user header is missing', () => {
     assert.deepEqual(
       resolveActor({ mode: 'proxy', userHeader: 'x-forwarded-user' }, headersOf({}), {}),
       {
         actor: 'anonymous-proxy',
-        role: 'viewer',
+        role: 'none',
+        roles: [],
         authMode: 'proxy',
         verifiedIdentity: false,
       },
     );
   });
 
-  test('resolves proxy auth user fail-closed to viewer unless MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN=true, and resolves RBAC roles', () => {
+  test('resolves proxy auth user fail-closed to none unless mapped or MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN=true', () => {
     assert.deepEqual(
       resolveActor(
         { mode: 'proxy', userHeader: 'x-forwarded-user' },
@@ -310,7 +383,8 @@ describe('resolveActor', () => {
       ),
       {
         actor: 'carol@example.com',
-        role: 'viewer',
+        role: 'none',
+        roles: [],
         authMode: 'proxy',
         verifiedIdentity: true,
         roleUnconfigured: true,
@@ -325,6 +399,7 @@ describe('resolveActor', () => {
       {
         actor: 'carol@example.com',
         role: 'admin',
+        roles: ['admin'],
         authMode: 'proxy',
         verifiedIdentity: true,
         roleUnconfigured: true,
@@ -336,7 +411,7 @@ describe('resolveActor', () => {
         headersOf({ 'x-forwarded-user': 'carol', 'x-roles': 'viewer, operator, approver' }),
         { AUTH_PROXY_ROLE_HEADER: 'X-Roles' },
       ),
-      { actor: 'carol', role: 'approver', authMode: 'proxy', verifiedIdentity: true },
+      { actor: 'carol', role: 'approver', roles: ['viewer', 'operator', 'approver'], authMode: 'proxy', verifiedIdentity: true },
     );
     assert.deepEqual(
       resolveActor(
@@ -344,7 +419,7 @@ describe('resolveActor', () => {
         headersOf({ 'x-forwarded-user': 'carol', 'x-roles': 'viewer; operator; approver' }),
         { AUTH_PROXY_ROLE_HEADER: 'X-Roles' },
       ),
-      { actor: 'carol', role: 'approver', authMode: 'proxy', verifiedIdentity: true },
+      { actor: 'carol', role: 'approver', roles: ['viewer', 'operator', 'approver'], authMode: 'proxy', verifiedIdentity: true },
     );
     assert.deepEqual(
       resolveActor(
@@ -352,26 +427,25 @@ describe('resolveActor', () => {
         headersOf({ 'x-forwarded-user': 'guest', 'x-roles': 'unknown-role' }),
         { AUTH_PROXY_ROLE_HEADER: 'X-Roles' },
       ),
-      { actor: 'guest', role: 'viewer', authMode: 'proxy', verifiedIdentity: true },
+      { actor: 'guest', role: 'none', roles: [], authMode: 'proxy', verifiedIdentity: true },
     );
   });
 
   test('preserves spaces inside proxy group names and never splits on whitespace', () => {
-    // Without AUTH_PROXY_ROLE_MAP: "Billing Admin" must stay intact and not grant "admin"
     assert.deepEqual(
       resolveActor(
         { mode: 'proxy', userHeader: 'x-auth-request-user' },
         headersOf({ 'x-auth-request-user': 'dave', 'x-auth-request-groups': 'Billing Admin' }),
         { AUTH_PROXY_ROLE_HEADER: 'X-Auth-Request-Groups' },
       ),
-      { actor: 'dave', role: 'viewer', authMode: 'proxy', verifiedIdentity: true },
+      { actor: 'dave', role: 'none', roles: [], authMode: 'proxy', verifiedIdentity: true },
     );
 
-    // With AUTH_PROXY_ROLE_MAP via parseAuthConfig and via env
     const authWithMap = parseAuthConfig(
       {
         AUTH_MODE: 'proxy',
         AUTH_PROXY_HEADER: 'X-Auth-Request-User',
+        AUTH_PROXY_SHARED_SECRET: STRONG_PROXY_SECRET,
         AUTH_PROXY_ROLE_MAP: 'pv-admins=admin',
       },
       '0.0.0.0',
@@ -385,7 +459,7 @@ describe('resolveActor', () => {
         headersOf({ 'x-auth-request-user': 'dave', 'x-auth-request-groups': 'Billing Admin' }),
         headerEnv,
       ),
-      { actor: 'dave', role: 'viewer', authMode: 'proxy', verifiedIdentity: true },
+      { actor: 'dave', role: 'none', roles: [], authMode: 'proxy', verifiedIdentity: true },
     );
     assert.deepEqual(
       resolveActor(
@@ -393,7 +467,7 @@ describe('resolveActor', () => {
         headersOf({ 'x-auth-request-user': 'dave', 'x-auth-request-groups': 'super pv-admins' }),
         envWithMap,
       ),
-      { actor: 'dave', role: 'viewer', authMode: 'proxy', verifiedIdentity: true },
+      { actor: 'dave', role: 'none', roles: [], authMode: 'proxy', verifiedIdentity: true },
     );
     assert.deepEqual(
       resolveActor(
@@ -401,7 +475,7 @@ describe('resolveActor', () => {
         headersOf({ 'x-auth-request-user': 'erin', 'x-auth-request-groups': 'Billing Admin, pv-admins' }),
         headerEnv,
       ),
-      { actor: 'erin', role: 'admin', authMode: 'proxy', verifiedIdentity: true },
+      { actor: 'erin', role: 'admin', roles: ['admin'], authMode: 'proxy', verifiedIdentity: true },
     );
     assert.deepEqual(
       resolveActor(
@@ -409,14 +483,14 @@ describe('resolveActor', () => {
         headersOf({ 'x-auth-request-user': 'erin', 'x-auth-request-groups': 'Billing Admin; pv-admins' }),
         envWithMap,
       ),
-      { actor: 'erin', role: 'admin', authMode: 'proxy', verifiedIdentity: true },
+      { actor: 'erin', role: 'admin', roles: ['admin'], authMode: 'proxy', verifiedIdentity: true },
     );
   });
 
-  test('maps only groups in AUTH_PROXY_ROLE_MAP and treats unmapped admin group as viewer', () => {
+  test('maps only groups in AUTH_PROXY_ROLE_MAP and treats unmapped admin group as none (deny by default)', () => {
     const env = {
       AUTH_PROXY_ROLE_HEADER: 'X-Auth-Request-Groups',
-      AUTH_PROXY_ROLE_MAP: 'pv-admins=admin, pv-approvers=approver, pv-ops=operator, pv-viewers=viewer',
+      AUTH_PROXY_ROLE_MAP: 'pv-admins=admin, pv-approvers=approver, pv-ops=operator, pv-auditors=auditor, pv-viewers=viewer',
     };
     assert.deepEqual(
       resolveActor(
@@ -424,7 +498,7 @@ describe('resolveActor', () => {
         headersOf({ 'x-auth-request-user': 'alice', 'x-auth-request-groups': 'PV-Admins, general' }),
         env,
       ),
-      { actor: 'alice', role: 'admin', authMode: 'proxy', verifiedIdentity: true },
+      { actor: 'alice', role: 'admin', roles: ['admin'], authMode: 'proxy', verifiedIdentity: true },
     );
     assert.deepEqual(
       resolveActor(
@@ -432,7 +506,7 @@ describe('resolveActor', () => {
         headersOf({ 'x-auth-request-user': 'bob', 'x-auth-request-groups': 'pv-ops, pv-approvers' }),
         env,
       ),
-      { actor: 'bob', role: 'approver', authMode: 'proxy', verifiedIdentity: true },
+      { actor: 'bob', role: 'approver', roles: ['operator', 'approver'], authMode: 'proxy', verifiedIdentity: true },
     );
     assert.deepEqual(
       resolveActor(
@@ -440,21 +514,20 @@ describe('resolveActor', () => {
         headersOf({ 'x-auth-request-user': 'mallory', 'x-auth-request-groups': 'admin, approver, operator' }),
         env,
       ),
-      { actor: 'mallory', role: 'viewer', authMode: 'proxy', verifiedIdentity: true },
+      { actor: 'mallory', role: 'none', roles: [], authMode: 'proxy', verifiedIdentity: true },
     );
   });
 });
 
 describe('remediationAuthPolicyError & assertStartupRemediationAuthPolicy', () => {
-  test('allows loopback and password modes regardless of RBAC env', () => {
+  test('allows loopback and non-enterprise password modes regardless of RBAC env', () => {
     assert.equal(remediationAuthPolicyError({ mode: 'loopback' }, {}), undefined);
-    assert.equal(remediationAuthPolicyError({ mode: 'password', password: 'secret' }, {}), undefined);
+    assert.equal(remediationAuthPolicyError({ mode: 'password', password: STRONG_PASSWORD }, {}), undefined);
     assert.doesNotThrow(() => assertStartupRemediationAuthPolicy({ mode: 'loopback' }, true, {}));
-    assert.doesNotThrow(() => assertStartupRemediationAuthPolicy({ mode: 'password', password: 'secret' }, true, {}));
+    assert.doesNotThrow(() => assertStartupRemediationAuthPolicy({ mode: 'password', password: STRONG_PASSWORD }, true, {}));
   });
 
-  test('blocks proxy mode without AUTH_PROXY_HEADER or explicit RBAC when remediation is enabled', () => {
-    assert.match(remediationAuthPolicyError({ mode: 'proxy' }, {}) ?? '', /AUTH_PROXY_HEADER/);
+  test('blocks proxy mode without explicit RBAC when remediation is enabled', () => {
     assert.match(
       remediationAuthPolicyError({ mode: 'proxy', userHeader: 'x-user' }, {}) ?? '',
       /explicit RBAC/,
@@ -467,10 +540,6 @@ describe('remediationAuthPolicyError & assertStartupRemediationAuthPolicy', () =
       /explicit RBAC/,
     );
 
-    assert.throws(
-      () => assertStartupRemediationAuthPolicy({ mode: 'proxy' }, true, {}),
-      /AUTH_MODE=proxy/,
-    );
     assert.throws(
       () => assertStartupRemediationAuthPolicy({ mode: 'proxy', userHeader: 'x-user' }, true, {}),
       /explicit RBAC/,
@@ -486,7 +555,6 @@ describe('remediationAuthPolicyError & assertStartupRemediationAuthPolicy', () =
     );
 
     // Persisted remediationEnabled=false is allowed even without RBAC
-    assert.doesNotThrow(() => assertStartupRemediationAuthPolicy({ mode: 'proxy' }, false, {}));
     assert.doesNotThrow(() =>
       assertStartupRemediationAuthPolicy({ mode: 'proxy', userHeader: 'x-user' }, false, {}),
     );
@@ -511,12 +579,12 @@ describe('deploy/k8s trust boundary manifests', () => {
   const dockerDir = resolve(import.meta.dirname, '../deploy/docker');
   const readManifest = (name: string) => readFileSync(resolve(k8sDir, name), 'utf8');
 
-  test('auth-proxy.yaml and compose.auth-proxy.yaml pin oauth2-proxy:v7.15.6 instead of floating :v7', () => {
+  test('auth-proxy.yaml and compose.auth-proxy.yaml pin oauth2-proxy:v7.15.6 by @sha256 digest instead of floating :v7', () => {
     const authProxy = readManifest('auth-proxy.yaml');
     const composeAuthProxy = readFileSync(resolve(dockerDir, 'compose.auth-proxy.yaml'), 'utf8');
 
     for (const manifest of [authProxy, composeAuthProxy]) {
-      assert.match(manifest, /image:\s+quay\.io\/oauth2-proxy\/oauth2-proxy:v7\.15\.6\s*$/m);
+      assert.match(manifest, /image:\s+quay\.io\/oauth2-proxy\/oauth2-proxy:v7\.15\.6@sha256:[0-9a-f]{64}\s*$/m);
       assert.doesNotMatch(manifest, /quay\.io\/oauth2-proxy\/oauth2-proxy:v7(?![.\d])/);
     }
   });
@@ -585,20 +653,25 @@ describe('deploy/k8s trust boundary manifests', () => {
     }
   });
 
-  test('networkpolicy.yaml admits only platform-visualizer-auth-proxy in-namespace (not ingress-nginx)', () => {
+  test('networkpolicy.yaml enforces default-deny, admits only platform-visualizer-auth-proxy in-namespace (not ingress-nginx), and blocks metadata egress', () => {
     const netpol = readManifest('networkpolicy.yaml');
+    assert.match(netpol, /name:\s+default-deny-all/);
+    assert.match(netpol, /name:\s+platform-visualizer-auth-proxy/);
     assert.match(netpol, /ingress:\s*(?:\n\s*#.*)*\n\s*-\s+from:/);
     assert.match(netpol, /podSelector:\s*\n\s*matchLabels:\s*\n\s*app\.kubernetes\.io\/name:\s+platform-visualizer-auth-proxy/);
+    assert.match(netpol, /169\.254\.0\.0\/16/);
     assert.doesNotMatch(netpol, /ingress-nginx/);
-    assert.doesNotMatch(netpol, /namespaceSelector:/);
   });
 
-  test('kustomization.yaml sets namespace: platform-visualizer and includes serviceaccount, networkpolicy, and auth-proxy', () => {
+  test('kustomization.yaml sets namespace: platform-visualizer and includes restricted namespace, serviceaccount, networkpolicy, and auth-proxy', () => {
     const kustomization = readManifest('kustomization.yaml');
+    const namespaceManifest = readManifest('namespace.yaml');
     assert.match(kustomization, /^namespace:\s+platform-visualizer\s*$/m);
+    assert.match(kustomization, /-\s+namespace\.yaml/);
     assert.match(kustomization, /-\s+serviceaccount\.yaml/);
     assert.match(kustomization, /-\s+networkpolicy\.yaml/);
     assert.match(kustomization, /-\s+auth-proxy\.yaml/);
+    assert.match(namespaceManifest, /pod-security\.kubernetes\.io\/enforce:\s+restricted/);
   });
 
   test('rbac-remediation.yaml grants get on kube-system namespace for cluster-identity verification', () => {
