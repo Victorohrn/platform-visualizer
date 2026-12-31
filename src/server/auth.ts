@@ -1,11 +1,17 @@
-import { MONITORING_ROLES, hasMonitoringRole, type MonitoringRole } from '../shared/monitoring.ts';
+import {
+  MONITORING_ROLES,
+  MONITORING_ROLE_PRECEDENCE,
+  hasMonitoringRole,
+  type MonitoringRole,
+} from '../shared/monitoring.ts';
+import { isEnterpriseMode } from './crypto.ts';
 
 export type AuthConfig =
   | { mode: 'loopback' }
   | { mode: 'password'; password: string }
   | {
       mode: 'proxy';
-      userHeader?: string;
+      userHeader: string;
       sharedSecret?: string;
       sharedSecretHeader?: string;
       roleMap?: Readonly<Record<string, MonitoringRole>>;
@@ -14,9 +20,13 @@ export type AuthConfig =
 export interface ActorContext {
   actor: string;
   role: MonitoringRole;
-  authMode: AuthConfig['mode'];
+  roles?: readonly MonitoringRole[];
+  authMode: AuthConfig['mode'] | 'token' | 'system';
   verifiedIdentity: boolean;
   roleUnconfigured?: boolean;
+  clientIp?: string;
+  requestId?: string;
+  userAgent?: string;
 }
 
 export interface HeaderLookup {
@@ -25,11 +35,28 @@ export interface HeaderLookup {
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const ROLE_SET = new Set<string>(MONITORING_ROLES);
-const ROLE_PRIORITY: readonly MonitoringRole[] = ['admin', 'approver', 'operator', 'viewer'];
+const PROXY_SECRET_SAFE = /^[A-Za-z0-9._~+-]{32,}$/;
+const MIN_PASSWORD_LENGTH = 16;
+const WEAK_PASSWORDS = new Set([
+  'change-me',
+  'changeme',
+  'password',
+  'password12345678',
+  'admin12345678901',
+  'platform-visualizer',
+  'secret',
+  'open sesame',
+]);
+const ASSIGNABLE_ROLES = new Set<string>(MONITORING_ROLES.filter((r) => r !== 'none'));
+const ROLE_PRIORITY: readonly MonitoringRole[] = ['admin', 'approver', 'operator', 'auditor', 'viewer'];
 
 export function isLoopbackHost(host: string): boolean {
   return LOOPBACK_HOSTS.has(host);
+}
+
+export function isSeparateApproverRequired(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (isEnterpriseMode(env)) return true;
+  return env.MONITORING_REQUIRE_SEPARATE_APPROVER?.trim().toLowerCase() === 'true';
 }
 
 function parseHeaderName(value: string, envName = 'AUTH_PROXY_HEADER'): string {
@@ -37,6 +64,27 @@ function parseHeaderName(value: string, envName = 'AUTH_PROXY_HEADER'): string {
     throw new Error(`${envName} "${value}" is not a valid HTTP header name.`);
   }
   return value.toLowerCase();
+}
+
+function validateProxySharedSecret(secret: string): string {
+  if (!PROXY_SECRET_SAFE.test(secret)) {
+    throw new Error(
+      'AUTH_PROXY_SHARED_SECRET must be at least 32 characters and contain only [A-Za-z0-9._~+-] (for example: openssl rand -hex 32).',
+    );
+  }
+  return secret;
+}
+
+function validatePasswordStrength(password: string): void {
+  const normalized = password.trim().toLowerCase();
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    throw new Error(
+      `PLATFORM_PASSWORD must be at least ${MIN_PASSWORD_LENGTH} characters (for example: openssl rand -base64 24).`,
+    );
+  }
+  if (WEAK_PASSWORDS.has(normalized) || /^(.)\1+$/.test(password)) {
+    throw new Error('PLATFORM_PASSWORD is too weak or uses a placeholder value. Generate a high-entropy password.');
+  }
 }
 
 function parseRoleMap(raw: string | undefined): Readonly<Record<string, MonitoringRole>> | undefined {
@@ -57,14 +105,14 @@ function parseRoleMap(raw: string | undefined): Readonly<Record<string, Monitori
     if (!group) {
       throw new Error(`AUTH_PROXY_ROLE_MAP entry "${item}" has an empty group name.`);
     }
-    if (!ROLE_SET.has(role)) {
+    if (!ASSIGNABLE_ROLES.has(role)) {
       throw new Error(
-        `AUTH_PROXY_ROLE_MAP entry "${item}" has unknown role "${role}". Allowed roles: ${MONITORING_ROLES.join(', ')}.`,
+        `AUTH_PROXY_ROLE_MAP entry "${item}" has unknown role "${role}". Allowed roles: ${[...ASSIGNABLE_ROLES].join(', ')}.`,
       );
     }
     const candidate = role as MonitoringRole;
     const existing = Object.hasOwn(map, group) ? map[group] : undefined;
-    if (!existing || hasMonitoringRole(candidate, existing)) {
+    if (!existing || MONITORING_ROLE_PRECEDENCE[candidate] > MONITORING_ROLE_PRECEDENCE[existing]) {
       Object.defineProperty(map, group, {
         value: candidate,
         enumerable: true,
@@ -93,6 +141,7 @@ export function hasExplicitRbacConfig(env: NodeJS.ProcessEnv = process.env): boo
     parseUserList(env.MONITORING_ADMIN_USERS).size > 0 ||
     parseUserList(env.MONITORING_APPROVER_USERS).size > 0 ||
     parseUserList(env.MONITORING_OPERATOR_USERS).size > 0 ||
+    parseUserList(env.MONITORING_AUDITOR_USERS).size > 0 ||
     parseUserList(env.MONITORING_VIEWER_USERS).size > 0
   );
 }
@@ -101,6 +150,9 @@ export function remediationAuthPolicyError(
   auth: AuthConfig,
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
+  if (auth.mode === 'password' && isEnterpriseMode(env)) {
+    return 'Automated remediation cannot run in shared PLATFORM_PASSWORD mode when PV_ENTERPRISE_MODE=true.';
+  }
   if (auth.mode !== 'proxy') return undefined;
   if (!auth.userHeader || !hasExplicitRbacConfig(env)) {
     return 'Automated remediation cannot run in AUTH_MODE=proxy without AUTH_PROXY_HEADER and explicit RBAC configuration (AUTH_PROXY_ROLE_HEADER or MONITORING_*_USERS).';
@@ -121,12 +173,21 @@ export function assertStartupRemediationAuthPolicy(
 }
 
 export function parseAuthConfig(env: NodeJS.ProcessEnv, host: string): AuthConfig {
+  const enterprise = isEnterpriseMode(env);
   const rawMode = env.AUTH_MODE?.trim().toLowerCase() || undefined;
   const password = env.PLATFORM_PASSWORD || undefined;
   const rawHeader = env.AUTH_PROXY_HEADER?.trim() || undefined;
   const rawSharedSecret = env.AUTH_PROXY_SHARED_SECRET?.trim() || undefined;
   const rawSharedSecretHeader = env.AUTH_PROXY_SHARED_SECRET_HEADER?.trim() || undefined;
   const rawRoleMap = env.AUTH_PROXY_ROLE_MAP?.trim() || undefined;
+  const allowNoProxySecret =
+    !enterprise && env.AUTH_PROXY_ALLOW_INSECURE_NO_SECRET?.trim().toLowerCase() === 'true';
+  const allowSharedPasswordOffLoopback =
+    !enterprise && env.AUTH_ALLOW_SHARED_PASSWORD?.trim().toLowerCase() === 'true';
+
+  if (enterprise && env.MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN?.trim().toLowerCase() === 'true') {
+    throw new Error('MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN cannot be enabled when PV_ENTERPRISE_MODE=true.');
+  }
 
   let config: AuthConfig;
   switch (rawMode) {
@@ -155,7 +216,12 @@ export function parseAuthConfig(env: NodeJS.ProcessEnv, host: string): AuthConfi
       if (password) {
         throw new Error('PLATFORM_PASSWORD cannot be set when AUTH_MODE=proxy.');
       }
-      config = rawHeader ? { mode: 'proxy', userHeader: parseHeaderName(rawHeader) } : { mode: 'proxy' };
+      if (!rawHeader) {
+        throw new Error(
+          'AUTH_MODE=proxy requires AUTH_PROXY_HEADER to identify authenticated users (headerless proxy mode is disallowed).',
+        );
+      }
+      config = { mode: 'proxy', userHeader: parseHeaderName(rawHeader) };
       break;
     case 'loopback':
       if (password || rawHeader) {
@@ -165,6 +231,19 @@ export function parseAuthConfig(env: NodeJS.ProcessEnv, host: string): AuthConfi
       break;
     default:
       throw new Error(`AUTH_MODE "${env.AUTH_MODE}" is invalid. Use loopback, password, or proxy.`);
+  }
+
+  if (enterprise && config.mode !== 'proxy') {
+    throw new Error('PV_ENTERPRISE_MODE=true requires AUTH_MODE=proxy with an authenticating enterprise IdP proxy.');
+  }
+
+  if (config.mode === 'password') {
+    validatePasswordStrength(config.password);
+    if (!isLoopbackHost(host) && !allowSharedPasswordOffLoopback) {
+      throw new Error(
+        `Shared PLATFORM_PASSWORD mode on HOST=${host} has no individual user accountability. Use AUTH_MODE=proxy with an enterprise IdP, or set AUTH_ALLOW_SHARED_PASSWORD=true for non-enterprise single-user evaluation.`,
+      );
+    }
   }
 
   if (config.mode !== 'proxy') {
@@ -181,7 +260,7 @@ export function parseAuthConfig(env: NodeJS.ProcessEnv, host: string): AuthConfi
     if (rawSharedSecret) {
       config = {
         ...config,
-        sharedSecret: rawSharedSecret,
+        sharedSecret: validateProxySharedSecret(rawSharedSecret),
         sharedSecretHeader: rawSharedSecretHeader
           ? parseHeaderName(rawSharedSecretHeader, 'AUTH_PROXY_SHARED_SECRET_HEADER')
           : 'x-auth-proxy-secret',
@@ -189,6 +268,10 @@ export function parseAuthConfig(env: NodeJS.ProcessEnv, host: string): AuthConfi
     } else if (rawSharedSecretHeader) {
       parseHeaderName(rawSharedSecretHeader, 'AUTH_PROXY_SHARED_SECRET_HEADER');
       throw new Error('AUTH_PROXY_SHARED_SECRET_HEADER requires AUTH_PROXY_SHARED_SECRET to be set.');
+    } else if (!allowNoProxySecret) {
+      throw new Error(
+        'AUTH_MODE=proxy requires AUTH_PROXY_SHARED_SECRET (>= 32 chars) to authenticate proxy-to-app requests. Set AUTH_PROXY_ALLOW_INSECURE_NO_SECRET=true only in isolated non-enterprise testing.',
+      );
     }
     if (rawRoleMap) {
       config = {
@@ -196,11 +279,19 @@ export function parseAuthConfig(env: NodeJS.ProcessEnv, host: string): AuthConfi
         roleMap: parseRoleMap(rawRoleMap),
       };
     }
+    if (enterprise && !hasExplicitRbacConfig(env)) {
+      throw new Error(
+        'PV_ENTERPRISE_MODE=true requires explicit RBAC configuration (AUTH_PROXY_ROLE_HEADER with AUTH_PROXY_ROLE_MAP, or MONITORING_*_USERS).',
+      );
+    }
+    if (enterprise && env.AUTH_PROXY_ROLE_HEADER?.trim() && !rawRoleMap) {
+      throw new Error('PV_ENTERPRISE_MODE=true requires AUTH_PROXY_ROLE_MAP when AUTH_PROXY_ROLE_HEADER is set.');
+    }
   }
 
   if (config.mode === 'loopback' && !isLoopbackHost(host)) {
     throw new Error(
-      `HOST=${host} makes Platform Visualizer reachable from other machines. Set PLATFORM_PASSWORD, or set AUTH_MODE=proxy (and optionally AUTH_PROXY_HEADER) when running behind an auth proxy.`,
+      `HOST=${host} makes Platform Visualizer reachable from other machines. Set AUTH_MODE=proxy with AUTH_PROXY_HEADER and AUTH_PROXY_SHARED_SECRET (or PLATFORM_PASSWORD with AUTH_ALLOW_SHARED_PASSWORD=true for single-user evaluation).`,
     );
   }
 
@@ -221,55 +312,81 @@ function sanitizeActor(raw: string | undefined, fallback: string): string {
   return cleaned.length > 0 ? cleaned : fallback;
 }
 
-function resolveEnvRole(actor: string, env: NodeJS.ProcessEnv): { configured: boolean; role?: MonitoringRole } {
-  const lists: Record<MonitoringRole, Set<string>> = {
+function resolveEnvRoles(actor: string, env: NodeJS.ProcessEnv): { configured: boolean; roles: MonitoringRole[] } {
+  const lists: Record<Exclude<MonitoringRole, 'none'>, Set<string>> = {
     admin: parseUserList(env.MONITORING_ADMIN_USERS),
     approver: parseUserList(env.MONITORING_APPROVER_USERS),
     operator: parseUserList(env.MONITORING_OPERATOR_USERS),
+    auditor: parseUserList(env.MONITORING_AUDITOR_USERS),
     viewer: parseUserList(env.MONITORING_VIEWER_USERS),
   };
-  const configured = ROLE_PRIORITY.some((role) => lists[role].size > 0);
-  if (!configured) return { configured: false };
+  const configured = ROLE_PRIORITY.some((role) => role !== 'none' && lists[role].size > 0);
+  if (!configured) return { configured: false, roles: [] };
   const normalized = actor.toLowerCase();
+  const matched: MonitoringRole[] = [];
   for (const role of ROLE_PRIORITY) {
-    if (lists[role].has(normalized)) return { configured: true, role };
+    if (role !== 'none' && lists[role].has(normalized)) {
+      matched.push(role);
+    }
   }
-  return { configured: true };
+  return { configured: true, roles: matched };
 }
 
-function resolveProxyHeaderRole(
+function resolveProxyHeaderRoles(
   headers: HeaderLookup,
   env: NodeJS.ProcessEnv,
   configuredRoleMap?: Readonly<Record<string, MonitoringRole>>,
-): { configured: boolean; role?: MonitoringRole } {
+): { configured: boolean; roles: MonitoringRole[] } {
   const rawHeaderName = env.AUTH_PROXY_ROLE_HEADER?.trim();
   if (!rawHeaderName || !HEADER_NAME.test(rawHeaderName)) {
-    return { configured: false };
+    return { configured: false, roles: [] };
   }
   const value = headers.get(rawHeaderName.toLowerCase()) ?? headers.get(rawHeaderName);
-  if (!value) return { configured: true };
+  if (!value) return { configured: true, roles: [] };
   const roleMap = configuredRoleMap ?? parseRoleMap(env.AUTH_PROXY_ROLE_MAP);
-  let best: MonitoringRole | undefined;
+  const matched = new Set<MonitoringRole>();
   for (const token of value.split(/[,;]+/)) {
     const normalized = token.trim().toLowerCase();
     if (!normalized) continue;
     let candidate: MonitoringRole | undefined;
     if (roleMap !== undefined) {
       candidate = Object.hasOwn(roleMap, normalized) ? roleMap[normalized] : undefined;
-    } else if (ROLE_SET.has(normalized)) {
+    } else if (ASSIGNABLE_ROLES.has(normalized)) {
       candidate = normalized as MonitoringRole;
     }
-    if (candidate && (!best || hasMonitoringRole(candidate, best))) {
-      best = candidate;
-    }
+    if (candidate) matched.add(candidate);
   }
-  return { configured: true, ...(best ? { role: best } : {}) };
+  return { configured: true, roles: [...matched] };
 }
 
-function higherRole(a: MonitoringRole | undefined, b: MonitoringRole | undefined): MonitoringRole | undefined {
-  if (!a) return b;
-  if (!b) return a;
-  return hasMonitoringRole(a, b) ? a : b;
+function pickPrimaryRole(roles: readonly MonitoringRole[]): MonitoringRole {
+  let best: MonitoringRole = 'none';
+  for (const role of roles) {
+    if (MONITORING_ROLE_PRECEDENCE[role] > MONITORING_ROLE_PRECEDENCE[best]) {
+      best = role;
+    }
+  }
+  return best;
+}
+
+export function actorHasRole(actor: ActorContext, required: MonitoringRole): boolean {
+  if (required === 'none') return true;
+  if (actor.roles && actor.roles.length > 0) {
+    return actor.roles.some((role) => hasMonitoringRole(role, required));
+  }
+  return hasMonitoringRole(actor.role, required);
+}
+
+export function actorCanApproveRemediation(
+  actor: ActorContext,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (actor.authMode === 'loopback') return true;
+  if (isSeparateApproverRequired(env)) {
+    const explicit = actor.roles ?? [actor.role];
+    return explicit.includes('approver');
+  }
+  return actorHasRole(actor, 'approver');
 }
 
 export function resolveActor(
@@ -279,29 +396,51 @@ export function resolveActor(
 ): ActorContext {
   switch (auth.mode) {
     case 'loopback':
-      return { actor: 'local-operator', role: 'admin', authMode: 'loopback', verifiedIdentity: true };
+      return {
+        actor: 'local-operator',
+        role: 'admin',
+        roles: ['admin', 'approver', 'operator', 'auditor', 'viewer'],
+        authMode: 'loopback',
+        verifiedIdentity: true,
+      };
     case 'password':
-      return { actor: 'shared-password-operator', role: 'admin', authMode: 'password', verifiedIdentity: false };
+      return {
+        actor: 'shared-password-operator',
+        role: 'admin',
+        roles: ['admin'],
+        authMode: 'password',
+        verifiedIdentity: false,
+      };
     case 'proxy': {
-      if (!auth.userHeader) {
-        return { actor: 'anonymous-proxy', role: 'viewer', authMode: 'proxy', verifiedIdentity: false };
-      }
       const actor = sanitizeActor(headers.get(auth.userHeader), '');
       if (!actor) {
-        return { actor: 'anonymous-proxy', role: 'viewer', authMode: 'proxy', verifiedIdentity: false };
+        return { actor: 'anonymous-proxy', role: 'none', roles: [], authMode: 'proxy', verifiedIdentity: false };
       }
-      const headerRole = resolveProxyHeaderRole(headers, env, auth.roleMap);
-      const envRole = resolveEnvRole(actor, env);
+      const headerRole = resolveProxyHeaderRoles(headers, env, auth.roleMap);
+      const envRole = resolveEnvRoles(actor, env);
       const roleEnforcementEnabled = headerRole.configured || envRole.configured;
       if (roleEnforcementEnabled) {
-        const role: MonitoringRole = higherRole(headerRole.role, envRole.role) ?? 'viewer';
-        return { actor, role, authMode: 'proxy', verifiedIdentity: true };
+        const merged = [...new Set([...headerRole.roles, ...envRole.roles])];
+        const primary = pickPrimaryRole(merged);
+        return { actor, role: primary, roles: merged, authMode: 'proxy', verifiedIdentity: true };
       }
       const allowUnconfiguredProxyAdmin =
+        !isEnterpriseMode(env) &&
         env.MONITORING_ALLOW_UNCONFIGURED_PROXY_ADMIN?.trim().toLowerCase() === 'true';
+      if (allowUnconfiguredProxyAdmin) {
+        return {
+          actor,
+          role: 'admin',
+          roles: ['admin'],
+          authMode: 'proxy',
+          verifiedIdentity: true,
+          roleUnconfigured: true,
+        };
+      }
       return {
         actor,
-        role: allowUnconfiguredProxyAdmin ? 'admin' : 'viewer',
+        role: 'none',
+        roles: [],
         authMode: 'proxy',
         verifiedIdentity: true,
         roleUnconfigured: true,

@@ -577,7 +577,7 @@ export function AuditLogCard({
     <div className="monitor-changes-card">
       <div className="monitor-settings-head">
         <h2>
-          <ScrollText size={16} aria-hidden /> Immutable audit log
+          <ScrollText size={16} aria-hidden /> Tamper-evident audit log
         </h2>
         <button type="button" className="button" disabled={refreshing} onClick={() => void refresh()}>
           <RefreshCw size={14} aria-hidden className={refreshing ? 'spinning' : undefined} />

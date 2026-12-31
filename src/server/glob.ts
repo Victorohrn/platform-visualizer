@@ -1,4 +1,5 @@
+import { wildcardMatches } from '../shared/wildcard.ts';
+
 export function globMatches(pattern: string, value: string): boolean {
-  const source = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*+/g, '.*').replace(/\?/g, '.');
-  return new RegExp(`^${source}$`, 'is').test(value);
+  return wildcardMatches(pattern, value, { caseInsensitive: true, matchQuestionMark: true });
 }

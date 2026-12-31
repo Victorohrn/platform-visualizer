@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { SEVERITIES } from '../shared/access.ts';
 import {
   AI_PROVIDERS,
@@ -21,8 +22,46 @@ import {
   type PlatformDetection,
 } from '../shared/advisor.ts';
 import { AiError, generateAiJson, prepareAiConfig, usesDefaultProviderOrigin, type AiPrompts } from './ai.ts';
+import { isEnterpriseMode } from './crypto.ts';
+import { redactRecord, redactText } from './monitoring/redact.ts';
 import type { Platform } from './platform.ts';
 import type { Store } from './store.ts';
+
+function shouldPseudonymizeAiPii(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (isEnterpriseMode(env)) return true;
+  return env.AI_ALLOW_IDENTIFIABLE_PII?.trim().toLowerCase() !== 'true';
+}
+
+function pseudonymizePlatformContext(context: PlatformContext): {
+  sanitized: PlatformContext;
+  identityMap: Map<string, string>;
+} {
+  const identityMap = new Map<string, string>();
+  const aliasFor = (id: string, kind: string): string => {
+    const digest = createHash('sha256').update(id).digest('hex').slice(0, 10);
+    const alias = `${kind}-${digest}`;
+    identityMap.set(alias, id);
+    return alias;
+  };
+  const nextContext: PlatformContext = {
+    ...context,
+    accessSummary: {
+      ...context.accessSummary,
+      topFindings: context.accessSummary.topFindings.map((finding) => {
+        const alias = aliasFor(finding.identityId, finding.identityKind);
+        return {
+          ...finding,
+          identityId: alias,
+          identityName: alias,
+        };
+      }),
+    },
+  };
+  return {
+    sanitized: redactRecord(nextContext) as PlatformContext,
+    identityMap,
+  };
+}
 
 export class AdvisorError extends Error {}
 
@@ -90,16 +129,35 @@ export class Advisor {
     return sanitizeAdvisorConfig(config, envKeyAllowed && Boolean(process.env[meta.envKey]?.trim()));
   }
 
-  saveConfig(input: AdvisorConfigInput): AdvisorConfigInfo {
+  saveConfigWithDiff(input: AdvisorConfigInput): {
+    config: AdvisorConfigInfo;
+    changedFields: string[];
+    endpointChanged: boolean;
+  } {
     const { provider, model, baseUrl = '', deployment = '', apiVersion = '' } = input;
     const existing = this.store.getAdvisorConfig();
-    const canReuseKey =
+    const sameOrigin =
       existing !== undefined &&
       existing.provider === provider &&
       sameEffectiveOrigin(existing.provider, existing.baseUrl, provider, baseUrl);
-    const apiKey = input.apiKey ?? (canReuseKey ? existing.apiKey : '');
+    const apiKey = input.apiKey ?? (sameOrigin ? existing.apiKey : '');
+    const changedFields: string[] = [];
+    if (!existing || existing.provider !== provider) changedFields.push('provider');
+    if (!existing || existing.model !== model) changedFields.push('model');
+    if (!existing || existing.baseUrl !== baseUrl) changedFields.push('baseUrl');
+    if (!existing || existing.deployment !== deployment) changedFields.push('deployment');
+    if (!existing || existing.apiVersion !== apiVersion) changedFields.push('apiVersion');
+    if (input.apiKey !== undefined) changedFields.push('apiKey');
     this.store.saveAdvisorConfig({ provider, model, baseUrl, deployment, apiVersion, apiKey });
-    return this.getConfig();
+    return {
+      config: this.getConfig(),
+      changedFields,
+      endpointChanged: existing !== undefined && !sameOrigin,
+    };
+  }
+
+  saveConfig(input: AdvisorConfigInput): AdvisorConfigInfo {
+    return this.saveConfigWithDiff(input).config;
   }
 
   getReport(): { report: AdvisorReport | null; detection: PlatformDetection } {
@@ -135,8 +193,18 @@ export class Advisor {
       });
       const frameworks = request.frameworks?.length ? request.frameworks : context.detection.recommendedFrameworks;
       const pillars = request.pillars?.length ? request.pillars : PILLAR_IDS;
-      const prompts = buildAdvisorPrompts(context, frameworks, pillars, request.focus);
+      const pseudonymize = shouldPseudonymizeAiPii();
+      const { sanitized, identityMap } = pseudonymize
+        ? pseudonymizePlatformContext(context)
+        : { sanitized: redactRecord(context) as PlatformContext, identityMap: new Map<string, string>() };
+      const safeFocus = request.focus ? redactText(request.focus) : undefined;
+      const prompts = buildAdvisorPrompts(sanitized, frameworks, pillars, safeFocus);
       const result = await generateAiJson(prepared, prompts, aiResponseSchema, this.fetchImpl);
+      if (identityMap.size > 0) {
+        for (const rec of result.recommendations) {
+          rec.affectedIdentities = rec.affectedIdentities.map((id) => identityMap.get(id) ?? id);
+        }
+      }
       this.filterLinks(result);
       result.recommendations.sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity));
       const report: AdvisorReport = {

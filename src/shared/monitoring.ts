@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { SEVERITIES } from './access.ts';
 import { KIND_NAMES, type Entity, type Topology } from './model.ts';
+import { wildcardMatches } from './wildcard.ts';
 
 export const PLAYBOOK_MODES = ['autonomous', 'approval_required', 'dry_run'] as const;
 export type PlaybookMode = (typeof PLAYBOOK_MODES)[number];
@@ -15,18 +16,30 @@ export function isModeEscalation(base: PlaybookMode, requested: PlaybookMode): b
   return PLAYBOOK_MODE_RANK[requested] > PLAYBOOK_MODE_RANK[base];
 }
 
-export const MONITORING_ROLES = ['viewer', 'operator', 'approver', 'admin'] as const;
+export const MONITORING_ROLES = ['none', 'viewer', 'auditor', 'operator', 'approver', 'admin'] as const;
 export type MonitoringRole = (typeof MONITORING_ROLES)[number];
 
-const MONITORING_ROLE_RANK: Record<MonitoringRole, number> = {
-  viewer: 0,
-  operator: 1,
-  approver: 2,
-  admin: 3,
+const MONITORING_ROLE_CAPABILITIES: Record<MonitoringRole, ReadonlySet<MonitoringRole>> = {
+  none: new Set<MonitoringRole>(),
+  viewer: new Set<MonitoringRole>(['viewer']),
+  auditor: new Set<MonitoringRole>(['viewer', 'auditor']),
+  operator: new Set<MonitoringRole>(['viewer', 'operator']),
+  approver: new Set<MonitoringRole>(['viewer', 'operator', 'approver']),
+  admin: new Set<MonitoringRole>(['viewer', 'auditor', 'operator', 'approver', 'admin']),
+};
+
+export const MONITORING_ROLE_PRECEDENCE: Record<MonitoringRole, number> = {
+  none: 0,
+  viewer: 1,
+  auditor: 2,
+  operator: 3,
+  approver: 4,
+  admin: 5,
 };
 
 export function hasMonitoringRole(actual: MonitoringRole, required: MonitoringRole): boolean {
-  return MONITORING_ROLE_RANK[actual] >= MONITORING_ROLE_RANK[required];
+  if (required === 'none') return true;
+  return MONITORING_ROLE_CAPABILITIES[actual].has(required);
 }
 
 export const PLAYBOOK_STEP_ACTIONS = [
@@ -341,6 +354,7 @@ export const playbookSchema = z.object({
   match: playbookMatchSchema,
   steps: z.array(playbookStepSchema).min(1),
   updatedAt: z.string().optional(),
+  updatedBy: z.string().optional(),
 });
 export type Playbook = z.infer<typeof playbookSchema>;
 
@@ -733,7 +747,7 @@ export const monitoringConfigSchema = z.object({
   remediationEnabled: z.boolean().default(false),
   emergencyStop: z.boolean().default(false),
   allowedNamespaces: namespaceListSchema.default([]),
-  deniedNamespaces: namespaceListSchema.default(['kube-system', 'kube-public', 'kube-node-lease']),
+  deniedNamespaces: namespaceListSchema.default(['kube-system', 'kube-public', 'kube-node-lease', 'platform-visualizer']),
   sendTelemetryToAi: z.boolean().default(false),
   collectPodLogs: z.boolean().default(false),
   cooldownMinutes: z.number().int().min(1).max(1440).default(15),
@@ -747,6 +761,7 @@ export const monitoringConfigSchema = z.object({
   approvalTtlMinutes: z.number().int().min(5).max(1440).default(60),
   verifyTimeoutSeconds: z.number().int().min(5).max(600).default(120),
   autoResolveOnRecovery: z.boolean().default(true),
+  updatedBy: z.string().optional(),
 });
 export type MonitoringConfig = z.infer<typeof monitoringConfigSchema>;
 
@@ -774,18 +789,35 @@ export type MonitoringConfigInput = z.infer<typeof monitoringConfigInputSchema>;
 
 export const DEFAULT_MONITORING_CONFIG: MonitoringConfig = monitoringConfigSchema.parse({});
 
+export const SYSTEM_PROTECTED_NAMESPACES: readonly string[] = [
+  'kube-system',
+  'kube-public',
+  'kube-node-lease',
+  'platform-visualizer',
+];
+
 export function isNamespaceAllowed(
   namespace: string,
   config: Pick<MonitoringConfig, 'allowedNamespaces' | 'deniedNamespaces'>,
+  extraProtected: readonly string[] = [],
 ): boolean {
   const normalized = namespace.trim().toLowerCase();
   if (!normalized) return false;
+  for (const protectedNs of SYSTEM_PROTECTED_NAMESPACES) {
+    if (normalized === protectedNs) return false;
+  }
+  for (const protectedNs of extraProtected) {
+    if (normalized === protectedNs.trim().toLowerCase()) return false;
+  }
+  const denied = config.deniedNamespaces.map((item) => item.trim().toLowerCase()).filter(Boolean);
+  if (denied.includes(normalized)) {
+    return false;
+  }
   const allowed = config.allowedNamespaces.map((item) => item.trim().toLowerCase()).filter(Boolean);
   if (allowed.length > 0) {
     return allowed.includes(normalized);
   }
-  const denied = config.deniedNamespaces.map((item) => item.trim().toLowerCase()).filter(Boolean);
-  return !denied.includes(normalized);
+  return true;
 }
 
 export const AUDIT_OUTCOMES = ['allowed', 'denied', 'succeeded', 'failed'] as const;
@@ -797,6 +829,10 @@ export const auditEventSchema = z.object({
   timestamp: z.string().min(1),
   actor: z.string().min(1),
   role: z.enum(MONITORING_ROLES),
+  authMode: z.enum(['loopback', 'password', 'proxy', 'token', 'system']).optional(),
+  clientIp: z.string().optional(),
+  requestId: z.string().optional(),
+  userAgent: z.string().optional(),
   action: z.string().min(1),
   targetType: z.string().min(1),
   targetId: z.string().min(1),
@@ -865,9 +901,7 @@ export function mergePlaybooks(overrides: readonly Playbook[]): Playbook[] {
 }
 
 function matchesWildcard(value: string, pattern: string): boolean {
-  const collapsed = pattern.replace(/\*+/g, '*');
-  const escaped = collapsed.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-  return new RegExp(`^${escaped}$`, 'i').test(value);
+  return wildcardMatches(pattern, value, { caseInsensitive: true, matchQuestionMark: false });
 }
 
 function patternSpecificity(pattern: string): number {

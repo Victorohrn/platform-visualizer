@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import type { Access } from '../shared/access.ts';
 import type { AdvisorConfigInput, AnalyzeRequest } from '../shared/advisor.ts';
@@ -13,6 +14,14 @@ import type {
 import { Advisor, AdvisorError } from './advisor.ts';
 import type { ActorContext, AuthConfig } from './auth.ts';
 import { messageOf, snapshotSchema, type Config, type ConnectorDefinition, type Snapshot } from './connectors/contract.ts';
+import {
+  hashPushToken,
+  isEnvReference,
+  isHashedPushToken,
+  redactUrlCredentials,
+  verifyHashedPushToken,
+} from './crypto.ts';
+import { isLocalHostAccessAllowed } from './egress.ts';
 import type { K8sClientFactory } from './monitoring/agent.ts';
 import {
   MonitorEngine,
@@ -22,12 +31,49 @@ import {
   MonitoringNotFoundError,
 } from './monitoring/engine.ts';
 import type { VerifyHealthOptions } from './monitoring/kubernetes.ts';
+import { redactText } from './monitoring/redact.ts';
 import { resolveSources, type Resolved } from './resolve.ts';
-import { IncidentConflictError, type ConnectorSettings, type Store, type StoredConnector } from './store.ts';
+import {
+  IncidentConflictError,
+  type AuditIntegrityStatus,
+  type ConnectorSettings,
+  type ErasureResult,
+  type RetentionPruneOptions,
+  type RetentionPruneResult,
+  type Store,
+  type StoredConnector,
+} from './store.ts';
 
 const SYNC_TIMEOUT_MS = 5 * 60_000;
 const SCHEDULER_TICK_MS = 15_000;
+const AUDIT_VERIFY_INTERVAL_MS = 15 * 60_000;
+const RETENTION_INTERVAL_MS = 6 * 60 * 60_000;
+const SUGGESTIONS_CACHE_TTL_MS = 30_000;
 const DETECT_TIMEOUT_MS = 800;
+
+const ENDPOINT_FIELD_KEYS = new Set([
+  'url',
+  'endpoint',
+  'location',
+  'destination',
+  'path',
+  'server',
+  'host',
+  'context',
+  'remediationContext',
+  'tenant',
+  'subscription',
+  'project',
+  'account',
+  'tailnet',
+]);
+
+export interface ConnectorUpdateResult {
+  connector: ConnectorInfo;
+  changedFields: string[];
+  secretsDropped: boolean;
+  endpointChanges: Record<string, { before: string; after: string }>;
+}
 
 export class InputError extends Error {}
 export class NotFoundError extends Error {}
@@ -58,12 +104,21 @@ export class Platform {
   private readonly monitor: MonitorEngine;
   private readonly types: Map<string, ConnectorDefinition>;
   private cached: Resolved | undefined;
+  private cachedSuggestions: { at: number; items: ConnectorSuggestion[] } | undefined;
   private timer: NodeJS.Timeout | undefined;
+  private auditTimer: NodeJS.Timeout | undefined;
+  private retentionTimer: NodeJS.Timeout | undefined;
   private stopping = false;
 
   constructor(store: Store, types: Map<string, ConnectorDefinition>, options: PlatformOptions = {}) {
     this.store = store;
     this.types = types;
+    for (const [type, def] of types) {
+      this.store.registerSecretKeys(
+        type,
+        new Set(def.fields.filter((f) => f.type === 'secret').map((f) => f.key)),
+      );
+    }
     this.advisor = new Advisor(store, this, options.advisorFetch);
     this.monitor = new MonitorEngine(
       store,
@@ -95,11 +150,34 @@ export class Platform {
     this.monitor.start();
     this.syncDue();
     this.timer = setInterval(() => this.syncDue(), SCHEDULER_TICK_MS);
+    this.auditTimer = setInterval(() => {
+      const status = this.store.auditIntegrityStatus();
+      if (!status.valid || !status.denialsValid) {
+        console.error(
+          JSON.stringify({
+            type: 'security_alert',
+            alert: 'audit_chain_integrity_failure',
+            ...status,
+          }),
+        );
+      }
+    }, AUDIT_VERIFY_INTERVAL_MS);
+    this.auditTimer.unref();
+    this.retentionTimer = setInterval(() => {
+      try {
+        this.store.pruneRetention();
+      } catch (error) {
+        console.error(`[retention] Periodic prune failed: ${messageOf(error)}`);
+      }
+    }, RETENTION_INTERVAL_MS);
+    this.retentionTimer.unref();
   }
 
   async stop() {
     this.stopping = true;
     clearInterval(this.timer);
+    clearInterval(this.auditTimer);
+    clearInterval(this.retentionTimer);
     for (const run of this.runs.values()) run.abort.abort();
     await Promise.all([...this.runs.values()].map((r) => r.done));
     await this.monitor.stop();
@@ -123,6 +201,10 @@ export class Platform {
 
   saveAdvisorConfig(input: AdvisorConfigInput) {
     return this.advisor.saveConfig(input);
+  }
+
+  saveAdvisorConfigWithDiff(input: AdvisorConfigInput) {
+    return this.advisor.saveConfigWithDiff(input);
   }
 
   advisorReport() {
@@ -206,6 +288,24 @@ export class Platform {
     return this.monitor.listAuditEvents(limit, outcome);
   }
 
+  auditIntegrityStatus(): AuditIntegrityStatus {
+    return this.store.auditIntegrityStatus();
+  }
+
+  rotateEncryptionKey(): { connectorsUpdated: number; advisorUpdated: boolean } {
+    return this.store.rotateEncryptionKey();
+  }
+
+  pruneRetention(options?: RetentionPruneOptions): RetentionPruneResult {
+    return this.store.pruneRetention(options);
+  }
+
+  eraseIdentityData(identifier: string): ErasureResult {
+    const result = this.store.eraseIdentityData(identifier);
+    this.changed();
+    return result;
+  }
+
   recordMonitoringAccessDenied(
     actor: ActorContext,
     action: string,
@@ -270,26 +370,35 @@ export class Platform {
     return [...this.types.values()].map(({ type, name, category, summary, access, fields }) => ({ type, name, category, summary, access, fields }));
   }
 
-  connectors(): ConnectorInfo[] {
-    return this.store.list().map((c) => this.describe(c));
+  connectors(options?: { includeConfig?: boolean }): ConnectorInfo[] {
+    return this.store.list().map((c) => this.describe(c, options));
   }
 
-  private describe(connector: StoredConnector): ConnectorInfo {
+  private describe(connector: StoredConnector, options?: { includeConfig?: boolean }): ConnectorInfo {
+    const includeConfig = options?.includeConfig ?? true;
     const fields = this.types.get(connector.type)?.fields ?? [];
     const settings = (secret: boolean) => fields.filter((f) => (f.type === 'secret') === secret && connector.config[f.key] !== undefined).map((f) => f.key);
     const size = this.store.snapshotSize(connector.id);
+    const sanitizedConfig = includeConfig
+      ? Object.fromEntries(
+          settings(false).map((key) => {
+            const raw = connector.config[key]!;
+            return [key, typeof raw === 'string' ? redactUrlCredentials(raw) : raw];
+          }),
+        )
+      : {};
     return {
       id: connector.id,
       type: connector.type,
       name: connector.name,
       enabled: connector.enabled,
       intervalMinutes: connector.intervalMinutes,
-      config: Object.fromEntries(settings(false).map((key) => [key, connector.config[key]!])),
+      config: sanitizedConfig,
       secretsSet: settings(true).filter((key) => connector.config[key] !== ''),
       state: this.runs.has(connector.id) ? 'running' : connector.lastError ? 'error' : connector.lastSuccessAt ? 'ok' : 'never',
-      lastError: connector.lastError,
+      lastError: includeConfig && connector.lastError ? redactText(connector.lastError) : undefined,
       lastSuccessAt: connector.lastSuccessAt,
-      warnings: connector.warnings,
+      warnings: includeConfig ? connector.warnings.map((w) => redactText(w)) : [],
       entityCount: size.entities,
       linkCount: size.links,
     };
@@ -300,6 +409,13 @@ export class Platform {
   }
 
   async suggestions(): Promise<ConnectorSuggestion[]> {
+    if (!isLocalHostAccessAllowed()) {
+      return [];
+    }
+    const now = Date.now();
+    if (this.cachedSuggestions && now - this.cachedSuggestions.at < SUGGESTIONS_CACHE_TTL_MS) {
+      return this.cachedSuggestions.items;
+    }
     const existing = this.store.list();
     const found = await Promise.all(
       [...this.types.values()].map(async (definition) => {
@@ -311,28 +427,88 @@ export class Platform {
         return connected ? [] : [{ type: definition.type, ...suggestion }];
       }),
     );
-    return found.flat();
+    const items = found.flat();
+    this.cachedSuggestions = { at: now, items };
+    return items;
   }
 
   create(settings: ConnectorSettings): ConnectorInfo {
-    const id = this.store.create({ ...settings, config: this.checkConfig(settings.type, settings.config) });
+    const checked = this.checkConfig(settings.type, settings.config);
+    const storedConfig = prepareStoredConnectorConfig(settings.type, checked);
+    let id: string;
+    try {
+      id = this.store.create({ ...settings, config: storedConfig });
+    } catch (error) {
+      throw new InputError(messageOf(error));
+    }
+    this.cachedSuggestions = undefined;
     this.changed();
     void this.sync(id);
     return this.describe(this.store.get(id)!);
   }
 
-  update(id: string, changes: Partial<Omit<ConnectorSettings, 'type'>>): ConnectorInfo | undefined {
+  updateWithDiff(id: string, changes: Partial<Omit<ConnectorSettings, 'type'>>): ConnectorUpdateResult | undefined {
     const current = this.store.get(id);
     if (!current) return undefined;
-    const kept = Object.fromEntries(Object.entries(current.config).filter(([key]) => this.secretKeys(current.type).has(key)));
-    const config = changes.config ? this.checkConfig(current.type, { ...kept, ...changes.config }) : current.config;
-    this.store.update(id, { name: changes.name ?? current.name, enabled: changes.enabled ?? current.enabled, intervalMinutes: changes.intervalMinutes ?? current.intervalMinutes, config });
+    const secrets = this.secretKeys(current.type);
+    const endpointChanges: Record<string, { before: string; after: string }> = {};
+    const changedFields: string[] = [];
+
+    if (changes.name !== undefined && changes.name !== current.name) changedFields.push('name');
+    if (changes.enabled !== undefined && changes.enabled !== current.enabled) changedFields.push('enabled');
+    if (changes.intervalMinutes !== undefined && changes.intervalMinutes !== current.intervalMinutes) {
+      changedFields.push('intervalMinutes');
+    }
+
+    let endpointChanged = false;
+    if (changes.config) {
+      for (const [key, nextVal] of Object.entries(changes.config)) {
+        const prevVal = current.config[key];
+        if (nextVal !== prevVal) {
+          changedFields.push(`config.${key}`);
+          if (!secrets.has(key) && ENDPOINT_FIELD_KEYS.has(key)) {
+            endpointChanged = true;
+            endpointChanges[key] = {
+              before: redactUrlCredentials(String(prevVal ?? '')),
+              after: redactUrlCredentials(String(nextVal ?? '')),
+            };
+          }
+        }
+      }
+    }
+
+    const kept = endpointChanged
+      ? {}
+      : Object.fromEntries(Object.entries(current.config).filter(([key]) => secrets.has(key)));
+    const secretsDropped = endpointChanged && Object.keys(current.config).some((key) => secrets.has(key) && current.config[key] !== '');
+    const checked = changes.config ? this.checkConfig(current.type, { ...kept, ...changes.config }) : current.config;
+    const config = changes.config ? prepareStoredConnectorConfig(current.type, checked) : current.config;
+    try {
+      this.store.update(id, {
+        name: changes.name ?? current.name,
+        enabled: changes.enabled ?? current.enabled,
+        intervalMinutes: changes.intervalMinutes ?? current.intervalMinutes,
+        config,
+      });
+    } catch (error) {
+      throw new InputError(messageOf(error));
+    }
+    this.cachedSuggestions = undefined;
     this.changed();
     if (changes.config || (changes.enabled && !current.enabled)) {
       this.runs.get(id)?.abort.abort();
       void (this.runs.get(id)?.done ?? Promise.resolve()).then(() => this.sync(id));
     }
-    return this.describe(this.store.get(id)!);
+    return {
+      connector: this.describe(this.store.get(id)!),
+      changedFields,
+      secretsDropped,
+      endpointChanges,
+    };
+  }
+
+  update(id: string, changes: Partial<Omit<ConnectorSettings, 'type'>>): ConnectorInfo | undefined {
+    return this.updateWithDiff(id, changes)?.connector;
   }
 
   delete(id: string): boolean {
@@ -421,14 +597,32 @@ export class Platform {
     }
   }
 
-  pushToken(id: string): string | undefined {
+  verifyPushToken(id: string, candidate: string): boolean {
+    if (!candidate) return false;
     const connector = this.store.get(id);
-    if (connector?.type !== 'push' || !connector.enabled) return undefined;
+    if (connector?.type !== 'push' || !connector.enabled) return false;
+    const stored = String(connector.config.token ?? '').trim();
+    if (!stored) return false;
+    if (isHashedPushToken(stored)) {
+      return verifyHashedPushToken(stored, candidate);
+    }
     try {
-      return readPushToken(connector.config);
+      const expected = readPushToken(connector.config);
+      const digest = (v: string) => createHash('sha256').update(v).digest();
+      const matched = timingSafeEqual(digest(expected), digest(candidate));
+      // Transparently upgrade legacy plaintext push tokens to salted scrypt hashes.
+      if (matched && !isEnvReference(stored)) {
+        this.store.update(id, {
+          name: connector.name,
+          enabled: connector.enabled,
+          intervalMinutes: connector.intervalMinutes,
+          config: { ...connector.config, token: hashPushToken(expected) },
+        });
+      }
+      return matched;
     } catch (error) {
       console.error(`${connector.name}: ${messageOf(error)}`);
-      return undefined;
+      return false;
     }
   }
 
@@ -438,7 +632,16 @@ export class Platform {
   }
 }
 
+function prepareStoredConnectorConfig(type: string, checked: Config): Config {
+  if (type !== 'push') return checked;
+  const raw = String(checked.token ?? '').trim();
+  if (!raw || isEnvReference(raw) || isHashedPushToken(raw)) return checked;
+  return { ...checked, token: hashPushToken(raw) };
+}
+
 function readPushToken(config: Config): string {
+  const raw = String(config.token ?? '').trim();
+  if (isHashedPushToken(raw)) return raw;
   const token = String(withEnvironment(config).token).trim();
   if (token.length < 16) throw new Error('The token needs at least 16 characters');
   return token;

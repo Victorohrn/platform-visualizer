@@ -34,8 +34,19 @@ export class ApiError extends Error {
 
 async function call<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   let response: Response;
+  const headers: Record<string, string> = {};
+  if (method !== 'GET' && method !== 'HEAD') {
+    headers['x-requested-with'] = 'platform-visualizer';
+  }
+  if (body !== undefined) {
+    headers['content-type'] = 'application/json';
+  }
   try {
-    response = await fetch(`/api${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } }) });
+    response = await fetch(`/api${path}`, {
+      method,
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
   } catch {
     throw new Error('The Platform Visualizer server does not answer. Check that it is still running.');
   }
@@ -54,7 +65,8 @@ export interface ConnectorDraft {
 export interface MonitoringActor {
   actor: string;
   role: MonitoringRole;
-  authMode: 'loopback' | 'password' | 'proxy';
+  roles?: readonly MonitoringRole[];
+  authMode: 'loopback' | 'password' | 'proxy' | 'token' | 'system';
 }
 
 export const api = {
@@ -110,16 +122,23 @@ export interface Platform {
 
 const oldIfSame = <T,>(old: T | undefined, next: T): T => (old && JSON.stringify(old) === JSON.stringify(next) ? old : next);
 
+const EMPTY_ACCESS: Access = { identities: [], scopes: [], grants: [], sources: [] };
+
 export function usePlatform(): { platform: Platform | undefined; offline: boolean } {
   const [platform, setPlatform] = useState<Platform>();
   const [offline, setOffline] = useState(false);
 
   const load = useCallback(async () => {
+    const optionalCall = <T,>(path: string, fallback: T): Promise<T> =>
+      call<T>(path).catch((error) => {
+        if (error instanceof ApiError && error.status === 403) return fallback;
+        throw error;
+      });
     const [topology, access, connectors, incidents] = await Promise.all([
       call<Topology>('/topology'),
-      call<Access>('/access'),
-      call<ConnectorInfo[]>('/connectors'),
-      call<Incident[]>('/monitoring/incidents'),
+      optionalCall<Access>('/access', EMPTY_ACCESS),
+      optionalCall<ConnectorInfo[]>('/connectors', []),
+      optionalCall<Incident[]>('/monitoring/incidents', []),
     ]);
     setPlatform((old) => ({
       topology: oldIfSame(old?.topology, topology),

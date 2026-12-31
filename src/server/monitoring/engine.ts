@@ -4,7 +4,6 @@ import {
   STEP_ACTION_META,
   canTransitionIncident,
   diffTopologyStates,
-  hasMonitoringRole,
   isActiveIncidentStatus,
   isModeEscalation,
   matchPlaybook,
@@ -27,7 +26,14 @@ import {
   type ScanResponse,
   type TriggerTroubleshootingInput,
 } from '../../shared/monitoring.ts';
-import { remediationAuthPolicyError, type ActorContext, type AuthConfig } from '../auth.ts';
+import {
+  actorCanApproveRemediation,
+  actorHasRole,
+  isSeparateApproverRequired,
+  remediationAuthPolicyError,
+  type ActorContext,
+  type AuthConfig,
+} from '../auth.ts';
 import { messageOf, type Config, type Snapshot } from '../connectors/contract.ts';
 import { normalizeAddress } from '../net.ts';
 import { resolveSources } from '../resolve.ts';
@@ -64,7 +70,7 @@ import {
   type SnapshotResolutionCache,
 } from './agent.ts';
 import type { VerifyHealthOptions } from './kubernetes.ts';
-import { redactText } from './redact.ts';
+import { redactRecord, redactText } from './redact.ts';
 
 export {
   MonitoringConflictError,
@@ -453,12 +459,16 @@ export class MonitorEngine {
       timestamp: this.nowFn().toISOString(),
       actor: actor.actor,
       role: actor.role,
+      ...(actor.authMode ? { authMode: actor.authMode } : {}),
+      ...(actor.clientIp ? { clientIp: actor.clientIp } : {}),
+      ...(actor.requestId ? { requestId: actor.requestId } : {}),
+      ...(actor.userAgent ? { userAgent: actor.userAgent } : {}),
       action,
       targetType,
       targetId,
       outcome,
       detail: redactText(detail),
-      ...(metadata ? { metadata } : {}),
+      ...(metadata ? { metadata: redactRecord(metadata) as Record<string, unknown> } : {}),
     });
   }
 
@@ -829,7 +839,14 @@ export class MonitorEngine {
     const definedUpdates = Object.fromEntries(
       Object.entries(input).filter(([, value]) => value !== undefined),
     );
-    const saved = monitoringConfigSchema.parse({ ...current, ...definedUpdates });
+    const saved = monitoringConfigSchema.parse({
+      ...current,
+      ...definedUpdates,
+      updatedBy: actor.actor,
+    });
+    const changedFields = Object.keys(definedUpdates).filter(
+      (key) => JSON.stringify(current[key as keyof MonitoringConfig]) !== JSON.stringify(saved[key as keyof MonitoringConfig]),
+    );
     this.store.saveMonitoringConfig(saved);
     this.recordAudit(
       actor,
@@ -838,6 +855,13 @@ export class MonitorEngine {
       'default',
       'succeeded',
       `Updated monitoring config (enabled=${saved.enabled}, remediationEnabled=${saved.remediationEnabled}, emergencyStop=${saved.emergencyStop})`,
+      {
+        changedFields,
+        remediationEnabled: saved.remediationEnabled,
+        emergencyStop: saved.emergencyStop,
+        allowedNamespaces: saved.allowedNamespaces,
+        deniedNamespaces: saved.deniedNamespaces,
+      },
     );
     this.host.onChange();
     return saved;
@@ -858,6 +882,7 @@ export class MonitorEngine {
       ...input,
       builtin: false,
       updatedAt: now,
+      updatedBy: actor.actor,
     };
     this.store.createPlaybook(playbook);
     this.recordAudit(
@@ -867,6 +892,11 @@ export class MonitorEngine {
       playbook.id,
       'succeeded',
       `Created playbook "${playbook.name}" (mode=${playbook.mode})`,
+      {
+        mode: playbook.mode,
+        enabled: playbook.enabled,
+        mutatingSteps: playbook.steps.filter((s) => STEP_ACTION_META[s.action].mutating).map((s) => s.action),
+      },
     );
     this.host.onChange();
     return playbook;
@@ -878,6 +908,7 @@ export class MonitorEngine {
     actor: ActorContext = LOCAL_ACTOR,
   ): Playbook | undefined {
     const isBuiltin = BUILTIN_PLAYBOOKS.some((b) => b.id === id);
+    const previous = this.getPlaybook(id);
     if (!isBuiltin && !this.store.getStoredPlaybook(id)) {
       return undefined;
     }
@@ -887,6 +918,7 @@ export class MonitorEngine {
       ...input,
       builtin: isBuiltin,
       updatedAt: now,
+      updatedBy: actor.actor,
     };
     this.store.savePlaybook(updated);
     this.recordAudit(
@@ -896,6 +928,13 @@ export class MonitorEngine {
       id,
       'succeeded',
       `Updated playbook "${updated.name}" (mode=${updated.mode}, enabled=${updated.enabled})`,
+      {
+        previousMode: previous?.mode,
+        mode: updated.mode,
+        previousEnabled: previous?.enabled,
+        enabled: updated.enabled,
+        mutatingSteps: updated.steps.filter((s) => STEP_ACTION_META[s.action].mutating).map((s) => s.action),
+      },
     );
     this.host.onChange();
     return updated;
@@ -1725,7 +1764,12 @@ export class MonitorEngine {
           );
         }
 
-        const effectiveMode: PlaybookMode = massOutageTriggered ? 'dry_run' : candidate.playbook.mode;
+        const candidateHasMutatingStep = candidate.playbook.steps.some((s) => STEP_ACTION_META[s.action].mutating);
+        const effectiveMode: PlaybookMode = massOutageTriggered
+          ? 'dry_run'
+          : isSeparateApproverRequired() && candidateHasMutatingStep && candidate.playbook.mode === 'autonomous'
+            ? 'approval_required'
+            : candidate.playbook.mode;
         const incident = this.createIncident(
           candidate.entity,
           candidate.playbook,
@@ -1947,7 +1991,23 @@ export class MonitorEngine {
     }
 
     const hasMutatingStep = playbook.steps.some((s) => STEP_ACTION_META[s.action].mutating);
-    if (!hasMonitoringRole(actor.role, 'approver') && hasMutatingStep) {
+    if (isSeparateApproverRequired() && hasMutatingStep && mode === 'autonomous') {
+      if (input.mode === 'autonomous') {
+        this.recordAudit(
+          actor,
+          'monitoring.troubleshoot.trigger',
+          'playbook',
+          playbook.id,
+          'denied',
+          `Denied autonomous execution of mutating playbook "${playbook.name}" because separate-approver dual control is enforced.`,
+        );
+        throw new MonitoringForbiddenError(
+          `Autonomous execution of mutating playbook "${playbook.name}" is prohibited when separate-approver dual control is enforced.`,
+        );
+      }
+      mode = 'approval_required';
+    }
+    if (!actorHasRole(actor, 'approver') && hasMutatingStep) {
       if (input.mode === 'autonomous') {
         this.recordAudit(
           actor,
@@ -2056,29 +2116,66 @@ export class MonitorEngine {
       }
     }
 
-    if (
-      input.decision === 'approve' &&
-      process.env.MONITORING_REQUIRE_SEPARATE_APPROVER === 'true' &&
-      existing.triggeredBy &&
-      existing.triggeredBy === actor.actor
-    ) {
-      this.recordAudit(
-        actor,
-        'monitoring.incident.approve',
-        'incident',
-        incidentId,
-        'denied',
-        `Rejected self-approval by ${actor.actor} because MONITORING_REQUIRE_SEPARATE_APPROVER=true`,
-      );
-      throw new MonitoringForbiddenError(
-        'MONITORING_REQUIRE_SEPARATE_APPROVER is enabled: the approver must differ from the operator who triggered the incident.',
-      );
-    }
-
     const playbook =
       this.getPlaybook(existing.playbookId) ??
       this.getPlaybook('builtin-generic-outage-rca') ??
       BUILTIN_PLAYBOOKS[BUILTIN_PLAYBOOKS.length - 1]!;
+
+    if (input.decision === 'approve' && isSeparateApproverRequired()) {
+      if (!actorCanApproveRemediation(actor)) {
+        this.recordAudit(
+          actor,
+          'monitoring.incident.approve',
+          'incident',
+          incidentId,
+          'denied',
+          `Rejected approval by ${actor.actor} (role="${actor.role}"): separate-approver policy requires an explicit "approver" role rather than inherited "admin" privileges.`,
+        );
+        throw new MonitoringForbiddenError(
+          'Separate-approver policy requires an explicit "approver" role; "admin" privileges alone cannot approve remediations.',
+        );
+      }
+      if (existing.triggeredBy && existing.triggeredBy === actor.actor) {
+        this.recordAudit(
+          actor,
+          'monitoring.incident.approve',
+          'incident',
+          incidentId,
+          'denied',
+          `Rejected self-approval by ${actor.actor} because MONITORING_REQUIRE_SEPARATE_APPROVER=true`,
+        );
+        throw new MonitoringForbiddenError(
+          'MONITORING_REQUIRE_SEPARATE_APPROVER is enabled: the approver must differ from the operator who triggered the incident.',
+        );
+      }
+      if (playbook.updatedBy && playbook.updatedBy === actor.actor) {
+        this.recordAudit(
+          actor,
+          'monitoring.incident.approve',
+          'incident',
+          incidentId,
+          'denied',
+          `Rejected approval by ${actor.actor}: approver authored or last modified playbook "${playbook.id}".`,
+        );
+        throw new MonitoringForbiddenError(
+          'Separate-approver policy prohibits approving remediation for a playbook you authored or last modified.',
+        );
+      }
+      const currentConfig = this.getConfig();
+      if (existing.triggeredBy === 'system-monitor' && currentConfig.updatedBy && currentConfig.updatedBy === actor.actor) {
+        this.recordAudit(
+          actor,
+          'monitoring.incident.approve',
+          'incident',
+          incidentId,
+          'denied',
+          `Rejected approval by ${actor.actor}: approver last modified monitoring remediation configuration.`,
+        );
+        throw new MonitoringForbiddenError(
+          'Separate-approver policy prohibits approving a system-triggered remediation when you last modified monitoring remediation settings.',
+        );
+      }
+    }
 
     const targetKey = existing.canonicalTargetKey ?? `entity:${existing.entityId}`;
     const runAbort = new AbortController();

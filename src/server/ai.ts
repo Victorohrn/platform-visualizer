@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { AI_PROVIDERS, type AiProviderId, type StoredAdvisorConfig } from '../shared/advisor.ts';
+import { isEnterpriseMode } from './crypto.ts';
+import { assertSafeHostname } from './egress.ts';
 
 export class AiError extends Error {}
 
@@ -68,9 +70,11 @@ const adapters: Record<AiProviderId, Adapter> = {
   },
   gemini: {
     request({ baseUrl, apiKey, model }, { system, user }) {
+      const headers: Record<string, string> = {};
+      if (apiKey) headers['x-goog-api-key'] = apiKey;
       return {
-        url: `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-        headers: {},
+        url: `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`,
+        headers,
         body: {
           systemInstruction: { parts: [{ text: system }] },
           contents: [{ role: 'user', parts: [{ text: user }] }],
@@ -125,20 +129,68 @@ export function resolveAiKey(config: StoredAdvisorConfig): string {
 const MAX_AI_RESPONSE_BYTES = 512 * 1024;
 const LOOPBACK_AI_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
-export function assertSafeAiUrl(rawUrl: string): void {
+export function isAiDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.AI_DISABLED?.trim().toLowerCase() === 'true';
+}
+
+function parseAllowedAiOrigins(env: NodeJS.ProcessEnv = process.env): Set<string> | undefined {
+  const raw = env.AI_ALLOWED_ORIGINS?.trim();
+  if (!raw) return undefined;
+  const origins = new Set<string>();
+  for (const item of raw.split(',')) {
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    try {
+      origins.add(new URL(trimmed).origin.toLowerCase());
+    } catch {
+      throw new AiError(`AI_ALLOWED_ORIGINS contains invalid origin "${trimmed}".`);
+    }
+  }
+  return origins.size > 0 ? origins : undefined;
+}
+
+export function assertSafeAiUrl(rawUrl: string, env: NodeJS.ProcessEnv = process.env): void {
+  if (isAiDisabled(env)) {
+    throw new AiError('AI features are disabled by AI_DISABLED=true.');
+  }
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
     throw new AiError('AI provider base URL is invalid.');
   }
-  if (parsed.protocol === 'https:') return;
-  if (parsed.protocol !== 'http:') {
+  const enterprise = isEnterpriseMode(env);
+  const isLoopback = LOOPBACK_AI_HOSTS.has(parsed.hostname.toLowerCase());
+  if (parsed.protocol === 'https:') {
+    // Allowed unless blocked by SSRF or origin allowlist below.
+  } else if (parsed.protocol === 'http:') {
+    if (enterprise) {
+      throw new AiError('AI provider base URL must use https:// when PV_ENTERPRISE_MODE=true.');
+    }
+    if (!isLoopback && env.ALLOW_INSECURE_AI_HTTP !== 'true') {
+      throw new AiError(
+        'AI provider base URL must use https:// for non-loopback hosts (set ALLOW_INSECURE_AI_HTTP=true to allow plain HTTP).',
+      );
+    }
+  } else {
     throw new AiError('AI provider base URL must use https:// (or http:// for localhost).');
   }
-  if (!LOOPBACK_AI_HOSTS.has(parsed.hostname.toLowerCase()) && process.env.ALLOW_INSECURE_AI_HTTP !== 'true') {
+
+  try {
+    assertSafeHostname(parsed.hostname, { allowLoopback: !enterprise && isLoopback, env });
+  } catch (error) {
+    throw new AiError(error instanceof Error ? error.message : String(error));
+  }
+
+  const allowedOrigins = parseAllowedAiOrigins(env);
+  if (allowedOrigins && !allowedOrigins.has(parsed.origin.toLowerCase())) {
     throw new AiError(
-      'AI provider base URL must use https:// for non-loopback hosts (set ALLOW_INSECURE_AI_HTTP=true to allow plain HTTP).',
+      `AI provider origin "${parsed.origin}" is not permitted by AI_ALLOWED_ORIGINS.`,
+    );
+  }
+  if (enterprise && !allowedOrigins) {
+    throw new AiError(
+      'PV_ENTERPRISE_MODE=true requires AI_ALLOWED_ORIGINS to explicitly allowlist approved AI provider origins (or set AI_DISABLED=true).',
     );
   }
 }

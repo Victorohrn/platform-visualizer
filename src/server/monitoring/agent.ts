@@ -1694,7 +1694,8 @@ function planRemediations(
   const findStep = (action: PlaybookStepAction) => remediationSteps.find((s) => s.action === action);
 
   if (state.k8sTarget.targetKind === 'workload') {
-    if (!isNamespaceAllowed(state.k8sTarget.namespace, config)) {
+    const podNs = process.env.POD_NAMESPACE ? [process.env.POD_NAMESPACE] : [];
+    if (!isNamespaceAllowed(state.k8sTarget.namespace, config, podNs)) {
       return {
         planned: [],
         decisionSummary: `Namespace "${state.k8sTarget.namespace}" is blocked by monitoring namespace policy; skipping remediation.`,
@@ -3822,7 +3823,8 @@ async function revalidateExecutionPlan(
     };
   }
 
-  if (!plan.namespace || !isNamespaceAllowed(plan.namespace, config)) {
+  const podNs = process.env.POD_NAMESPACE ? [process.env.POD_NAMESPACE] : [];
+  if (!plan.namespace || !isNamespaceAllowed(plan.namespace, config, podNs)) {
     failStaleOrExpiredIncident(
       incident,
       remediation,
@@ -4036,7 +4038,8 @@ function assertDispatchAuthorized(
     throw new MonitoringForbiddenError(authPolicyError);
   }
 
-  if (plan.namespace && !isNamespaceAllowed(plan.namespace, config)) {
+  const podNs = process.env.POD_NAMESPACE ? [process.env.POD_NAMESPACE] : [];
+  if (plan.namespace && !isNamespaceAllowed(plan.namespace, config, podNs)) {
     throw new MonitoringConflictError(
       `Namespace "${plan.namespace}" is blocked by monitoring namespace policy; dispatch blocked before PATCH.`,
     );

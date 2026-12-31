@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -9,22 +9,27 @@ import {
   AUDIT_OUTCOMES,
   approveRemediationSchema,
   auditOutcomeSchema,
-  hasMonitoringRole,
   monitoringConfigInputSchema,
   playbookInputSchema,
   triggerTroubleshootingSchema,
   type AuditOutcome,
+  type Incident,
   type MonitoringRole,
 } from '../shared/monitoring.ts';
-import { resolveActor, type ActorContext, type AuthConfig } from './auth.ts';
+import { actorHasRole, resolveActor, type ActorContext, type AuthConfig } from './auth.ts';
 import { messageOf } from './connectors/contract.ts';
 import { inventorySnapshot } from './connectors/inventory.ts';
+import { redactText, sha256Hex } from './monitoring/redact.ts';
 import { ConflictError, ForbiddenError, InputError, NotFoundError, type Platform } from './platform.ts';
 import { IncidentConflictError } from './store.ts';
 
 export interface AppOptions {
   auth?: AuthConfig;
   webRoot?: string;
+  authRateLimit?: {
+    maxFailures?: number;
+    windowMs?: number;
+  };
 }
 
 const config = z.record(z.string(), z.union([z.string().max(1_000_000), z.boolean()]));
@@ -35,59 +40,253 @@ const settings = z.strictObject({
   config,
 });
 const createBody = settings.extend({ type: z.string() });
-const updateBody = z.strictObject({ name: settings.shape.name, enabled: z.boolean(), intervalMinutes: z.number().int().min(1).max(10_080), config }).partial();
+const updateBody = z
+  .strictObject({
+    name: settings.shape.name,
+    enabled: z.boolean(),
+    intervalMinutes: z.number().int().min(1).max(10_080),
+    config,
+  })
+  .partial();
+const retentionPruneSchema = z
+  .strictObject({
+    auditDays: z.number().int().min(1).max(3650).optional(),
+    advisorDays: z.number().int().min(1).max(3650).optional(),
+    incidentDays: z.number().int().min(1).max(3650).optional(),
+    changeDays: z.number().int().min(1).max(3650).optional(),
+  })
+  .default({});
+const erasureSchema = z.strictObject({
+  identifier: z.string().trim().min(3, 'Provide an identifier of at least 3 characters').max(256),
+});
 
 const LOOPBACK_HOST = /^(localhost|127(\.\d+){3}|\[::1\])(:\d+)?$/i;
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "font-src 'self'",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+].join('; ');
+const PERMISSIONS_POLICY = 'camera=(), microphone=(), geolocation=(), payment=(), usb=()';
+const MAX_SSE_CLIENTS = 100;
+const MAX_SSE_PER_ACTOR = 10;
+const MAX_RATE_LIMIT_BUCKETS = 10_000;
+const DEFAULT_AUTH_RATE_LIMIT_MAX = 10;
+const DEFAULT_AUTH_RATE_LIMIT_WINDOW_MS = 5 * 60_000;
 
 const same = (a: string, b: string) => {
   const digest = (value: string) => createHash('sha256').update(value).digest();
   return timingSafeEqual(digest(a), digest(b));
 };
 
+class AuthRateLimiter {
+  private readonly buckets = new Map<string, number[]>();
+  private readonly maxFailures: number;
+  private readonly windowMs: number;
+
+  constructor(maxFailures: number, windowMs: number) {
+    this.maxFailures = maxFailures;
+    this.windowMs = windowMs;
+  }
+
+  check(key: string, now = Date.now()): { blocked: boolean; retryAfterSeconds: number } {
+    if (this.maxFailures <= 0) return { blocked: false, retryAfterSeconds: 0 };
+    const timestamps = this.prune(key, now);
+    if (!timestamps || timestamps.length < this.maxFailures) {
+      return { blocked: false, retryAfterSeconds: 0 };
+    }
+    const oldest = timestamps[0]!;
+    const retryAfterMs = Math.max(1000, oldest + this.windowMs - now);
+    return { blocked: true, retryAfterSeconds: Math.ceil(retryAfterMs / 1000) };
+  }
+
+  recordFailure(key: string, now = Date.now()): void {
+    if (this.maxFailures <= 0) return;
+    const timestamps = this.prune(key, now) ?? [];
+    timestamps.push(now);
+    if (this.buckets.size >= MAX_RATE_LIMIT_BUCKETS && !this.buckets.has(key)) {
+      const oldestKey = this.buckets.keys().next().value;
+      if (oldestKey !== undefined) this.buckets.delete(oldestKey);
+    }
+    this.buckets.set(key, timestamps);
+  }
+
+  recordSuccess(key: string): void {
+    this.buckets.delete(key);
+  }
+
+  private prune(key: string, now: number): number[] | undefined {
+    const existing = this.buckets.get(key);
+    if (!existing) return undefined;
+    const cutoff = now - this.windowMs;
+    const kept = existing.filter((ts) => ts > cutoff);
+    if (kept.length === 0) {
+      this.buckets.delete(key);
+      return undefined;
+    }
+    this.buckets.set(key, kept);
+    return kept;
+  }
+}
+
+function applySecurityHeaders(c: Context): void {
+  c.header('content-security-policy', CONTENT_SECURITY_POLICY);
+  c.header('x-content-type-options', 'nosniff');
+  c.header('x-frame-options', 'DENY');
+  c.header('referrer-policy', 'no-referrer');
+  c.header('permissions-policy', PERMISSIONS_POLICY);
+  c.header('cross-origin-opener-policy', 'same-origin');
+  c.header('cross-origin-resource-policy', 'same-origin');
+  const proto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+  if (proto === 'https' || c.req.url.startsWith('https://')) {
+    c.header('strict-transport-security', 'max-age=31536000; includeSubDomains');
+  }
+  if (c.req.path.startsWith('/api/')) {
+    c.header('cache-control', 'no-store');
+    c.header('pragma', 'no-cache');
+  }
+}
+
+function extractClientIp(c: Context, trustForwarded: boolean): string {
+  if (trustForwarded) {
+    const forwarded = c.req.header('x-forwarded-for')?.split(',')[0]?.trim();
+    if (forwarded) return forwarded.slice(0, 64);
+    const realIp = c.req.header('x-real-ip')?.trim();
+    if (realIp) return realIp.slice(0, 64);
+  }
+  const incoming = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming;
+  const remote = incoming?.socket?.remoteAddress;
+  return remote ? remote.slice(0, 64) : 'unknown';
+}
+
+function extractUserAgent(c: Context): string | undefined {
+  const ua = c.req.header('user-agent')?.replace(/[\x00-\x1f\x7f]/g, '').trim();
+  return ua ? ua.slice(0, 200) : undefined;
+}
+
 /**
- * Browsers attach the saved password to requests that other sites make, so those have to be told
- * apart. Sec-Fetch-Site settles it but is only sent over HTTPS and to this machine. Origin is sent
- * with every change, and is missing only when no browser is involved.
+ * Browsers attach saved credentials to cross-site requests. Sec-Fetch-Site settles it over HTTPS
+ * and localhost; Origin is checked otherwise. When both are absent and browser-like credentials are
+ * present, require either a custom X-Requested-With header or JSON Content-Type to prevent simple
+ * cross-site HTML form POSTs on plain-HTTP intranets.
  */
 function fromAnotherSite(c: Context, trustForwardedHost: boolean): boolean {
   const site = c.req.header('sec-fetch-site');
   if (site) return site !== 'same-origin';
   const origin = c.req.header('origin');
-  if (origin === undefined) return false;
-  const forwardedHost = trustForwardedHost ? c.req.header('x-forwarded-host')?.split(',')[0]?.trim().toLowerCase() : undefined;
-  const expectedHost = forwardedHost || c.req.header('host')?.toLowerCase();
-  return !(URL.canParse(origin) && new URL(origin).host === expectedHost);
+  if (origin !== undefined) {
+    const forwardedHost = trustForwardedHost
+      ? c.req.header('x-forwarded-host')?.split(',')[0]?.trim().toLowerCase()
+      : undefined;
+    const expectedHost = forwardedHost || c.req.header('host')?.toLowerCase();
+    return !(URL.canParse(origin) && new URL(origin).host === expectedHost);
+  }
+  const hasCookie = Boolean(c.req.header('cookie'));
+  const contentType = c.req.header('content-type')?.toLowerCase() ?? '';
+  const isJson = contentType.includes('application/json');
+  const hasCustomHeader = Boolean(c.req.header('x-requested-with'));
+  if (hasCookie && !isJson && !hasCustomHeader) {
+    return true;
+  }
+  return false;
 }
 
 async function readBody<T>(c: Context, schema: z.ZodType<T>): Promise<T> {
-  const parsed = schema.safeParse(await c.req.json().catch(() => { throw new InputError('The request is not valid JSON'); }));
+  const parsed = schema.safeParse(
+    await c.req.json().catch(() => {
+      throw new InputError('The request is not valid JSON');
+    }),
+  );
   if (!parsed.success) throw new InputError(parsed.error.issues[0]!.message);
   return parsed.data;
 }
 
-export function createApp(platform: Platform, { auth = { mode: 'loopback' }, webRoot }: AppOptions) {
-  const app = new Hono<{ Variables: { actor: ActorContext } }>();
+function sanitizeIncidentForViewer(incident: Incident): Incident {
+  return {
+    ...incident,
+    timeline: incident.timeline.map((entry) =>
+      entry.action === 'k8s_collect_logs'
+        ? { ...entry, detail: '[Restricted: requires auditor, operator, approver, or admin role]' }
+        : entry,
+    ),
+  };
+}
+
+export function createApp(platform: Platform, { auth = { mode: 'loopback' }, webRoot, authRateLimit }: AppOptions) {
+  const app = new Hono<{ Variables: { actor: ActorContext; requestId: string; clientIp: string; userAgent?: string } }>();
+
+  const envMaxFailures = Number.parseInt(process.env.AUTH_RATE_LIMIT_MAX_FAILURES ?? '', 10);
+  const envWindowMs = Number.parseInt(process.env.AUTH_RATE_LIMIT_WINDOW_MS ?? '', 10);
+  const limiter = new AuthRateLimiter(
+    authRateLimit?.maxFailures ?? (Number.isFinite(envMaxFailures) ? envMaxFailures : DEFAULT_AUTH_RATE_LIMIT_MAX),
+    authRateLimit?.windowMs ?? (Number.isFinite(envWindowMs) ? envWindowMs : DEFAULT_AUTH_RATE_LIMIT_WINDOW_MS),
+  );
+
+  let activeSseClients = 0;
+  const sseClientsByActor = new Map<string, number>();
+
+  app.use('*', async (c, next) => {
+    const requestId = c.req.header('x-request-id')?.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64) || randomUUID();
+    const clientIp = extractClientIp(c, auth.mode === 'proxy');
+    const userAgent = extractUserAgent(c);
+    c.set('requestId', requestId);
+    c.set('clientIp', clientIp);
+    if (userAgent) c.set('userAgent', userAgent);
+    c.header('x-request-id', requestId);
+    await next();
+    applySecurityHeaders(c);
+  });
 
   app.onError((error, c) => {
+    applySecurityHeaders(c);
     if (error instanceof InputError) return c.json({ error: error.message }, 400);
     if (error instanceof ForbiddenError) return c.json({ error: error.message }, 403);
     if (error instanceof NotFoundError) return c.json({ error: error.message }, 404);
     if (error instanceof ConflictError || error instanceof IncidentConflictError) {
       return c.json({ error: error.message }, 409);
     }
-    console.error(error);
+    console.error(
+      JSON.stringify({
+        type: 'server_error',
+        requestId: c.get('requestId'),
+        method: c.req.method,
+        path: c.req.path,
+        message: redactText(messageOf(error)),
+      }),
+    );
     return c.json({ error: 'Something went wrong on the server. Its log has the details.' }, 500);
   });
 
+  const unauthenticatedActor = (
+    c: Context<{ Variables: { actor: ActorContext; requestId: string; clientIp: string; userAgent?: string } }>,
+    authMode: ActorContext['authMode'],
+    actorName = 'unauthenticated',
+  ): ActorContext => ({
+    actor: actorName,
+    role: 'none',
+    roles: [],
+    authMode,
+    verifiedIdentity: false,
+    clientIp: c.get('clientIp'),
+    requestId: c.get('requestId'),
+    userAgent: c.get('userAgent'),
+  });
+
   const requireRole = (
-    c: Context<{ Variables: { actor: ActorContext } }>,
+    c: Context<{ Variables: { actor: ActorContext; requestId: string; clientIp: string; userAgent?: string } }>,
     requiredRole: MonitoringRole,
     action: string,
     targetType: string,
     targetId: string,
   ): ActorContext => {
     const actor = c.get('actor');
-    if (!hasMonitoringRole(actor.role, requiredRole)) {
+    if (!actorHasRole(actor, requiredRole)) {
       platform.recordMonitoringAccessDenied(
         actor,
         action,
@@ -100,14 +299,59 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
     return actor;
   };
 
+  const requireAnyRole = (
+    c: Context<{ Variables: { actor: ActorContext; requestId: string; clientIp: string; userAgent?: string } }>,
+    allowedRoles: readonly MonitoringRole[],
+    action: string,
+    targetType: string,
+    targetId: string,
+  ): ActorContext => {
+    const actor = c.get('actor');
+    if (!allowedRoles.some((role) => actorHasRole(actor, role))) {
+      platform.recordMonitoringAccessDenied(
+        actor,
+        action,
+        targetType,
+        targetId,
+        `Role "${actor.role}" is not permitted to perform "${action}" (requires one of: ${allowedRoles.join(', ')}).`,
+      );
+      throw new ForbiddenError(
+        `Insufficient role "${actor.role}" for ${action}; requires one of: ${allowedRoles.join(', ')}.`,
+      );
+    }
+    return actor;
+  };
+
   app.get('/healthz', (c) => c.json({ ok: true }));
 
-  app.use('/api/*', bodyLimit({ maxSize: 20 * 1024 * 1024 }));
-
-  app.put('/api/push/:id', async (c) => {
-    const token = platform.pushToken(c.req.param('id'));
+  app.put('/api/push/:id', bodyLimit({ maxSize: 20 * 1024 * 1024 }), async (c) => {
+    const id = c.req.param('id');
+    const bucketKey = `push:${c.get('clientIp')}:${id}`;
+    const rateCheck = limiter.check(bucketKey);
+    if (rateCheck.blocked) {
+      platform.recordMonitoringAccessDenied(
+        unauthenticatedActor(c, 'token', `push:${id}`),
+        'auth.push.rate_limited',
+        'connector',
+        id,
+        `Rate limited push authentication attempts for connector ${id}`,
+      );
+      c.header('retry-after', String(rateCheck.retryAfterSeconds));
+      return c.json({ error: 'Too many authentication attempts. Try again later.' }, 429);
+    }
     const given = /^Bearer (.+)$/.exec(c.req.header('authorization') ?? '')?.[1] ?? '';
-    if (token === undefined || !same(token, given)) return c.json({ error: 'Unknown connector or wrong token' }, 401);
+    if (!platform.verifyPushToken(id, given)) {
+      limiter.recordFailure(bucketKey);
+      platform.recordMonitoringAccessDenied(
+        unauthenticatedActor(c, 'token', `push:${id}`),
+        'auth.push.failed',
+        'connector',
+        id,
+        `Rejected push ingestion for connector ${id}: unknown connector or invalid bearer token`,
+      );
+      return c.json({ error: 'Unknown connector or wrong token' }, 401);
+    }
+    limiter.recordSuccess(bucketKey);
     const body = await readBody(c, z.unknown());
     let snapshot;
     try {
@@ -115,37 +359,121 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
     } catch (error) {
       throw new InputError(messageOf(error));
     }
-    platform.receive(c.req.param('id'), snapshot);
+    platform.receive(id, snapshot);
+    platform.auditExternalAction(
+      {
+        actor: `push:${id}`,
+        role: 'operator',
+        authMode: 'token',
+        verifiedIdentity: true,
+        clientIp: c.get('clientIp'),
+        requestId: c.get('requestId'),
+        userAgent: c.get('userAgent'),
+      },
+      'connector.push.ingest',
+      'connector',
+      id,
+      'succeeded',
+      `Ingested push snapshot for connector ${id} (${snapshot.entities.length} entities, ${snapshot.links.length} links)`,
+      { entities: snapshot.entities.length, links: snapshot.links.length },
+    );
     return c.json({ entities: snapshot.entities.length, links: snapshot.links.length });
   });
 
+  app.use('/api/connectors', bodyLimit({ maxSize: 2 * 1024 * 1024 }));
+  app.use('/api/connectors/*', bodyLimit({ maxSize: 2 * 1024 * 1024 }));
+  app.use('/api/*', bodyLimit({ maxSize: 256 * 1024 }));
+
   app.use(async (c, next) => {
+    const clientIp = c.get('clientIp');
     switch (auth.mode) {
       case 'password': {
-        const encoded = /^Basic (.+)$/.exec(c.req.header('authorization') ?? '')?.[1] ?? '';
-        const given = Buffer.from(encoded, 'base64').toString('utf8');
-        if (!same(given.slice(given.indexOf(':') + 1), auth.password)) {
-          return c.text('Sign in with any user name and the password in PLATFORM_PASSWORD.', 401, { 'www-authenticate': 'Basic realm="Platform Visualizer", charset="UTF-8"' });
+        const bucketKey = `password:${clientIp}`;
+        const rateCheck = limiter.check(bucketKey);
+        if (rateCheck.blocked) {
+          platform.recordMonitoringAccessDenied(
+            unauthenticatedActor(c, 'password'),
+            'auth.password.rate_limited',
+            'http',
+            c.req.path,
+            'Rate limited repeated Basic authentication failures',
+          );
+          c.header('retry-after', String(rateCheck.retryAfterSeconds));
+          return c.text('Too many authentication attempts. Try again later.', 429);
         }
+        const encoded = /^Basic (.+)$/.exec(c.req.header('authorization') ?? '')?.[1] ?? '';
+        const decoded = encoded ? Buffer.from(encoded, 'base64').toString('utf8') : '';
+        const colon = decoded.indexOf(':');
+        if (colon === -1 || !same(decoded.slice(colon + 1), auth.password)) {
+          limiter.recordFailure(bucketKey);
+          platform.recordMonitoringAccessDenied(
+            unauthenticatedActor(c, 'password'),
+            'auth.password.failed',
+            'http',
+            c.req.path,
+            'Rejected Basic authentication attempt',
+          );
+          return c.text('Authentication required.', 401, {
+            'www-authenticate': 'Basic realm="Platform Visualizer", charset="UTF-8"',
+          });
+        }
+        limiter.recordSuccess(bucketKey);
         break;
       }
       case 'loopback': {
         if (!LOOPBACK_HOST.test(c.req.header('host') ?? '')) {
-          return c.text('Set PLATFORM_PASSWORD to use Platform Visualizer from another address.', 403);
+          platform.recordMonitoringAccessDenied(
+            unauthenticatedActor(c, 'loopback'),
+            'auth.loopback.host_rejected',
+            'http',
+            c.req.path,
+            'Rejected non-loopback Host header in loopback auth mode',
+          );
+          return c.text('Set PLATFORM_PASSWORD or AUTH_MODE=proxy to use Platform Visualizer from another address.', 403);
         }
         break;
       }
       case 'proxy': {
+        const bucketKey = `proxy:${clientIp}`;
+        const rateCheck = limiter.check(bucketKey);
+        if (rateCheck.blocked) {
+          platform.recordMonitoringAccessDenied(
+            unauthenticatedActor(c, 'proxy'),
+            'auth.proxy.rate_limited',
+            'http',
+            c.req.path,
+            'Rate limited repeated proxy authentication failures',
+          );
+          c.header('retry-after', String(rateCheck.retryAfterSeconds));
+          return c.text('Too many authentication attempts. Try again later.', 429);
+        }
         if (auth.sharedSecret !== undefined) {
           const secretHeader = auth.sharedSecretHeader ?? 'x-auth-proxy-secret';
           const provided = c.req.header(secretHeader) ?? '';
           if (!auth.sharedSecret || !same(provided, auth.sharedSecret)) {
-            return c.text('Authentication required. Invalid or missing auth proxy shared secret.', 401);
+            limiter.recordFailure(bucketKey);
+            platform.recordMonitoringAccessDenied(
+              unauthenticatedActor(c, 'proxy'),
+              'auth.proxy.secret_failed',
+              'http',
+              c.req.path,
+              'Rejected request with invalid or missing auth proxy shared secret',
+            );
+            return c.text('Authentication required.', 401);
           }
         }
-        if (auth.userHeader && !c.req.header(auth.userHeader)?.trim()) {
-          return c.text(`Authentication required. Expected the ${auth.userHeader} header from the auth proxy.`, 401);
+        if (!c.req.header(auth.userHeader)?.trim()) {
+          limiter.recordFailure(bucketKey);
+          platform.recordMonitoringAccessDenied(
+            unauthenticatedActor(c, 'proxy'),
+            'auth.proxy.identity_missing',
+            'http',
+            c.req.path,
+            'Rejected request missing authenticated user header from proxy',
+          );
+          return c.text('Authentication required.', 401);
         }
+        limiter.recordSuccess(bucketKey);
         break;
       }
       default: {
@@ -153,31 +481,75 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
         throw new Error(`Unhandled auth mode: ${JSON.stringify(_exhaustive)}`);
       }
     }
-    if (c.req.method !== 'GET' && fromAnotherSite(c, auth.mode === 'proxy')) return c.json({ error: 'Requests from other sites are not allowed' }, 403);
-    c.set('actor', resolveActor(auth, { get: (name) => c.req.header(name) }));
+
+    const baseActor = resolveActor(auth, { get: (name) => c.req.header(name) });
+    const actor: ActorContext = {
+      ...baseActor,
+      clientIp,
+      requestId: c.get('requestId'),
+      userAgent: c.get('userAgent'),
+    };
+    c.set('actor', actor);
+
+    if (c.req.method !== 'GET' && c.req.method !== 'HEAD' && fromAnotherSite(c, auth.mode === 'proxy')) {
+      platform.recordMonitoringAccessDenied(
+        actor,
+        'http.csrf.rejected',
+        'http',
+        c.req.path,
+        `Rejected cross-site or unverified ${c.req.method} request`,
+      );
+      return c.json({ error: 'Requests from other sites are not allowed' }, 403);
+    }
+
     await next();
-    c.header('x-content-type-options', 'nosniff');
-    c.header('x-frame-options', 'DENY');
-    c.header('referrer-policy', 'no-referrer');
   });
 
-  app.get('/api/topology', (c) => c.json(platform.topology()));
-  app.get('/api/access', (c) => c.json(platform.access()));
-  app.get('/api/advisor/config', (c) => c.json(platform.advisorConfig()));
+  app.get('/api/topology', (c) => {
+    requireRole(c, 'viewer', 'topology.read', 'topology', 'default');
+    return c.json(platform.topology());
+  });
+  app.get('/api/access', (c) => {
+    const actor = requireAnyRole(c, ['auditor', 'operator'], 'access.read', 'access', 'default');
+    if (actor.authMode !== 'loopback') {
+      platform.auditExternalAction(
+        actor,
+        'access.read',
+        'access',
+        'default',
+        'allowed',
+        'Read enterprise IAM access audit',
+      );
+    }
+    return c.json(platform.access());
+  });
+  app.get('/api/advisor/config', (c) => {
+    requireAnyRole(c, ['auditor', 'operator'], 'advisor.config.read', 'advisor_config', 'default');
+    return c.json(platform.advisorConfig());
+  });
   app.put('/api/advisor/config', async (c) => {
     const actor = requireRole(c, 'admin', 'advisor.config.update', 'advisor_config', 'default');
-    const saved = platform.saveAdvisorConfig(await readBody(c, advisorConfigInputSchema));
+    const result = platform.saveAdvisorConfigWithDiff(await readBody(c, advisorConfigInputSchema));
     platform.auditExternalAction(
       actor,
       'advisor.config.update',
       'advisor_config',
       'default',
       'succeeded',
-      `Updated AI advisor config (provider=${saved.provider}, model=${saved.model})`,
+      `Updated AI advisor config (provider=${result.config.provider}, model=${result.config.model})`,
+      {
+        changedFields: result.changedFields,
+        endpointChanged: result.endpointChanged,
+        provider: result.config.provider,
+        model: result.config.model,
+      },
     );
-    return c.json(saved);
+    return c.json(result.config);
   });
-  app.get('/api/advisor/report', (c) => c.json(platform.advisorReport()));
+  app.get('/api/advisor/report', (c) => {
+    requireAnyRole(c, ['auditor', 'operator'], 'advisor.report.read', 'advisor_report', 'latest');
+    return c.json(platform.advisorReport());
+  });
   app.post('/api/advisor/analyze', async (c) => {
     const actor = requireRole(c, 'operator', 'advisor.analyze', 'advisor_report', 'new');
     const report = await platform.analyzeWithAdvisor(await readBody(c, analyzeRequestSchema));
@@ -188,6 +560,7 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
       report.id,
       'succeeded',
       `Generated AI advisor report ${report.id}`,
+      { provider: report.provider, model: report.model, frameworks: report.frameworks },
     );
     return c.json(report);
   });
@@ -204,7 +577,10 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
     );
     return c.body(null, 204);
   });
-  app.get('/api/monitoring/actor', (c) => c.json(c.get('actor')));
+  app.get('/api/monitoring/actor', (c) => {
+    const { actor, role, roles, authMode, verifiedIdentity } = c.get('actor');
+    return c.json({ actor, role, ...(roles ? { roles } : {}), authMode, verifiedIdentity });
+  });
   app.get('/api/monitoring/config', (c) => {
     requireRole(c, 'viewer', 'monitoring.config.read', 'monitoring_config', 'default');
     return c.json(platform.monitoringConfig());
@@ -235,14 +611,18 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
       : c.json({ error: 'That playbook override does not exist' }, 404);
   });
   app.get('/api/monitoring/incidents', (c) => {
-    requireRole(c, 'viewer', 'monitoring.incident.list', 'incident', '*');
-    return c.json(platform.incidents());
+    const actor = requireRole(c, 'viewer', 'monitoring.incident.list', 'incident', '*');
+    const canSeePodLogs = actorHasRole(actor, 'auditor') || actorHasRole(actor, 'operator');
+    const incidents = platform.incidents();
+    return c.json(canSeePodLogs ? incidents : incidents.map(sanitizeIncidentForViewer));
   });
   app.get('/api/monitoring/incidents/:id', (c) => {
     const id = c.req.param('id');
-    requireRole(c, 'viewer', 'monitoring.incident.read', 'incident', id);
+    const actor = requireRole(c, 'viewer', 'monitoring.incident.read', 'incident', id);
     const found = platform.incident(id);
-    return found ? c.json(found) : c.json({ error: 'That incident does not exist' }, 404);
+    if (!found) return c.json({ error: 'That incident does not exist' }, 404);
+    const canSeePodLogs = actorHasRole(actor, 'auditor') || actorHasRole(actor, 'operator');
+    return c.json(canSeePodLogs ? found : sanitizeIncidentForViewer(found));
   });
   app.post('/api/monitoring/troubleshoot', async (c) => {
     const actor = requireRole(c, 'operator', 'monitoring.troubleshoot.trigger', 'incident', 'new');
@@ -285,7 +665,7 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
     return c.json(platform.entityChanges({ ...(entityId ? { entityId } : {}), limit }));
   });
   app.get('/api/monitoring/audit', (c) => {
-    requireRole(c, 'viewer', 'monitoring.audit.list', 'audit_log', '*');
+    requireRole(c, 'auditor', 'monitoring.audit.list', 'audit_log', '*');
     const rawLimit = c.req.query('limit');
     let limit = 200;
     if (rawLimit !== undefined && rawLimit !== '') {
@@ -306,9 +686,90 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
     }
     return c.json(platform.auditEvents(limit, outcome));
   });
-  app.get('/api/connector-types', (c) => c.json(platform.connectorTypes()));
-  app.get('/api/suggestions', async (c) => c.json(await platform.suggestions()));
-  app.get('/api/connectors', (c) => c.json(platform.connectors()));
+  app.get('/api/monitoring/audit/verify', (c) => {
+    const actor = requireRole(c, 'auditor', 'monitoring.audit.verify', 'audit_log', 'integrity');
+    const status = platform.auditIntegrityStatus();
+    if (!status.valid || !status.denialsValid) {
+      platform.auditExternalAction(
+        actor,
+        'monitoring.audit.verify',
+        'audit_log',
+        'integrity',
+        'failed',
+        `Audit log integrity verification failed (brokenAtId=${status.brokenAtId ?? 'denials'})`,
+        { checked: status.checked, keyed: status.keyed, denialsValid: status.denialsValid },
+      );
+    }
+    return c.json(status);
+  });
+  app.post('/api/admin/keys/rotate', (c) => {
+    const actor = requireRole(c, 'admin', 'admin.keys.rotate', 'encryption', 'master_key');
+    const result = platform.rotateEncryptionKey();
+    platform.auditExternalAction(
+      actor,
+      'admin.keys.rotate',
+      'encryption',
+      'master_key',
+      'succeeded',
+      `Rotated encryption key (${result.connectorsUpdated} connector(s), advisor=${result.advisorUpdated})`,
+      result,
+    );
+    return c.json(result);
+  });
+  app.post('/api/admin/retention/prune', async (c) => {
+    const actor = requireRole(c, 'admin', 'admin.retention.prune', 'retention', 'policy');
+    const rawText = await c.req.text();
+    const input = rawText.trim()
+      ? retentionPruneSchema.parse(
+          (() => {
+            try {
+              return JSON.parse(rawText);
+            } catch {
+              throw new InputError('The request is not valid JSON');
+            }
+          })(),
+        )
+      : {};
+    const result = platform.pruneRetention(input);
+    platform.auditExternalAction(
+      actor,
+      'admin.retention.prune',
+      'retention',
+      'policy',
+      'succeeded',
+      `Pruned expired records (audit=${result.auditDeleted}, advisor=${result.advisorReportsDeleted}, incidents=${result.incidentsDeleted}, changes=${result.changesDeleted})`,
+      result as unknown as Record<string, unknown>,
+    );
+    return c.json(result);
+  });
+  app.post('/api/admin/erasure', async (c) => {
+    const actor = requireRole(c, 'admin', 'admin.privacy.erasure', 'privacy', 'subject');
+    const { identifier } = await readBody(c, erasureSchema);
+    const result = platform.eraseIdentityData(identifier);
+    const subjectHash = sha256Hex(identifier.toLowerCase()).slice(0, 16);
+    platform.auditExternalAction(
+      actor,
+      'admin.privacy.erasure',
+      'privacy',
+      `sha256:${subjectHash}`,
+      'succeeded',
+      `Erased stored identity references (snapshots=${result.snapshotsUpdated}, advisorReports=${result.advisorReportsUpdated}, incidents=${result.incidentsUpdated})`,
+      result as unknown as Record<string, unknown>,
+    );
+    return c.json(result);
+  });
+  app.get('/api/connector-types', (c) => {
+    requireRole(c, 'viewer', 'connector.types.list', 'connector_type', '*');
+    return c.json(platform.connectorTypes());
+  });
+  app.get('/api/suggestions', async (c) => {
+    requireRole(c, 'admin', 'connector.suggestions.list', 'connector', 'suggestions');
+    return c.json(await platform.suggestions());
+  });
+  app.get('/api/connectors', (c) => {
+    const actor = requireRole(c, 'viewer', 'connector.list', 'connector', '*');
+    return c.json(platform.connectors({ includeConfig: actorHasRole(actor, 'admin') }));
+  });
   app.post('/api/connectors', async (c) => {
     const actor = requireRole(c, 'admin', 'connector.create', 'connector', 'new');
     const created = platform.create(await readBody(c, createBody));
@@ -319,23 +780,29 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
       created.id,
       'succeeded',
       `Created ${created.type} connector "${created.name}" (${created.id})`,
+      { type: created.type, enabled: created.enabled },
     );
     return c.json(created, 201);
   });
   app.patch('/api/connectors/:id', async (c) => {
     const id = c.req.param('id');
     const actor = requireRole(c, 'admin', 'connector.update', 'connector', id);
-    const updated = platform.update(id, await readBody(c, updateBody));
-    if (!updated) return c.json({ error: 'That connector no longer exists' }, 404);
+    const result = platform.updateWithDiff(id, await readBody(c, updateBody));
+    if (!result) return c.json({ error: 'That connector no longer exists' }, 404);
     platform.auditExternalAction(
       actor,
       'connector.update',
       'connector',
       id,
       'succeeded',
-      `Updated ${updated.type} connector "${updated.name}" (enabled=${updated.enabled})`,
+      `Updated ${result.connector.type} connector "${result.connector.name}" (enabled=${result.connector.enabled})`,
+      {
+        changedFields: result.changedFields,
+        secretsDropped: result.secretsDropped,
+        endpointChanges: result.endpointChanges,
+      },
     );
-    return c.json(updated);
+    return c.json(result.connector);
   });
   app.delete('/api/connectors/:id', (c) => {
     const id = c.req.param('id');
@@ -354,7 +821,7 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
   });
   app.post('/api/sync', (c) => {
     const actor = requireRole(c, 'operator', 'connector.sync.all', 'connector', '*');
-    const connectors = platform.connectors();
+    const connectors = platform.connectors({ includeConfig: false });
     for (const { id } of connectors) void platform.sync(id);
     platform.auditExternalAction(
       actor,
@@ -369,7 +836,7 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
   app.post('/api/connectors/:id/sync', (c) => {
     const id = c.req.param('id');
     const actor = requireRole(c, 'operator', 'connector.sync', 'connector', id);
-    const connector = platform.connectors().find((item) => item.id === id);
+    const connector = platform.connectors({ includeConfig: false }).find((item) => item.id === id);
     if (!connector) return c.json({ error: 'That connector no longer exists' }, 404);
     void platform.sync(id);
     platform.auditExternalAction(
@@ -384,6 +851,23 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
   });
 
   app.get('/api/events', (c) => {
+    const actor = requireRole(c, 'viewer', 'events.stream', 'events', 'sse');
+    const actorCount = sseClientsByActor.get(actor.actor) ?? 0;
+    if (activeSseClients >= MAX_SSE_CLIENTS || actorCount >= MAX_SSE_PER_ACTOR) {
+      return c.json({ error: 'Too many concurrent event streams.' }, 429);
+    }
+    activeSseClients += 1;
+    sseClientsByActor.set(actor.actor, actorCount + 1);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      activeSseClients = Math.max(0, activeSseClients - 1);
+      const nextCount = (sseClientsByActor.get(actor.actor) ?? 1) - 1;
+      if (nextCount <= 0) sseClientsByActor.delete(actor.actor);
+      else sseClientsByActor.set(actor.actor, nextCount);
+    };
+
     c.header('x-accel-buffering', 'no');
     return streamSSE(c, async (stream) => {
       let wake = () => {};
@@ -395,15 +879,21 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
       platform.events.on('change', onChange);
       stream.onAbort(() => {
         platform.events.off('change', onChange);
+        release();
         wake();
       });
-      while (!stream.aborted) {
-        await stream.writeSSE({ event: changed ? 'change' : 'ping', data: '' });
-        changed = false;
-        await new Promise<void>((resolve) => {
-          wake = resolve;
-          setTimeout(resolve, 25_000).unref();
-        });
+      try {
+        while (!stream.aborted) {
+          await stream.writeSSE({ event: changed ? 'change' : 'ping', data: '' });
+          changed = false;
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+            setTimeout(resolve, 25_000).unref();
+          });
+        }
+      } finally {
+        platform.events.off('change', onChange);
+        release();
       }
     });
   });

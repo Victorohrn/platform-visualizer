@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync } from 'node:fs';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { appendFileSync, chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
@@ -23,7 +23,19 @@ import {
   type RemediationLedgerEntry,
 } from '../shared/monitoring.ts';
 import type { Config, Snapshot } from './connectors/contract.ts';
-import { redactText } from './monitoring/redact.ts';
+import {
+  decryptSecret,
+  encryptSecret,
+  isEncryptedSecret,
+  isEnterpriseMode,
+  isEnvReference,
+  isHashedPushToken,
+  loadAuditHmacKey,
+  loadEncryptionKeys,
+  secretStoragePolicy,
+  type EncryptionKeyRing,
+} from './crypto.ts';
+import { isSensitiveKey, redactRecord, redactText } from './monitoring/redact.ts';
 
 export class IncidentConflictError extends Error {
   constructor(message: string) {
@@ -112,14 +124,18 @@ const failureStreaksStorageSchema = z.record(
 );
 
 const MAX_NON_EXECUTED_TERMINAL_INCIDENTS = 500;
-const MAX_AUDIT_LOG_ROWS = 10_000;
+const MAX_AUDIT_LOG_ROWS = 100_000;
 const MAX_AUDIT_DENIAL_ROWS = 2_000;
+const MAX_COALESCED_TARGETS = 50;
 const DEFAULT_DENIAL_COALESCE_WINDOW_MS = 60_000;
 const MAX_REMEDIATION_LEDGER_ROWS = 5_000;
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
 
 export interface StoreOptions {
   auditStdout?: (line: string) => void;
+  encryptionKeys?: EncryptionKeyRing;
+  auditHmacKey?: Buffer;
+  secretKeysByType?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 export interface AppendAuditEventOptions {
@@ -131,6 +147,35 @@ export interface AuditChainVerification {
   valid: boolean;
   checked: number;
   brokenAtId?: string;
+}
+
+export interface AuditIntegrityStatus extends AuditChainVerification {
+  keyed: boolean;
+  anchor: string;
+  denialsChecked: number;
+  denialsValid: boolean;
+  checkedAt: string;
+}
+
+export interface RetentionPruneOptions {
+  auditDays?: number;
+  advisorDays?: number;
+  incidentDays?: number;
+  changeDays?: number;
+  now?: Date;
+}
+
+export interface RetentionPruneResult {
+  auditDeleted: number;
+  advisorReportsDeleted: number;
+  incidentsDeleted: number;
+  changesDeleted: number;
+}
+
+export interface ErasureResult {
+  snapshotsUpdated: number;
+  advisorReportsUpdated: number;
+  incidentsUpdated: number;
 }
 
 export function hasProtectedRemediation(incident: Pick<Incident, 'plannedRemediations'>): 0 | 1 {
@@ -160,15 +205,30 @@ type Row = Record<string, string | number | null>;
 
 export class Store {
   private readonly db: DatabaseSync;
+  private readonly dbFile: string;
   private readonly auditStdout?: (line: string) => void;
+  private readonly encryptionKeys?: EncryptionKeyRing;
+  private readonly auditHmacKey?: Buffer;
+  private readonly secretKeysByType = new Map<string, ReadonlySet<string>>();
   private snapshotRev = 0;
 
   constructor(dataDirectory: string, options: StoreOptions = {}) {
     this.auditStdout = options.auditStdout;
+    this.encryptionKeys = options.encryptionKeys ?? loadEncryptionKeys();
+    this.auditHmacKey = options.auditHmacKey ?? loadAuditHmacKey();
+    if (options.secretKeysByType) {
+      for (const [type, keys] of options.secretKeysByType) {
+        this.secretKeysByType.set(type, keys);
+      }
+    }
     mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
-    const file = join(dataDirectory, 'platform-visualizer.db');
-    this.db = new DatabaseSync(file);
-    chmodSync(file, 0o600);
+    try {
+      chmodSync(dataDirectory, 0o700);
+    } catch {
+      // Directory may be a root-owned mountpoint (e.g. Kubernetes PVC).
+    }
+    this.dbFile = join(dataDirectory, 'platform-visualizer.db');
+    this.db = new DatabaseSync(this.dbFile);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 5000;
@@ -233,12 +293,20 @@ export class Store {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS idx_entity_changes_timestamp ON entity_changes (timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_entity_changes_entity_timestamp ON entity_changes (entity_id, timestamp DESC);
+      CREATE TABLE IF NOT EXISTS audit_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS audit_log (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         id TEXT NOT NULL UNIQUE,
         timestamp TEXT NOT NULL,
         actor TEXT NOT NULL,
         role TEXT NOT NULL,
+        auth_mode TEXT,
+        client_ip TEXT,
+        request_id TEXT,
+        user_agent TEXT,
         action TEXT NOT NULL,
         target_type TEXT NOT NULL,
         target_id TEXT NOT NULL,
@@ -257,12 +325,17 @@ export class Store {
         first_timestamp TEXT NOT NULL,
         actor TEXT NOT NULL,
         role TEXT NOT NULL,
+        auth_mode TEXT,
+        client_ip TEXT,
+        request_id TEXT,
+        user_agent TEXT,
         action TEXT NOT NULL,
         target_type TEXT NOT NULL,
         target_id TEXT NOT NULL,
         detail TEXT NOT NULL,
         count INTEGER NOT NULL DEFAULT 1,
-        metadata TEXT
+        metadata TEXT,
+        entry_hash TEXT
       ) STRICT;
       CREATE INDEX IF NOT EXISTS idx_audit_denials_actor_action_ts ON audit_denials (actor, action, timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_audit_denials_timestamp ON audit_denials (timestamp DESC, seq DESC);
@@ -286,6 +359,171 @@ export class Store {
       ) STRICT;
     `);
     this.migrateSchema();
+    this.hardenDbFiles();
+  }
+
+  private hardenDbFiles(): void {
+    for (const candidate of [this.dbFile, `${this.dbFile}-wal`, `${this.dbFile}-shm`]) {
+      if (existsSync(candidate)) {
+        try {
+          chmodSync(candidate, 0o600);
+        } catch {
+          // Best-effort hardening if file was concurrently checkpointed.
+        }
+      }
+    }
+  }
+
+  registerSecretKeys(type: string, keys: ReadonlySet<string>): void {
+    this.secretKeysByType.set(type, keys);
+  }
+
+  private isConnectorSecretField(type: string, key: string): boolean {
+    const known = this.secretKeysByType.get(type);
+    if (known) return known.has(key);
+    return isSensitiveKey(key);
+  }
+
+  private protectConnectorConfig(id: string, type: string, config: Config): Config {
+    const policy = secretStoragePolicy();
+    const out: Config = {};
+    for (const [key, value] of Object.entries(config)) {
+      if (typeof value !== 'string' || value === '' || !this.isConnectorSecretField(type, key)) {
+        out[key] = value;
+        continue;
+      }
+      if (isEnvReference(value) || isHashedPushToken(value) || isEncryptedSecret(value)) {
+        out[key] = value;
+        continue;
+      }
+      if (policy === 'managed_only') {
+        throw new Error(
+          `Inline secret for connector field "${key}" is rejected by PV_REQUIRE_MANAGED_SECRETS=true. Reference an env:PV_* variable instead.`,
+        );
+      }
+      if (this.encryptionKeys) {
+        out[key] = encryptSecret(value, this.encryptionKeys.primary, `connectors:${id}:${key}`);
+      } else if (policy === 'encrypted_required') {
+        throw new Error(
+          `Cannot store plaintext secret for connector field "${key}" without PV_ENCRYPTION_KEY. Configure PV_ENCRYPTION_KEY or use an env:PV_* reference.`,
+        );
+      } else {
+        out[key] = value;
+      }
+    }
+    return out;
+  }
+
+  private unprotectConnectorConfig(id: string, config: Config): Config {
+    const out: Config = {};
+    for (const [key, value] of Object.entries(config)) {
+      if (typeof value === 'string' && isEncryptedSecret(value)) {
+        out[key] = decryptSecret(value, this.encryptionKeys, `connectors:${id}:${key}`).plaintext;
+      } else {
+        out[key] = value;
+      }
+    }
+    return out;
+  }
+
+  private protectAdvisorConfig(config: StoredAdvisorConfig): StoredAdvisorConfig {
+    const apiKey = config.apiKey;
+    if (!apiKey || isEnvReference(apiKey) || isEncryptedSecret(apiKey)) {
+      return config;
+    }
+    const policy = secretStoragePolicy();
+    if (policy === 'managed_only') {
+      throw new Error(
+        'Inline AI API key is rejected by PV_REQUIRE_MANAGED_SECRETS=true. Use an env:PV_* or provider environment variable instead.',
+      );
+    }
+    if (this.encryptionKeys) {
+      return {
+        ...config,
+        apiKey: encryptSecret(apiKey, this.encryptionKeys.primary, 'advisor_config:1:apiKey'),
+      };
+    }
+    if (policy === 'encrypted_required') {
+      throw new Error(
+        'Cannot store plaintext AI API key without PV_ENCRYPTION_KEY. Configure PV_ENCRYPTION_KEY or use an env:PV_* reference.',
+      );
+    }
+    return config;
+  }
+
+  private unprotectAdvisorConfig(config: StoredAdvisorConfig): StoredAdvisorConfig {
+    if (!config.apiKey || !isEncryptedSecret(config.apiKey)) return config;
+    return {
+      ...config,
+      apiKey: decryptSecret(config.apiKey, this.encryptionKeys, 'advisor_config:1:apiKey').plaintext,
+    };
+  }
+
+  rotateEncryptionKey(): { connectorsUpdated: number; advisorUpdated: boolean } {
+    if (!this.encryptionKeys) {
+      throw new Error('Cannot rotate encryption keys because PV_ENCRYPTION_KEY is not configured.');
+    }
+    let connectorsUpdated = 0;
+    let advisorUpdated = false;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const rows = this.db.prepare('SELECT id, type, config FROM connectors ORDER BY position').all() as Row[];
+      const updateConn = this.db.prepare('UPDATE connectors SET config = ? WHERE id = ?');
+      for (const row of rows) {
+        const id = String(row.id);
+        const type = String(row.type);
+        const rawConfig = JSON.parse(String(row.config)) as Config;
+        let changed = false;
+        const next: Config = {};
+        for (const [key, value] of Object.entries(rawConfig)) {
+          if (typeof value !== 'string' || value === '' || !this.isConnectorSecretField(type, key)) {
+            next[key] = value;
+            continue;
+          }
+          if (isEnvReference(value) || isHashedPushToken(value)) {
+            next[key] = value;
+            continue;
+          }
+          const aad = `connectors:${id}:${key}`;
+          const { plaintext, needsReencrypt } = decryptSecret(value, this.encryptionKeys, aad);
+          if (needsReencrypt || !isEncryptedSecret(value)) {
+            next[key] = encryptSecret(plaintext, this.encryptionKeys.primary, aad);
+            changed = true;
+          } else {
+            next[key] = value;
+          }
+        }
+        if (changed) {
+          updateConn.run(JSON.stringify(next), id);
+          connectorsUpdated += 1;
+        }
+      }
+
+      const advisorRow = this.db.prepare('SELECT config FROM advisor_config WHERE id = 1').get() as Row | undefined;
+      if (advisorRow) {
+        const stored = storedAdvisorConfigSchema.parse(JSON.parse(String(advisorRow.config)));
+        if (stored.apiKey && !isEnvReference(stored.apiKey)) {
+          const aad = 'advisor_config:1:apiKey';
+          const { plaintext, needsReencrypt } = decryptSecret(stored.apiKey, this.encryptionKeys, aad);
+          if (needsReencrypt || !isEncryptedSecret(stored.apiKey)) {
+            const reencrypted: StoredAdvisorConfig = {
+              ...stored,
+              apiKey: encryptSecret(plaintext, this.encryptionKeys.primary, aad),
+            };
+            this.db
+              .prepare('UPDATE advisor_config SET config = ?, updated_at = ? WHERE id = 1')
+              .run(JSON.stringify(reencrypted), new Date().toISOString());
+            advisorUpdated = true;
+          }
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    this.hardenDbFiles();
+    return { connectorsUpdated, advisorUpdated };
   }
 
   private migrateSchema(): void {
@@ -344,6 +582,36 @@ export class Store {
     if (!auditColNames.has('entry_hash')) {
       this.db.exec('ALTER TABLE audit_log ADD COLUMN entry_hash TEXT;');
     }
+    if (!auditColNames.has('auth_mode')) {
+      this.db.exec('ALTER TABLE audit_log ADD COLUMN auth_mode TEXT;');
+    }
+    if (!auditColNames.has('client_ip')) {
+      this.db.exec('ALTER TABLE audit_log ADD COLUMN client_ip TEXT;');
+    }
+    if (!auditColNames.has('request_id')) {
+      this.db.exec('ALTER TABLE audit_log ADD COLUMN request_id TEXT;');
+    }
+    if (!auditColNames.has('user_agent')) {
+      this.db.exec('ALTER TABLE audit_log ADD COLUMN user_agent TEXT;');
+    }
+    const denialColumns = this.db.prepare('PRAGMA table_info(audit_denials)').all() as Row[];
+    const denialColNames = new Set(denialColumns.map((c) => String(c.name)));
+    if (!denialColNames.has('auth_mode')) {
+      this.db.exec('ALTER TABLE audit_denials ADD COLUMN auth_mode TEXT;');
+    }
+    if (!denialColNames.has('client_ip')) {
+      this.db.exec('ALTER TABLE audit_denials ADD COLUMN client_ip TEXT;');
+    }
+    if (!denialColNames.has('request_id')) {
+      this.db.exec('ALTER TABLE audit_denials ADD COLUMN request_id TEXT;');
+    }
+    if (!denialColNames.has('user_agent')) {
+      this.db.exec('ALTER TABLE audit_denials ADD COLUMN user_agent TEXT;');
+    }
+    if (!denialColNames.has('entry_hash')) {
+      this.db.exec('ALTER TABLE audit_denials ADD COLUMN entry_hash TEXT;');
+    }
+    this.db.exec(`INSERT OR IGNORE INTO audit_meta (key, value) VALUES ('chain_anchor', 'genesis');`);
     this.db.exec(
       `DELETE FROM remediation_ledger
        WHERE seq NOT IN (
@@ -396,12 +664,22 @@ export class Store {
   }
 
   list(): StoredConnector[] {
-    return (this.db.prepare('SELECT * FROM connectors ORDER BY position').all() as Row[]).map(fromRow);
+    return (this.db.prepare('SELECT * FROM connectors ORDER BY position').all() as Row[]).map((row) =>
+      this.connectorFromRow(row),
+    );
   }
 
   get(id: string): StoredConnector | undefined {
     const row = this.db.prepare('SELECT * FROM connectors WHERE id = ?').get(id) as Row | undefined;
-    return row && fromRow(row);
+    return row && this.connectorFromRow(row);
+  }
+
+  private connectorFromRow(row: Row): StoredConnector {
+    const base = fromRow(row);
+    return {
+      ...base,
+      config: this.unprotectConnectorConfig(base.id, base.config),
+    };
   }
 
   snapshotVersion(): number {
@@ -409,19 +687,25 @@ export class Store {
   }
 
   create(settings: ConnectorSettings): string {
-    const id = crypto.randomUUID().slice(0, 8);
+    const id = randomBytes(16).toString('hex');
+    const storedConfig = this.protectConnectorConfig(id, settings.type, settings.config);
     this.db
       .prepare('INSERT INTO connectors (id, type, name, enabled, interval_minutes, config) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(id, settings.type, settings.name, Number(settings.enabled), settings.intervalMinutes, JSON.stringify(settings.config));
+      .run(id, settings.type, settings.name, Number(settings.enabled), settings.intervalMinutes, JSON.stringify(storedConfig));
     this.snapshotRev += 1;
+    this.hardenDbFiles();
     return id;
   }
 
   update(id: string, settings: Omit<ConnectorSettings, 'type'>) {
+    const existing = this.db.prepare('SELECT type FROM connectors WHERE id = ?').get(id) as Row | undefined;
+    const type = existing ? String(existing.type) : '';
+    const storedConfig = this.protectConnectorConfig(id, type, settings.config);
     this.db
       .prepare('UPDATE connectors SET name = ?, enabled = ?, interval_minutes = ?, config = ? WHERE id = ?')
-      .run(settings.name, Number(settings.enabled), settings.intervalMinutes, JSON.stringify(settings.config), id);
+      .run(settings.name, Number(settings.enabled), settings.intervalMinutes, JSON.stringify(storedConfig), id);
     this.snapshotRev += 1;
+    this.hardenDbFiles();
   }
 
   delete(id: string) {
@@ -431,20 +715,30 @@ export class Store {
 
   recordSuccess(id: string, snapshot: Snapshot, warnings: string[]) {
     const now = new Date().toISOString();
+    const safeWarnings = warnings.map((item) => redactText(item));
     this.db
       .prepare('UPDATE connectors SET snapshot = ?, warnings = ?, last_attempt_at = ?, last_success_at = ?, last_error = NULL WHERE id = ?')
-      .run(JSON.stringify(snapshot), JSON.stringify(warnings), now, now, id);
+      .run(JSON.stringify(snapshot), JSON.stringify(safeWarnings), now, now, id);
     this.snapshotRev += 1;
   }
 
   recordFailure(id: string, error: string) {
-    this.db.prepare('UPDATE connectors SET last_error = ?, last_attempt_at = ? WHERE id = ?').run(error, new Date().toISOString(), id);
+    this.db
+      .prepare('UPDATE connectors SET last_error = ?, last_attempt_at = ? WHERE id = ?')
+      .run(redactText(error), new Date().toISOString(), id);
     this.snapshotRev += 1;
   }
 
-  snapshots(): { connectorId: string; snapshot: Snapshot; stale: boolean }[] {
-    const rows = this.db.prepare('SELECT id, snapshot, last_error FROM connectors WHERE enabled = 1 AND snapshot IS NOT NULL ORDER BY position').all() as Row[];
-    return rows.map((row) => ({ connectorId: String(row.id), snapshot: JSON.parse(String(row.snapshot)) as Snapshot, stale: row.last_error !== null }));
+  snapshots(): { connectorId: string; connectorType: string; snapshot: Snapshot; stale: boolean }[] {
+    const rows = this.db
+      .prepare('SELECT id, type, snapshot, last_error FROM connectors WHERE enabled = 1 AND snapshot IS NOT NULL ORDER BY position')
+      .all() as Row[];
+    return rows.map((row) => ({
+      connectorId: String(row.id),
+      connectorType: String(row.type),
+      snapshot: JSON.parse(String(row.snapshot)) as Snapshot,
+      stale: row.last_error !== null,
+    }));
   }
 
   snapshot(id: string): Snapshot | undefined {
@@ -463,13 +757,17 @@ export class Store {
 
   getAdvisorConfig(): StoredAdvisorConfig | undefined {
     const row = this.db.prepare('SELECT config FROM advisor_config WHERE id = 1').get() as Row | undefined;
-    return row ? storedAdvisorConfigSchema.parse(JSON.parse(String(row.config))) : undefined;
+    if (!row) return undefined;
+    const parsed = storedAdvisorConfigSchema.parse(JSON.parse(String(row.config)));
+    return this.unprotectAdvisorConfig(parsed);
   }
 
   saveAdvisorConfig(config: StoredAdvisorConfig): void {
+    const protectedConfig = this.protectAdvisorConfig(config);
     this.db
       .prepare('INSERT INTO advisor_config (id, config, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET config = excluded.config, updated_at = excluded.updated_at')
-      .run(JSON.stringify(config), new Date().toISOString());
+      .run(JSON.stringify(protectedConfig), new Date().toISOString());
+    this.hardenDbFiles();
   }
 
   getLatestAdvisorReport(): AdvisorReport | undefined {
@@ -910,10 +1208,18 @@ export class Store {
   }
 
   private emitAuditStdout(event: AuditEvent): void {
-    if (process.env.AUDIT_LOG_STDOUT?.trim().toLowerCase() === 'false') {
+    const line = JSON.stringify({ type: 'audit_event', ...event });
+    const auditLogFile = process.env.AUDIT_LOG_FILE?.trim();
+    if (auditLogFile) {
+      try {
+        appendFileSync(auditLogFile, `${line}\n`, { encoding: 'utf8', mode: 0o600 });
+      } catch (error) {
+        console.error(`[audit] Failed to append to AUDIT_LOG_FILE: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (!isEnterpriseMode() && process.env.AUDIT_LOG_STDOUT?.trim().toLowerCase() === 'false') {
       return;
     }
-    const line = JSON.stringify({ type: 'audit_event', ...event });
     if (this.auditStdout) {
       this.auditStdout(line);
     } else {
@@ -921,45 +1227,75 @@ export class Store {
     }
   }
 
+  private getAuditChainAnchor(): string {
+    const row = this.db.prepare("SELECT value FROM audit_meta WHERE key = 'chain_anchor'").get() as Row | undefined;
+    return typeof row?.value === 'string' && row.value.length > 0 ? row.value : 'genesis';
+  }
+
+  private setAuditChainAnchor(anchor: string): void {
+    this.db
+      .prepare("INSERT INTO audit_meta (key, value) VALUES ('chain_anchor', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(anchor);
+  }
+
   private insertAuditLogInTransaction(validated: AuditEvent, maxRows = MAX_AUDIT_LOG_ROWS): AuditEvent {
+    const sanitizedEvent: AuditEvent = {
+      ...validated,
+      detail: redactText(validated.detail),
+      ...(validated.metadata !== undefined
+        ? { metadata: redactRecord(validated.metadata) as Record<string, unknown> }
+        : {}),
+    };
     const latestRow = this.db
       .prepare('SELECT entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1')
       .get() as Row | undefined;
     const prevHash =
       latestRow && typeof latestRow.entry_hash === 'string' && latestRow.entry_hash.length > 0
         ? latestRow.entry_hash
-        : 'genesis';
-    const entryHash = computeAuditEntryHash(prevHash, validated);
+        : this.getAuditChainAnchor();
+    const entryHash = computeAuditEntryHash(prevHash, sanitizedEvent, this.auditHmacKey);
 
     this.db
       .prepare(
-        'INSERT INTO audit_log (id, timestamp, actor, role, action, target_type, target_id, outcome, detail, metadata, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO audit_log (id, timestamp, actor, role, auth_mode, client_ip, request_id, user_agent, action, target_type, target_id, outcome, detail, metadata, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
       .run(
-        validated.id,
-        validated.timestamp,
-        validated.actor,
-        validated.role,
-        validated.action,
-        validated.targetType,
-        validated.targetId,
-        validated.outcome,
-        validated.detail,
-        validated.metadata !== undefined ? JSON.stringify(validated.metadata) : null,
+        sanitizedEvent.id,
+        sanitizedEvent.timestamp,
+        sanitizedEvent.actor,
+        sanitizedEvent.role,
+        sanitizedEvent.authMode ?? null,
+        sanitizedEvent.clientIp ?? null,
+        sanitizedEvent.requestId ?? null,
+        sanitizedEvent.userAgent ?? null,
+        sanitizedEvent.action,
+        sanitizedEvent.targetType,
+        sanitizedEvent.targetId,
+        sanitizedEvent.outcome,
+        sanitizedEvent.detail,
+        sanitizedEvent.metadata !== undefined ? JSON.stringify(sanitizedEvent.metadata) : null,
         prevHash,
         entryHash,
       );
     if (maxRows >= 0) {
       const countRow = this.db.prepare('SELECT COUNT(*) AS count FROM audit_log').get() as Row | undefined;
       if (Number(countRow?.count ?? 0) > maxRows) {
+        const pruneTarget = this.db
+          .prepare(
+            'SELECT entry_hash FROM audit_log WHERE seq IN (SELECT seq FROM audit_log ORDER BY seq DESC LIMIT -1 OFFSET ?) ORDER BY seq DESC LIMIT 1',
+          )
+          .get(maxRows) as Row | undefined;
         this.db
           .prepare(
             'DELETE FROM audit_log WHERE seq IN (SELECT seq FROM audit_log ORDER BY seq DESC LIMIT -1 OFFSET ?)',
           )
           .run(maxRows);
+        if (typeof pruneTarget?.entry_hash === 'string' && pruneTarget.entry_hash.length > 0) {
+          this.setAuditChainAnchor(pruneTarget.entry_hash);
+        }
       }
     }
-    return { ...validated, prevHash, entryHash };
+    return { ...sanitizedEvent, prevHash, entryHash };
   }
 
   appendAuditEvent(
@@ -967,7 +1303,14 @@ export class Store {
     maxRows = MAX_AUDIT_LOG_ROWS,
     options?: AppendAuditEventOptions,
   ): void {
-    const validated = auditEventSchema.parse(event);
+    const parsed = auditEventSchema.parse(event);
+    const validated: AuditEvent = {
+      ...parsed,
+      detail: redactText(parsed.detail),
+      ...(parsed.metadata !== undefined
+        ? { metadata: redactRecord(parsed.metadata) as Record<string, unknown> }
+        : {}),
+    };
     let emittedEvent: AuditEvent;
 
     if (validated.outcome === 'denied') {
@@ -978,7 +1321,7 @@ export class Store {
       try {
         const existing = this.db
           .prepare(
-            'SELECT seq, id, timestamp, first_timestamp, count, metadata FROM audit_denials WHERE actor = ? AND action = ? ORDER BY timestamp DESC, seq DESC LIMIT 1',
+            'SELECT seq, id, timestamp, first_timestamp, target_type, target_id, count, metadata FROM audit_denials WHERE actor = ? AND action = ? ORDER BY timestamp DESC, seq DESC LIMIT 1',
           )
           .get(validated.actor, validated.action) as Row | undefined;
 
@@ -996,43 +1339,71 @@ export class Store {
           const nextCount = Number(existing.count ?? 1) + 1;
           const firstTimestamp = String(existing.first_timestamp ?? existing.timestamp);
           const baseMeta = parseOptionalMetadata(existing.metadata) ?? {};
+          const existingTargets = Array.isArray(baseMeta.observedTargets)
+            ? baseMeta.observedTargets.filter((v): v is string => typeof v === 'string')
+            : [`${String(existing.target_type)}:${String(existing.target_id)}`];
+          const currentTarget = `${validated.targetType}:${validated.targetId}`;
+          const observedTargets = existingTargets.includes(currentTarget)
+            ? existingTargets
+            : existingTargets.length < MAX_COALESCED_TARGETS
+              ? [...existingTargets, currentTarget]
+              : existingTargets;
           const mergedMetadata: Record<string, unknown> = {
             ...baseMeta,
             ...(validated.metadata ?? {}),
+            observedTargets,
             count: nextCount,
             coalescedCount: nextCount,
             firstTimestamp,
             lastTimestamp: validated.timestamp,
           };
+          const rowEvent: AuditEvent = {
+            ...validated,
+            id: String(existing.id),
+            metadata: mergedMetadata,
+          };
+          const entryHash = computeAuditEntryHash('denial', rowEvent, this.auditHmacKey);
           this.db
             .prepare(
-              'UPDATE audit_denials SET timestamp = ?, role = ?, target_type = ?, target_id = ?, detail = ?, count = ?, metadata = ? WHERE seq = ?',
+              'UPDATE audit_denials SET timestamp = ?, role = ?, auth_mode = ?, client_ip = ?, request_id = ?, user_agent = ?, target_type = ?, target_id = ?, detail = ?, count = ?, metadata = ?, entry_hash = ? WHERE seq = ?',
             )
             .run(
               validated.timestamp,
               validated.role,
+              validated.authMode ?? null,
+              validated.clientIp ?? null,
+              validated.requestId ?? null,
+              validated.userAgent ?? null,
               validated.targetType,
               validated.targetId,
               validated.detail,
               nextCount,
               JSON.stringify(mergedMetadata),
+              entryHash,
               Number(existing.seq),
             );
           emittedEvent = {
             ...validated,
             metadata: mergedMetadata,
+            entryHash,
           };
         } else {
           const initialMetadata: Record<string, unknown> = {
             ...(validated.metadata ?? {}),
+            observedTargets: [`${validated.targetType}:${validated.targetId}`],
             count: 1,
             coalescedCount: 1,
             firstTimestamp: validated.timestamp,
             lastTimestamp: validated.timestamp,
           };
+          const rowEvent: AuditEvent = {
+            ...validated,
+            metadata: initialMetadata,
+          };
+          const entryHash = computeAuditEntryHash('denial', rowEvent, this.auditHmacKey);
           this.db
             .prepare(
-              'INSERT INTO audit_denials (id, timestamp, first_timestamp, actor, role, action, target_type, target_id, detail, count, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)',
+              'INSERT INTO audit_denials (id, timestamp, first_timestamp, actor, role, auth_mode, client_ip, request_id, user_agent, action, target_type, target_id, detail, count, metadata, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)',
             )
             .run(
               validated.id,
@@ -1040,15 +1411,21 @@ export class Store {
               validated.timestamp,
               validated.actor,
               validated.role,
+              validated.authMode ?? null,
+              validated.clientIp ?? null,
+              validated.requestId ?? null,
+              validated.userAgent ?? null,
               validated.action,
               validated.targetType,
               validated.targetId,
               validated.detail,
               JSON.stringify(initialMetadata),
+              entryHash,
             );
           emittedEvent = {
             ...validated,
             metadata: initialMetadata,
+            entryHash,
           };
         }
 
@@ -1087,12 +1464,13 @@ export class Store {
   verifyAuditLogChain(): AuditChainVerification {
     const rows = this.db
       .prepare(
-        'SELECT seq, id, timestamp, actor, role, action, target_type, target_id, outcome, detail, metadata, prev_hash, entry_hash FROM audit_log ORDER BY seq ASC',
+        'SELECT seq, id, timestamp, actor, role, auth_mode, client_ip, request_id, user_agent, action, target_type, target_id, outcome, detail, metadata, prev_hash, entry_hash FROM audit_log ORDER BY seq ASC',
       )
       .all() as Row[];
 
     let checked = 0;
     let previousEntryHash: string | undefined;
+    const expectedAnchor = this.getAuditChainAnchor();
 
     for (const row of rows) {
       const id = String(row.id);
@@ -1111,7 +1489,11 @@ export class Store {
       }
 
       const prevHash = String(row.prev_hash);
-      if (previousEntryHash !== undefined && prevHash !== previousEntryHash) {
+      if (previousEntryHash === undefined) {
+        if (prevHash !== expectedAnchor) {
+          return { valid: false, checked, brokenAtId: id };
+        }
+      } else if (prevHash !== previousEntryHash) {
         return { valid: false, checked, brokenAtId: id };
       }
 
@@ -1128,18 +1510,26 @@ export class Store {
         }
       }
 
-      const expectedHash = computeAuditEntryHash(prevHash, {
-        id,
-        timestamp: String(row.timestamp),
-        actor: String(row.actor),
-        role: String(row.role) as AuditEvent['role'],
-        action: String(row.action),
-        targetType: String(row.target_type),
-        targetId: String(row.target_id),
-        outcome: String(row.outcome) as AuditOutcome,
-        detail: String(row.detail),
-        ...(metadata !== undefined ? { metadata } : {}),
-      });
+      const expectedHash = computeAuditEntryHash(
+        prevHash,
+        {
+          id,
+          timestamp: String(row.timestamp),
+          actor: String(row.actor),
+          role: String(row.role) as AuditEvent['role'],
+          ...(typeof row.auth_mode === 'string' ? { authMode: row.auth_mode as AuditEvent['authMode'] } : {}),
+          ...(typeof row.client_ip === 'string' ? { clientIp: row.client_ip } : {}),
+          ...(typeof row.request_id === 'string' ? { requestId: row.request_id } : {}),
+          ...(typeof row.user_agent === 'string' ? { userAgent: row.user_agent } : {}),
+          action: String(row.action),
+          targetType: String(row.target_type),
+          targetId: String(row.target_id),
+          outcome: String(row.outcome) as AuditOutcome,
+          detail: String(row.detail),
+          ...(metadata !== undefined ? { metadata } : {}),
+        },
+        this.auditHmacKey,
+      );
 
       if (expectedHash !== String(entryHash)) {
         return { valid: false, checked, brokenAtId: id };
@@ -1151,11 +1541,209 @@ export class Store {
     return { valid: true, checked };
   }
 
+  auditIntegrityStatus(): AuditIntegrityStatus {
+    const chain = this.verifyAuditLogChain();
+    const denialRows = this.db
+      .prepare(
+        'SELECT id, timestamp, actor, role, auth_mode, client_ip, request_id, user_agent, action, target_type, target_id, detail, metadata, entry_hash FROM audit_denials ORDER BY seq ASC',
+      )
+      .all() as Row[];
+    let denialsChecked = 0;
+    let denialsValid = true;
+    for (const row of denialRows) {
+      if (row.entry_hash === null || row.entry_hash === undefined) continue;
+      denialsChecked += 1;
+      let metadata: Record<string, unknown> | undefined;
+      if (row.metadata !== null && row.metadata !== undefined) {
+        try {
+          metadata = parseOptionalMetadata(row.metadata);
+        } catch {
+          denialsValid = false;
+          break;
+        }
+      }
+      const expected = computeAuditEntryHash(
+        'denial',
+        {
+          id: String(row.id),
+          timestamp: String(row.timestamp),
+          actor: String(row.actor),
+          role: String(row.role) as AuditEvent['role'],
+          ...(typeof row.auth_mode === 'string' ? { authMode: row.auth_mode as AuditEvent['authMode'] } : {}),
+          ...(typeof row.client_ip === 'string' ? { clientIp: row.client_ip } : {}),
+          ...(typeof row.request_id === 'string' ? { requestId: row.request_id } : {}),
+          ...(typeof row.user_agent === 'string' ? { userAgent: row.user_agent } : {}),
+          action: String(row.action),
+          targetType: String(row.target_type),
+          targetId: String(row.target_id),
+          outcome: 'denied',
+          detail: String(row.detail),
+          ...(metadata !== undefined ? { metadata } : {}),
+        },
+        this.auditHmacKey,
+      );
+      if (expected !== String(row.entry_hash)) {
+        denialsValid = false;
+        break;
+      }
+    }
+    return {
+      ...chain,
+      keyed: Boolean(this.auditHmacKey),
+      anchor: this.getAuditChainAnchor(),
+      denialsChecked,
+      denialsValid,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  pruneRetention(options: RetentionPruneOptions = {}): RetentionPruneResult {
+    const nowMs = (options.now ?? new Date()).getTime();
+    const parseDays = (val: number | undefined, envName: string, fallback: number): number => {
+      if (val !== undefined && Number.isFinite(val) && val >= 1) return Math.min(val, 3650);
+      const raw = process.env[envName]?.trim();
+      const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
+      return Number.isFinite(parsed) && parsed >= 1 ? Math.min(parsed, 3650) : fallback;
+    };
+    const cutoffIso = (days: number) => new Date(nowMs - days * 86_400_000).toISOString();
+    const auditCutoff = cutoffIso(parseDays(options.auditDays, 'AUDIT_RETENTION_DAYS', 365));
+    const advisorCutoff = cutoffIso(parseDays(options.advisorDays, 'ADVISOR_REPORT_RETENTION_DAYS', 90));
+    const incidentCutoff = cutoffIso(parseDays(options.incidentDays, 'INCIDENT_RETENTION_DAYS', 365));
+    const changeCutoff = cutoffIso(parseDays(options.changeDays, 'ENTITY_CHANGE_RETENTION_DAYS', 90));
+
+    let auditDeleted = 0;
+    let advisorReportsDeleted = 0;
+    let incidentsDeleted = 0;
+    let changesDeleted = 0;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      advisorReportsDeleted = Number(
+        this.db.prepare('DELETE FROM advisor_reports WHERE generated_at < ?').run(advisorCutoff).changes,
+      );
+      changesDeleted = Number(
+        this.db.prepare('DELETE FROM entity_changes WHERE timestamp < ?').run(changeCutoff).changes,
+      );
+      incidentsDeleted = Number(
+        this.db
+          .prepare(
+            "DELETE FROM incidents WHERE status IN ('resolved', 'failed') AND has_protected_remediation = 0 AND updated_at < ?",
+          )
+          .run(incidentCutoff).changes,
+      );
+
+      const lastPrunedAudit = this.db
+        .prepare('SELECT entry_hash FROM audit_log WHERE timestamp < ? ORDER BY seq DESC LIMIT 1')
+        .get(auditCutoff) as Row | undefined;
+      if (lastPrunedAudit) {
+        auditDeleted = Number(
+          this.db.prepare('DELETE FROM audit_log WHERE timestamp < ?').run(auditCutoff).changes,
+        );
+        if (typeof lastPrunedAudit.entry_hash === 'string' && lastPrunedAudit.entry_hash.length > 0) {
+          this.setAuditChainAnchor(lastPrunedAudit.entry_hash);
+        }
+      }
+      this.db.prepare('DELETE FROM audit_denials WHERE timestamp < ?').run(auditCutoff);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    return { auditDeleted, advisorReportsDeleted, incidentsDeleted, changesDeleted };
+  }
+
+  eraseIdentityData(identifier: string): ErasureResult {
+    const needle = identifier.trim().toLowerCase();
+    if (needle.length < 3) {
+      throw new Error('Erasure identifier must be at least 3 characters.');
+    }
+    const scrubString = (input: string): string => {
+      if (!input.toLowerCase().includes(needle)) return input;
+      const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return input.replace(new RegExp(escaped, 'gi'), '[ERASED]');
+    };
+    const scrubJson = (value: unknown): { next: unknown; changed: boolean } => {
+      if (typeof value === 'string') {
+        const next = scrubString(value);
+        return { next, changed: next !== value };
+      }
+      if (Array.isArray(value)) {
+        let changed = false;
+        const next = value.map((item) => {
+          const res = scrubJson(item);
+          if (res.changed) changed = true;
+          return res.next;
+        });
+        return { next: changed ? next : value, changed };
+      }
+      if (value && typeof value === 'object') {
+        let changed = false;
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(value)) {
+          const res = scrubJson(v);
+          if (res.changed) changed = true;
+          out[k] = res.next;
+        }
+        return { next: changed ? out : value, changed };
+      }
+      return { next: value, changed: false };
+    };
+
+    let snapshotsUpdated = 0;
+    let advisorReportsUpdated = 0;
+    let incidentsUpdated = 0;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const connRows = this.db
+        .prepare('SELECT id, snapshot FROM connectors WHERE snapshot IS NOT NULL')
+        .all() as Row[];
+      const updConn = this.db.prepare('UPDATE connectors SET snapshot = ? WHERE id = ?');
+      for (const row of connRows) {
+        const parsed: unknown = JSON.parse(String(row.snapshot));
+        const res = scrubJson(parsed);
+        if (res.changed) {
+          updConn.run(JSON.stringify(res.next), String(row.id));
+          snapshotsUpdated += 1;
+        }
+      }
+
+      const reportRows = this.db.prepare('SELECT id, report FROM advisor_reports').all() as Row[];
+      const updRep = this.db.prepare('UPDATE advisor_reports SET report = ? WHERE id = ?');
+      for (const row of reportRows) {
+        const parsed: unknown = JSON.parse(String(row.report));
+        const res = scrubJson(parsed);
+        if (res.changed) {
+          updRep.run(JSON.stringify(res.next), String(row.id));
+          advisorReportsUpdated += 1;
+        }
+      }
+
+      const incRows = this.db.prepare('SELECT id, incident FROM incidents').all() as Row[];
+      const updInc = this.db.prepare('UPDATE incidents SET incident = ? WHERE id = ?');
+      for (const row of incRows) {
+        const parsed: unknown = JSON.parse(String(row.incident));
+        const res = scrubJson(parsed);
+        if (res.changed) {
+          updInc.run(JSON.stringify(res.next), String(row.id));
+          incidentsUpdated += 1;
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+
+    if (snapshotsUpdated > 0) this.snapshotRev += 1;
+    return { snapshotsUpdated, advisorReportsUpdated, incidentsUpdated };
+  }
+
   listAuditEvents(limit = 200, options?: { outcome?: AuditOutcome }): AuditEvent[] {
     if (options?.outcome === 'denied') {
       const rows = this.db
         .prepare(
-          'SELECT seq, id, timestamp, first_timestamp, actor, role, action, target_type, target_id, detail, count, metadata FROM audit_denials ORDER BY timestamp DESC, seq DESC LIMIT ?',
+          'SELECT seq, id, timestamp, first_timestamp, actor, role, auth_mode, client_ip, request_id, user_agent, action, target_type, target_id, detail, count, metadata, entry_hash FROM audit_denials ORDER BY timestamp DESC, seq DESC LIMIT ?',
         )
         .all(limit) as Row[];
       return parseAuditDenialRows(rows).map((item) => item.event);
@@ -1164,7 +1752,7 @@ export class Store {
     if (options?.outcome !== undefined) {
       const rows = this.db
         .prepare(
-          'SELECT seq, id, timestamp, actor, role, action, target_type, target_id, outcome, detail, metadata, prev_hash, entry_hash FROM audit_log WHERE outcome = ? ORDER BY timestamp DESC, seq DESC LIMIT ?',
+          'SELECT seq, id, timestamp, actor, role, auth_mode, client_ip, request_id, user_agent, action, target_type, target_id, outcome, detail, metadata, prev_hash, entry_hash FROM audit_log WHERE outcome = ? ORDER BY timestamp DESC, seq DESC LIMIT ?',
         )
         .all(options.outcome, limit) as Row[];
       return parseAuditLogRows(rows).map((item) => item.event);
@@ -1172,12 +1760,12 @@ export class Store {
 
     const logRows = this.db
       .prepare(
-        'SELECT seq, id, timestamp, actor, role, action, target_type, target_id, outcome, detail, metadata, prev_hash, entry_hash FROM audit_log ORDER BY timestamp DESC, seq DESC LIMIT ?',
+        'SELECT seq, id, timestamp, actor, role, auth_mode, client_ip, request_id, user_agent, action, target_type, target_id, outcome, detail, metadata, prev_hash, entry_hash FROM audit_log ORDER BY timestamp DESC, seq DESC LIMIT ?',
       )
       .all(limit) as Row[];
     const denialRows = this.db
       .prepare(
-        'SELECT seq, id, timestamp, first_timestamp, actor, role, action, target_type, target_id, detail, count, metadata FROM audit_denials ORDER BY timestamp DESC, seq DESC LIMIT ?',
+        'SELECT seq, id, timestamp, first_timestamp, actor, role, auth_mode, client_ip, request_id, user_agent, action, target_type, target_id, detail, count, metadata, entry_hash FROM audit_denials ORDER BY timestamp DESC, seq DESC LIMIT ?',
       )
       .all(limit) as Row[];
 
@@ -1803,6 +2391,7 @@ export class Store {
   }
 
   close() {
+    this.hardenDbFiles();
     this.db.close();
   }
 }
@@ -1824,26 +2413,42 @@ function computeAuditEntryHash(
   prevHash: string,
   event: Pick<
     AuditEvent,
-    'id' | 'timestamp' | 'actor' | 'role' | 'action' | 'targetType' | 'targetId' | 'outcome' | 'detail' | 'metadata'
+    | 'id'
+    | 'timestamp'
+    | 'actor'
+    | 'role'
+    | 'authMode'
+    | 'clientIp'
+    | 'requestId'
+    | 'userAgent'
+    | 'action'
+    | 'targetType'
+    | 'targetId'
+    | 'outcome'
+    | 'detail'
+    | 'metadata'
   >,
+  hmacKey?: Buffer,
 ): string {
-  return createHash('sha256')
-    .update(
-      JSON.stringify({
-        prevHash,
-        id: event.id,
-        timestamp: event.timestamp,
-        actor: event.actor,
-        role: event.role,
-        action: event.action,
-        targetType: event.targetType,
-        targetId: event.targetId,
-        outcome: event.outcome,
-        detail: event.detail,
-        metadata: event.metadata ?? null,
-      }),
-    )
-    .digest('hex');
+  const payload = JSON.stringify({
+    prevHash,
+    id: event.id,
+    timestamp: event.timestamp,
+    actor: event.actor,
+    role: event.role,
+    ...(event.authMode !== undefined ? { authMode: event.authMode } : {}),
+    ...(event.clientIp !== undefined ? { clientIp: event.clientIp } : {}),
+    ...(event.requestId !== undefined ? { requestId: event.requestId } : {}),
+    ...(event.userAgent !== undefined ? { userAgent: event.userAgent } : {}),
+    action: event.action,
+    targetType: event.targetType,
+    targetId: event.targetId,
+    outcome: event.outcome,
+    detail: event.detail,
+    metadata: event.metadata ?? null,
+  });
+  const hasher = hmacKey ? createHmac('sha256', hmacKey) : createHash('sha256');
+  return hasher.update(payload).digest('hex');
 }
 
 function parseOptionalMetadata(raw: unknown): Record<string, unknown> | undefined {
@@ -1874,6 +2479,10 @@ function parseAuditLogRows(rows: readonly Row[]): { seq: number; event: AuditEve
       timestamp: String(row.timestamp),
       actor: String(row.actor),
       role: String(row.role),
+      ...(typeof row.auth_mode === 'string' ? { authMode: row.auth_mode } : {}),
+      ...(typeof row.client_ip === 'string' ? { clientIp: row.client_ip } : {}),
+      ...(typeof row.request_id === 'string' ? { requestId: row.request_id } : {}),
+      ...(typeof row.user_agent === 'string' ? { userAgent: row.user_agent } : {}),
       action: String(row.action),
       targetType: String(row.target_type),
       targetId: String(row.target_id),
@@ -1913,17 +2522,23 @@ function parseAuditDenialRows(rows: readonly Row[]): { seq: number; event: Audit
       firstTimestamp,
       lastTimestamp: String(row.timestamp),
     };
+    const entryHash = typeof row.entry_hash === 'string' && row.entry_hash.length > 0 ? row.entry_hash : undefined;
     const parsed = auditEventSchema.safeParse({
       id: String(row.id),
       timestamp: String(row.timestamp),
       actor: String(row.actor),
       role: String(row.role),
+      ...(typeof row.auth_mode === 'string' ? { authMode: row.auth_mode } : {}),
+      ...(typeof row.client_ip === 'string' ? { clientIp: row.client_ip } : {}),
+      ...(typeof row.request_id === 'string' ? { requestId: row.request_id } : {}),
+      ...(typeof row.user_agent === 'string' ? { userAgent: row.user_agent } : {}),
       action: String(row.action),
       targetType: String(row.target_type),
       targetId: String(row.target_id),
       outcome: 'denied',
       detail: String(row.detail),
       metadata: mergedMetadata,
+      ...(entryHash !== undefined ? { entryHash } : {}),
     });
     if (parsed.success) {
       results.push({ seq: Number(row.seq ?? 0), event: parsed.data });
