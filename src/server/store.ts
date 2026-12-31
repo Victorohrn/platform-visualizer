@@ -2489,6 +2489,9 @@ export class Store {
     let skippedActiveIncidents = 0;
 
     const globalEntityIdMap = new Map<string, string>();
+    const globalKeyMap = new Map<string, string>();
+    const globalAddrMap = new Map<string, string>();
+    const globalRedundantMap = new Map<string, string>();
     const knownConnectorIds = new Set<string>();
     const rekeyGlobalEntityId = (origId: string): string => {
       const mapped = globalEntityIdMap.get(origId);
@@ -2497,6 +2500,16 @@ export class Store {
         const inner = origId.slice('entity:'.length);
         const nextInner = rekeyGlobalEntityId(inner);
         if (nextInner !== inner) return `entity:${nextInner}`;
+      }
+      if (origId.startsWith('external:')) {
+        const inner = origId.slice('external:'.length);
+        const nextInner = scrubText(inner);
+        if (nextInner !== inner) return `external:${nextInner}`;
+      }
+      if (origId.startsWith('client:')) {
+        const inner = origId.slice('client:'.length);
+        const nextInner = rekeyGlobalEntityId(inner);
+        if (nextInner !== inner) return `client:${nextInner}`;
       }
       if (scrubText(origId) === origId) return origId;
       for (const connId of knownConnectorIds) {
@@ -2516,77 +2529,124 @@ export class Store {
       return opaque;
     };
 
+    const scrubAttributesRecord = (
+      attrs: Record<string, string | number | boolean>,
+    ): { next: Record<string, string | number | boolean>; changed: boolean } => {
+      let changed = false;
+      const out: Record<string, string | number | boolean> = {};
+      for (const [k, v] of Object.entries(attrs)) {
+        let nextKey = scrubText(k);
+        if (nextKey !== k) {
+          changed = true;
+          if (Object.prototype.hasOwnProperty.call(out, nextKey)) {
+            nextKey = `${nextKey}:${createHash('sha256').update(k).digest('hex').slice(0, 8)}`;
+          }
+        }
+        if (typeof v === 'string') {
+          const scrubbed = scrubText(v);
+          if (scrubbed !== v) changed = true;
+          out[nextKey] = scrubbed;
+        } else {
+          out[nextKey] = v;
+        }
+      }
+      return { next: changed ? out : attrs, changed };
+    };
+
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const connRows = this.db
         .prepare('SELECT id, snapshot, last_error, warnings FROM connectors')
         .all() as Row[];
-      for (const row of connRows) knownConnectorIds.add(String(row.id));
+      const parsedSnapshots = new Map<string, Snapshot>();
+      const existingGlobalKeys = new Set<string>();
+      const existingGlobalAddrs = new Set<string>();
+      const existingGlobalRedundant = new Set<string>();
+      for (const row of connRows) {
+        const id = String(row.id);
+        knownConnectorIds.add(id);
+        if (row.snapshot !== null && row.snapshot !== undefined) {
+          const snap = snapshotSchema.parse(JSON.parse(String(row.snapshot)));
+          parsedSnapshots.set(id, snap);
+          for (const e of snap.entities) {
+            for (const k of e.keys ?? []) existingGlobalKeys.add(k);
+            for (const a of e.addresses ?? []) existingGlobalAddrs.add(a);
+            for (const l of e.listens ?? []) {
+              if (l.address) existingGlobalAddrs.add(l.address);
+            }
+          }
+          for (const l of snap.links) {
+            if (typeof l.redundant === 'string') existingGlobalRedundant.add(l.redundant);
+          }
+        }
+      }
+
+      const allocOpaque = (
+        map: Map<string, string>,
+        existingSet: Set<string>,
+        prefix: string,
+        hashScope: string,
+        orig: string,
+      ): string => {
+        const existing = map.get(orig);
+        if (existing) return existing;
+        let candidate = `${prefix}:${createHash('sha256').update(`${hashScope}:${orig}`).digest('hex').slice(0, 12)}`;
+        let suffix = 2;
+        while (existingSet.has(candidate)) {
+          candidate = `${prefix}:${createHash('sha256').update(`${hashScope}:${orig}:${suffix++}`).digest('hex').slice(0, 12)}`;
+        }
+        map.set(orig, candidate);
+        existingSet.add(candidate);
+        return candidate;
+      };
+      const remapSharedKey = (k: string): string =>
+        globalKeyMap.get(k) ?? (scrubText(k) !== k ? allocOpaque(globalKeyMap, existingGlobalKeys, 'erased-key', 'global-key', k) : k);
+      const remapSharedAddr = (addr: string): string =>
+        globalAddrMap.get(addr) ?? (scrubText(addr) !== addr ? allocOpaque(globalAddrMap, existingGlobalAddrs, 'erased-addr', 'global-addr', addr) : addr);
+      const remapSharedRedundant = (label: string): string =>
+        globalRedundantMap.get(label) ??
+        (scrubText(label) !== label
+          ? allocOpaque(globalRedundantMap, existingGlobalRedundant, 'erased-redundancy', 'global-redundancy', label)
+          : label);
+
       const updConnSnap = this.db.prepare('UPDATE connectors SET snapshot = ? WHERE id = ?');
       const updConnMeta = this.db.prepare('UPDATE connectors SET last_error = ?, warnings = ? WHERE id = ?');
       for (const row of connRows) {
         const id = String(row.id);
-        if (row.snapshot !== null && row.snapshot !== undefined) {
-          const snapshot = snapshotSchema.parse(JSON.parse(String(row.snapshot)));
+        const snapshot = parsedSnapshots.get(id);
+        if (snapshot !== undefined) {
           let snapChanged = false;
           const placeIdMap = new Map<string, string>();
-          const keyMap = new Map<string, string>();
-          const addrMap = new Map<string, string>();
-          const redundantMap = new Map<string, string>();
           const existingPlaceIds = new Set<string>([
             ...snapshot.entities.map((e) => e.id),
             ...(snapshot.access?.scopes.map((s) => s.id) ?? []),
           ]);
-          const existingRedundant = new Set<string>(
-            snapshot.links.map((l) => l.redundant).filter((r): r is string => typeof r === 'string'),
-          );
-          const allocOpaque = (
-            map: Map<string, string>,
-            existingSet: Set<string>,
-            prefix: string,
-            orig: string,
-          ): string => {
-            const existing = map.get(orig);
-            if (existing) return existing;
-            let candidate = `${prefix}:${createHash('sha256').update(`${id}:${orig}`).digest('hex').slice(0, 12)}`;
-            let suffix = 2;
-            while (existingSet.has(candidate)) {
-              candidate = `${prefix}:${createHash('sha256').update(`${id}:${orig}:${suffix++}`).digest('hex').slice(0, 12)}`;
-            }
-            map.set(orig, candidate);
-            existingSet.add(candidate);
-            snapChanged = true;
-            return candidate;
-          };
-          const existingKeys = new Set<string>(snapshot.entities.flatMap((e) => e.keys ?? []));
-          const existingAddrs = new Set<string>([
-            ...snapshot.entities.flatMap((e) => e.addresses ?? []),
-            ...snapshot.entities.flatMap((e) => (e.listens ?? []).map((l) => l.address).filter((a): a is string => typeof a === 'string')),
-          ]);
-          const remapAddr = (addr: string): string =>
-            addrMap.get(addr) ?? (scrubText(addr) !== addr ? allocOpaque(addrMap, existingAddrs, 'erased-addr', addr) : addr);
 
           for (const entity of snapshot.entities) {
             if (scrubText(entity.id) !== entity.id) {
-              const opaque = allocOpaque(placeIdMap, existingPlaceIds, 'erased-ref', entity.id);
+              const opaque = allocOpaque(placeIdMap, existingPlaceIds, 'erased-ref', id, entity.id);
+              snapChanged = true;
               if (!globalEntityIdMap.has(entity.id)) globalEntityIdMap.set(entity.id, opaque);
               globalEntityIdMap.set(`${id}:${entity.id}`, `${id}:${opaque}`);
             }
             for (const key of entity.keys ?? []) {
-              if (scrubText(key) !== key) allocOpaque(keyMap, existingKeys, 'erased-key', key);
+              if (scrubText(key) !== key) remapSharedKey(key);
             }
             for (const addr of entity.addresses ?? []) {
-              if (scrubText(addr) !== addr) allocOpaque(addrMap, existingAddrs, 'erased-addr', addr);
+              if (scrubText(addr) !== addr) remapSharedAddr(addr);
             }
             for (const listen of entity.listens ?? []) {
               if (listen.address && scrubText(listen.address) !== listen.address) {
-                allocOpaque(addrMap, existingAddrs, 'erased-addr', listen.address);
+                remapSharedAddr(listen.address);
               }
             }
           }
           if (snapshot.access) {
             for (const scope of snapshot.access.scopes) {
-              if (scrubText(scope.id) !== scope.id) allocOpaque(placeIdMap, existingPlaceIds, 'erased-ref', scope.id);
+              if (scrubText(scope.id) !== scope.id) {
+                allocOpaque(placeIdMap, existingPlaceIds, 'erased-ref', id, scope.id);
+                snapChanged = true;
+              }
             }
           }
           const remapTarget = (target: Snapshot['links'][number]['from']): Snapshot['links'][number]['from'] => {
@@ -2596,7 +2656,7 @@ export class Store {
               return nextName === target.name ? target : { name: nextName };
             }
             if ('address' in target) {
-              const nextAddr = remapAddr(target.address);
+              const nextAddr = remapSharedAddr(target.address);
               return nextAddr === target.address ? target : { ...target, address: nextAddr };
             }
             return target;
@@ -2604,14 +2664,14 @@ export class Store {
           const entities = snapshot.entities.map((entity) => {
             const nextId = placeIdMap.get(entity.id) ?? entity.id;
             const nextScope = entity.addressScope !== undefined ? (placeIdMap.get(entity.addressScope) ?? entity.addressScope) : undefined;
-            const nextKeys = entity.keys?.map((k) => keyMap.get(k) ?? k);
+            const nextKeys = entity.keys?.map((k) => remapSharedKey(k));
             const keysChanged = nextKeys !== undefined && nextKeys.some((k, idx) => k !== entity.keys![idx]);
-            const nextAddresses = entity.addresses?.map((a) => remapAddr(a));
+            const nextAddresses = entity.addresses?.map((a) => remapSharedAddr(a));
             const addressesChanged =
               nextAddresses !== undefined && nextAddresses.some((a, idx) => a !== entity.addresses![idx]);
             const nextListens = entity.listens?.map((l) => {
               const nextOn = l.on !== undefined ? (placeIdMap.get(l.on) ?? l.on) : undefined;
-              const nextAddr = l.address !== undefined ? remapAddr(l.address) : undefined;
+              const nextAddr = l.address !== undefined ? remapSharedAddr(l.address) : undefined;
               return nextOn === l.on && nextAddr === l.address
                 ? l
                 : {
@@ -2675,9 +2735,7 @@ export class Store {
             const nextTo = remapTarget(link.to);
             const detail = scrubOptText(link.detail);
             const nextRedundant =
-              typeof link.redundant === 'string' && scrubText(link.redundant) !== link.redundant
-                ? allocOpaque(redundantMap, existingRedundant, 'erased-redundancy', link.redundant)
-                : link.redundant;
+              typeof link.redundant === 'string' ? remapSharedRedundant(link.redundant) : link.redundant;
             if (
               nextFrom === link.from &&
               nextTo === link.to &&
@@ -2837,12 +2895,14 @@ export class Store {
       const incRows = this.db
         .prepare('SELECT id, entity_id, canonical_target_key, reconciled_budget_key, has_protected_remediation, incident FROM incidents')
         .all() as Row[];
+      const activeIncidentIds = new Set<string>();
       const updInc = this.db.prepare(
         'UPDATE incidents SET entity_id = ?, canonical_target_key = ?, reconciled_budget_key = ?, incident = ? WHERE id = ?',
       );
       for (const row of incRows) {
         const incident = incidentSchema.parse(JSON.parse(String(row.incident)));
         if (isActiveIncidentStatus(incident.status)) {
+          activeIncidentIds.add(incident.id);
           skippedActiveIncidents += 1;
           continue;
         }
@@ -2865,6 +2925,34 @@ export class Store {
           incident.canonicalTargetKey !== undefined ? rekeyGlobalEntityId(incident.canonicalTargetKey) : undefined;
         const nextIncBudget =
           incident.reconciledBudgetKey !== undefined ? rekeyGlobalEntityId(incident.reconciledBudgetKey) : undefined;
+
+        let inspectedTarget = incident.inspectedTarget;
+        if (inspectedTarget) {
+          const nextInspected = {
+            ...inspectedTarget,
+            entityId: rekeyGlobalEntityId(inspectedTarget.entityId),
+            ...(inspectedTarget.sourceEntityId !== undefined
+              ? { sourceEntityId: rekeyGlobalEntityId(inspectedTarget.sourceEntityId) }
+              : {}),
+            ...(inspectedTarget.namespace !== undefined
+              ? { namespace: scrubText(inspectedTarget.namespace) }
+              : {}),
+            ...(inspectedTarget.resourceName !== undefined
+              ? { resourceName: scrubText(inspectedTarget.resourceName) }
+              : {}),
+            ...(inspectedTarget.pinnedNodeIdentityKeys !== undefined
+              ? { pinnedNodeIdentityKeys: inspectedTarget.pinnedNodeIdentityKeys.map((k) => remapSharedKey(k)) }
+              : {}),
+            ...(inspectedTarget.pinnedRawIds !== undefined
+              ? { pinnedRawIds: inspectedTarget.pinnedRawIds.map((rawId) => rekeyGlobalEntityId(rawId)) }
+              : {}),
+          };
+          if (JSON.stringify(nextInspected) !== JSON.stringify(inspectedTarget)) {
+            changed = true;
+            inspectedTarget = nextInspected;
+          }
+        }
+
         if (
           nextEntityId !== incident.entityId ||
           nextColEntityId !== rawColEntityId ||
@@ -2894,11 +2982,57 @@ export class Store {
           };
         });
         const plannedRemediations = incident.plannedRemediations.map((rem) => {
+          const title = scrubText(rem.title);
+          const target = scrubText(rem.target);
           const rationale = scrubText(rem.rationale);
           const result = scrubOptText(rem.result);
-          if (rationale === rem.rationale && result === rem.result) return rem;
+          const paramsRes = rem.params ? scrubAttributesRecord(rem.params) : { next: rem.params, changed: false };
+          let executionPlan = rem.executionPlan;
+          let planChanged = false;
+          if (executionPlan) {
+            const nextPlan = {
+              ...executionPlan,
+              clusterName: scrubText(executionPlan.clusterName),
+              ...(executionPlan.clusterKey !== undefined ? { clusterKey: scrubText(executionPlan.clusterKey) } : {}),
+              ...(executionPlan.namespace !== undefined ? { namespace: scrubText(executionPlan.namespace) } : {}),
+              resourceName: scrubText(executionPlan.resourceName),
+              ...(executionPlan.targetEntityId !== undefined
+                ? { targetEntityId: rekeyGlobalEntityId(executionPlan.targetEntityId) }
+                : {}),
+              ...(executionPlan.sourceEntityId !== undefined
+                ? { sourceEntityId: rekeyGlobalEntityId(executionPlan.sourceEntityId) }
+                : {}),
+              ...(executionPlan.targetReplicaSet !== undefined
+                ? { targetReplicaSet: scrubText(executionPlan.targetReplicaSet) }
+                : {}),
+              restoredImages: executionPlan.restoredImages.map((img) => scrubText(img)),
+              diffSummary: executionPlan.diffSummary.map((line) => scrubText(line)),
+            };
+            if (JSON.stringify(nextPlan) !== JSON.stringify(executionPlan)) {
+              planChanged = true;
+              executionPlan = nextPlan;
+            }
+          }
+          if (
+            title === rem.title &&
+            target === rem.target &&
+            rationale === rem.rationale &&
+            result === rem.result &&
+            !paramsRes.changed &&
+            !planChanged
+          ) {
+            return rem;
+          }
           changed = true;
-          return { ...rem, rationale, ...(result !== undefined ? { result } : {}) };
+          return {
+            ...rem,
+            title,
+            target,
+            rationale,
+            ...(result !== undefined ? { result } : {}),
+            ...(paramsRes.next !== undefined ? { params: paramsRes.next } : {}),
+            ...(executionPlan !== undefined ? { executionPlan } : {}),
+          };
         });
         let rca = incident.rca;
         if (rca) {
@@ -2920,6 +3054,21 @@ export class Store {
                   : {}),
               }
             : undefined;
+          const nextImpact = {
+            ...rca.impact,
+            entityId: rekeyGlobalEntityId(rca.impact.entityId),
+            entityName: scrubText(rca.impact.entityName),
+            downstreamDown: rca.impact.downstreamDown.map((s) => scrubText(s)),
+            downstreamAtRisk: rca.impact.downstreamAtRisk.map((s) => scrubText(s)),
+            ...(rca.impact.observedDown !== undefined
+              ? { observedDown: rca.impact.observedDown.map((s) => scrubText(s)) }
+              : {}),
+          };
+          const nextHypotheses = rca.hypotheses?.map((h) => ({
+            ...h,
+            summary: scrubText(h.summary),
+            supportingEvidence: h.supportingEvidence.map((e) => scrubText(e)),
+          }));
           const nextRca = {
             ...rca,
             summary,
@@ -2927,6 +3076,8 @@ export class Store {
             evidence,
             restorationActions,
             preventiveActions,
+            impact: nextImpact,
+            ...(nextHypotheses !== undefined ? { hypotheses: nextHypotheses } : {}),
             changeCorrelation: {
               ...rca.changeCorrelation,
               summary: corrSummary,
@@ -2945,6 +3096,7 @@ export class Store {
             correlatedEntityIds: nextCorrelated,
             ...(nextIncCanonical !== undefined ? { canonicalTargetKey: nextIncCanonical } : {}),
             ...(nextIncBudget !== undefined ? { reconciledBudgetKey: nextIncBudget } : {}),
+            ...(inspectedTarget !== undefined ? { inspectedTarget } : {}),
             entityName,
             ...(group !== undefined ? { group } : {}),
             triggerReason,
@@ -3062,12 +3214,15 @@ export class Store {
       }
 
       const ledgerRows = this.db
-        .prepare('SELECT seq, entity_id, canonical_target_key FROM remediation_ledger')
+        .prepare('SELECT seq, incident_id, entity_id, canonical_target_key FROM remediation_ledger')
         .all() as Row[];
       const updLedger = this.db.prepare(
         'UPDATE remediation_ledger SET entity_id = ?, canonical_target_key = ? WHERE seq = ?',
       );
       for (const row of ledgerRows) {
+        if (activeIncidentIds.has(String(row.incident_id))) {
+          continue;
+        }
         const rawEntityId = String(row.entity_id);
         const rawCanonical = String(row.canonical_target_key);
         const nextEntityId = rekeyGlobalEntityId(rawEntityId);

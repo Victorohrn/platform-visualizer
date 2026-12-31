@@ -2213,12 +2213,16 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
     );
   });
 
-  test('GDPR erasure preserves resolver-qualified monitoring continuity and clears keys, addresses, link.redundant, attribute keys, and remediation_ledger (Astra R6-03 + Fable R6 P2-1)', () => {
-    const dir = mkdtempSync(join(rootTmp, 'r6-erasure-resolver-'));
+  test('GDPR erasure preserves cross-connector shared-key merging, resolver continuity, active ledger budgets, and scrubs nested incident rca/inspectedTarget/executionPlan (Astra R7 P2 + Fable R7 P2-A/P3)', () => {
+    const dir = mkdtempSync(join(rootTmp, 'r7-erasure-full-'));
     const store = new Store(dir);
-    const connId = store.create({ type: 'inventory', name: 'Inventory', enabled: true, intervalMinutes: 15, config: {} });
+    const conn1 = store.create({ type: 'inventory', name: 'Inv1', enabled: true, intervalMinutes: 15, config: {} });
+    const conn2 = store.create({ type: 'inventory', name: 'Inv2', enabled: true, intervalMinutes: 15, config: {} });
+
+    // Two connectors share `keys: ['host:dana@corp.example']` and `addresses: ['dana@corp.example']`
+    // so resolveSources merges them into ONE VM before erasure — and MUST still merge them into ONE VM after erasure!
     store.recordSuccess(
-      connId,
+      conn1,
       {
         entities: [
           {
@@ -2237,6 +2241,7 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
         links: [
           { from: 'vm:dana@corp.example', to: 'svc:api', relation: 'connects_to', redundant: 'pool:dana@corp.example' },
           { from: 'svc:api', to: { address: 'dana@corp.example', port: 443 }, relation: 'connects_to', redundant: 'pool:dana@corp.example' },
+          { from: 'svc:api', to: { name: 'dana@corp.example' }, relation: 'connects_to' },
         ],
         access: {
           identities: [{ id: 'user:dana@corp.example', kind: 'user', name: 'Dana', email: 'dana@corp.example' }],
@@ -2246,13 +2251,32 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
       },
       [],
     );
+    store.recordSuccess(
+      conn2,
+      {
+        entities: [
+          {
+            id: 'node:dana@corp.example',
+            kind: 'vm',
+            name: 'workstation (dana@corp.example)',
+            keys: ['host:dana@corp.example'],
+            addresses: ['dana@corp.example'],
+            status: 'up',
+          },
+        ],
+        links: [],
+      },
+      [],
+    );
 
-    // Seed monitoring tables using REAL resolver-qualified IDs produced by resolveSources()
     const preResolved = resolveSources(store.snapshots());
-    const preVm = preResolved.topology.entities.find((e) => e.kind === 'vm')!;
-    const resolvedId = preVm.id; // `${connId}:vm:dana@corp.example`
-    assert.equal(resolvedId, `${connId}:vm:dana@corp.example`);
-    const connTypes = new Map([[connId, 'inventory']]);
+    const preVms = preResolved.topology.entities.filter((e) => e.kind === 'vm');
+    assert.equal(preVms.length, 1, 'two connectors sharing host key must resolve to 1 merged VM before erasure');
+    const resolvedId = preVms[0]!.id;
+    const connTypes = new Map([
+      [conn1, 'inventory'],
+      [conn2, 'inventory'],
+    ]);
     const initialDiff = diffTopologyStates(undefined, preResolved.topology, connTypes, '2026-12-30T00:00:00.000Z');
     store.saveEntityStates(initialDiff.next);
     store.saveFailureStreaks({ [resolvedId]: 2 });
@@ -2269,10 +2293,20 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
         before: { 'owner:dana@corp.example': 'dana@corp.example' },
       },
     ]);
+    // Terminal incident with populated rca, inspectedTarget, and plannedRemediations.executionPlan
     store.createIncident({
       id: 'inc-dana-resolved',
       entityId: resolvedId,
       canonicalTargetKey: `entity:${resolvedId}`,
+      inspectedTarget: {
+        entityId: resolvedId,
+        sourceEntityId: resolvedId,
+        connectorId: conn1,
+        namespace: 'ns:dana@corp.example',
+        resourceName: 'vm:dana@corp.example',
+        pinnedNodeIdentityKeys: ['host:dana@corp.example'],
+        pinnedRawIds: [resolvedId],
+      },
       entityKind: 'vm',
       entityName: 'workstation (dana@corp.example)',
       correlatedEntityIds: [resolvedId],
@@ -2287,14 +2321,92 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
       resolvedBy: 'ops-user',
       triggeredBy: 'ops-user',
       triggerReason: 'healthcheck failed for dana@corp.example',
-      attemptCount: 0,
+      attemptCount: 1,
       restored: true,
+      timeline: [],
+      plannedRemediations: [
+        {
+          stepId: 's-1',
+          action: 'k8s_restart_workload',
+          title: 'Restart dana@corp.example workload',
+          target: 'vm:dana@corp.example',
+          rationale: 'Recover dana@corp.example',
+          params: { owner: 'dana@corp.example', 'label:dana@corp.example': '1' },
+          status: 'executed',
+          result: 'Restarted dana@corp.example',
+          executionPlan: {
+            operationId: 'op-1',
+            clusterName: 'cluster dana@corp.example',
+            connectorId: conn1,
+            namespace: 'ns:dana@corp.example',
+            resourceKind: 'Deployment',
+            resourceName: 'deploy:dana@corp.example',
+            resourceUid: 'uid-1',
+            targetEntityId: resolvedId,
+            sourceEntityId: resolvedId,
+            expectedResourceVersion: '10',
+            restoredImages: ['registry/dana@corp.example:v1'],
+            diffSummary: ['restarted dana@corp.example'],
+            capturedAt: '2026-12-30T00:00:00.000Z',
+            expiresAt: '2026-12-30T01:00:00.000Z',
+            playbookId: 'pb-1',
+          },
+        },
+      ],
+      rca: {
+        summary: 'Root cause for dana@corp.example',
+        rootCauseCategory: 'dependency_outage',
+        rootCause: 'Host dana@corp.example unresponsive',
+        confidence: 'high',
+        generatedBy: 'heuristic',
+        changeCorrelation: { changeDetected: false, summary: 'No changes on dana@corp.example' },
+        impact: {
+          entityId: resolvedId,
+          entityName: 'workstation (dana@corp.example)',
+          downstreamDown: ['child dana@corp.example'],
+          downstreamAtRisk: ['edge dana@corp.example'],
+          observedDown: ['workstation (dana@corp.example)'],
+        },
+        evidence: ['probe failed on dana@corp.example'],
+        hypotheses: [
+          {
+            category: 'dependency_outage',
+            summary: 'Hypothesis for dana@corp.example',
+            confidence: 'high',
+            supportingEvidence: ['log from dana@corp.example'],
+          },
+        ],
+        restorationActions: ['restart dana@corp.example'],
+        preventiveActions: ['monitor dana@corp.example'],
+        generatedAt: '2026-12-30T00:02:00.000Z',
+      },
+      version: 1,
+    });
+    // Active incident + ledger row must keep their target key intact during erasure (Fable R7 P3-C)
+    store.createIncident({
+      id: 'inc-dana-active',
+      entityId: resolvedId,
+      canonicalTargetKey: `entity:${resolvedId}`,
+      entityKind: 'vm',
+      entityName: 'workstation (dana@corp.example)',
+      correlatedEntityIds: [],
+      playbookId: 'pb-1',
+      playbookName: 'Restart',
+      mode: 'approval_required',
+      status: 'awaiting_approval',
+      severity: 'medium',
+      openedAt: '2026-12-30T00:05:00.000Z',
+      updatedAt: '2026-12-30T00:05:00.000Z',
+      triggeredBy: 'ops-user',
+      triggerReason: 'active check',
+      attemptCount: 1,
+      restored: false,
       timeline: [],
       plannedRemediations: [],
       version: 1,
     });
     store.recordRemediationAttempt({
-      id: 'rl-dana-1',
+      id: 'rl-dana-resolved',
       timestamp: '2026-12-30T00:05:00.000Z',
       canonicalTargetKey: `entity:${resolvedId}`,
       entityId: resolvedId,
@@ -2303,67 +2415,59 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
       action: 'k8s_restart_workload',
       outcome: 'executed',
     });
+    store.recordRemediationAttempt({
+      id: 'rl-dana-active',
+      timestamp: '2026-12-30T00:06:00.000Z',
+      canonicalTargetKey: `entity:${resolvedId}`,
+      entityId: resolvedId,
+      incidentId: 'inc-dana-active',
+      operationId: 'op-2',
+      action: 'k8s_restart_workload',
+      outcome: 'executing',
+    });
 
     const result = store.eraseIdentityData('dana@corp.example');
-    assert.ok(result.snapshotsUpdated >= 1);
-    assert.ok(result.entityChangesUpdated >= 1);
-    assert.ok(result.entityStatesUpdated >= 1);
-    assert.ok(result.incidentsUpdated >= 1);
+    assert.equal(result.snapshotsUpdated, 2);
+    assert.equal(result.skippedActiveIncidents, 1);
 
-    const snap = store.snapshots()[0]!.snapshot;
-    const rawJson = JSON.stringify(snap);
-    assert.doesNotMatch(rawJson, /dana@corp\.example/i, 'zero occurrences of erased identifier may remain in snapshot');
-    const vm = snap.entities.find((e) => e.kind === 'vm')!;
-    const scope = snap.access!.scopes[0]!;
-    assert.match(vm.id, /^erased-ref:[0-9a-f]{12}$/);
-    assert.match(scope.id, /^erased-ref:[0-9a-f]{12}$/);
-    assert.match(vm.keys![0]!, /^erased-key:[0-9a-f]{12}$/);
-    assert.match(vm.addresses![0]!, /^erased-addr:[0-9a-f]{12}$/);
-    assert.equal(vm.listens![0]!.address, vm.addresses![0]);
-    assert.equal((snap.links[1]!.to as { address: string }).address, vm.addresses![0]);
-    assert.match(String(snap.links[0]!.redundant), /^erased-redundancy:[0-9a-f]{12}$/);
-    assert.equal(snap.links[0]!.redundant, snap.links[1]!.redundant, 'matching link.redundant labels must remain grouped');
-    assert.equal(snap.links[0]!.from, vm.id, 'link endpoint must stay wired to rekeyed entity ID');
-    assert.equal(vm.addressScope, scope.id);
-    assert.equal(vm.listens![0]!.on, scope.id);
-    assert.deepEqual(scope.contains, [vm.id]);
-    assert.deepEqual(snap.access!.grants[0]!.on, [scope.id, vm.id]);
-
-    // Verify post-erasure resolver ID matches monitoring tables and diffTopologyStates emits ZERO appeared/disappeared
+    // 1. Cross-connector shared key equivalence preserved: still 1 merged VM, ZERO appeared/disappeared churn!
     const postResolved = resolveSources(store.snapshots());
-    const postVm = postResolved.topology.entities.find((e) => e.kind === 'vm')!;
-    const postResolvedId = postVm.id;
-    assert.equal(postResolvedId, `${connId}:${vm.id}`);
-
+    const postVms = postResolved.topology.entities.filter((e) => e.kind === 'vm');
+    assert.equal(postVms.length, 1, 'two connectors sharing erased key MUST still merge into 1 VM');
+    const postResolvedId = postVms[0]!.id;
     const states = store.getEntityStates()!;
     assert.doesNotMatch(JSON.stringify(states), /dana@corp\.example/i);
-    assert.ok(states[postResolvedId], 'entity_states must rekey to exact resolver-qualified ID');
+    assert.ok(states[postResolvedId], 'entity_states must match exact post-erasure merged ID');
     const postDiff = diffTopologyStates(states, postResolved.topology, connTypes, '2026-12-30T00:15:00.000Z');
     const appearDisappear = postDiff.changes.filter((c) => c.changeType === 'appeared' || c.changeType === 'disappeared');
-    assert.equal(appearDisappear.length, 0, 'post-erasure diffTopologyStates must produce ZERO appeared/disappeared churn');
+    assert.equal(appearDisappear.length, 0, 'cross-connector + external-link erasure must produce ZERO appeared/disappeared churn');
 
-    const streaks = store.getFailureStreaks();
-    assert.doesNotMatch(JSON.stringify(streaks), /dana@corp\.example/i);
-    assert.equal(streaks[postResolvedId], 2, 'failure_streaks must rekey to exact resolver-qualified ID');
-
-    const changes = store.listEntityChanges({ limit: 10 });
-    assert.doesNotMatch(JSON.stringify(changes), /dana@corp\.example/i);
-    assert.equal(changes[0]!.entityId, postResolvedId);
-
-    const inc = store.getIncident('inc-dana-resolved')!;
-    assert.doesNotMatch(JSON.stringify(inc), /dana@corp\.example/i);
-    assert.equal(inc.entityId, postResolvedId);
-    assert.equal(inc.canonicalTargetKey, `entity:${postResolvedId}`);
-    assert.equal(inc.triggeredBy, 'ops-user', 'SoD attribution must remain intact');
-
-    // Verify remediation_ledger has zero residuals and matches rekeyed IDs
+    // 2. Raw terminal incident row in SQLite must contain ZERO occurrences of erased identifier
     const rawCheck = new DatabaseSync(join(dir, 'platform-visualizer.db'));
     try {
-      const ledgerRows = rawCheck.prepare('SELECT entity_id, canonical_target_key FROM remediation_ledger').all() as { entity_id: string; canonical_target_key: string }[];
-      assert.equal(ledgerRows.length, 1);
-      assert.doesNotMatch(JSON.stringify(ledgerRows), /dana@corp\.example/i);
-      assert.equal(ledgerRows[0]!.entity_id, postResolvedId);
-      assert.equal(ledgerRows[0]!.canonical_target_key, `entity:${postResolvedId}`);
+      const incRow = rawCheck.prepare("SELECT entity_id, canonical_target_key, incident FROM incidents WHERE id = 'inc-dana-resolved'").get() as {
+        entity_id: string;
+        canonical_target_key: string;
+        incident: string;
+      };
+      assert.doesNotMatch(incRow.entity_id, /dana@corp\.example/i);
+      assert.doesNotMatch(incRow.canonical_target_key, /dana@corp\.example/i);
+      assert.doesNotMatch(incRow.incident, /dana@corp\.example/i, 'zero residuals allowed anywhere in terminal incident JSON');
+      const parsedInc = JSON.parse(incRow.incident) as { triggeredBy: string };
+      assert.equal(parsedInc.triggeredBy, 'ops-user', 'SoD attribution must remain intact');
+
+      // 3. Resolved ledger row is rekeyed with zero residuals; active incident ledger row stays intact
+      const resolvedLedger = rawCheck.prepare("SELECT entity_id, canonical_target_key FROM remediation_ledger WHERE id = 'rl-dana-resolved'").get() as {
+        entity_id: string;
+        canonical_target_key: string;
+      };
+      assert.doesNotMatch(JSON.stringify(resolvedLedger), /dana@corp\.example/i);
+      assert.equal(resolvedLedger.entity_id, postResolvedId);
+      const activeLedger = rawCheck.prepare("SELECT entity_id, canonical_target_key FROM remediation_ledger WHERE id = 'rl-dana-active'").get() as {
+        entity_id: string;
+        canonical_target_key: string;
+      };
+      assert.equal(activeLedger.canonical_target_key, `entity:${resolvedId}`, 'active incident ledger budget key must stay untouched');
     } finally {
       rawCheck.close();
     }

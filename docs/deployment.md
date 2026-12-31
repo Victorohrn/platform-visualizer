@@ -107,10 +107,18 @@ The base manifests in `deploy/k8s/base/` deploy into the `platform-visualizer` n
    DIGEST="sha256:<verified-multiarch-index-digest>"
    AMD64_DIGEST="sha256:<verified-linux-amd64-digest>"
    ARM64_DIGEST="sha256:<verified-linux-arm64-digest>"
+   # Cosign v2.x (v2.4+): verifies the keyless OCI .sig image signature directly.
+   # With Cosign v3.x, pass --new-bundle-format=false so Cosign verifies the OCI .sig signature
+   # produced by sigstore/cosign-installer@v3.8.1 (SLSA/SBOM bundles are verified below via gh).
    cosign verify \
      --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
      --certificate-identity-regexp="^https://github\.com/Victorohrn/platform-visualizer/\.github/workflows/release\.yml@refs/tags/v" \
      "ghcr.io/victorohrn/platform-visualizer@${DIGEST}"
+   # Cosign v3.x equivalent:
+   # cosign verify --new-bundle-format=false \
+   #   --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
+   #   --certificate-identity-regexp="^https://github\.com/Victorohrn/platform-visualizer/\.github/workflows/release\.yml@refs/tags/v" \
+   #   "ghcr.io/victorohrn/platform-visualizer@${DIGEST}"
    gh attestation verify "oci://ghcr.io/victorohrn/platform-visualizer@${DIGEST}" \
      --repo Victorohrn/platform-visualizer \
      --signer-workflow Victorohrn/platform-visualizer/.github/workflows/release.yml
