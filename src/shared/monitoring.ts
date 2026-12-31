@@ -681,6 +681,7 @@ export const inspectedTargetSchema = z.object({
   resourceName: z.string().min(1).optional(),
   resourceUid: z.string().min(1).optional(),
   pinnedNodeIdentityKeys: z.array(z.string().min(1)).optional(),
+  nodeIdentityUnverifiedAtOpen: z.boolean().optional(),
   pinnedRawIds: z.array(z.string().min(1)).optional(),
 });
 export type InspectedTarget = z.infer<typeof inspectedTargetSchema>;

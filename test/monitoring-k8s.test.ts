@@ -3752,7 +3752,7 @@ test('Round 6 / Astra P1-3 & Fable minor: pre-PATCH conflict, HPA refusal, and p
   const snapshot: Snapshot = {
     entities: [
       { id: 'workload:dep-uid-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
-      { id: 'node:worker-1', kind: 'server', name: 'worker-1', status: 'down' },
+      { id: 'node:worker-1', kind: 'server', name: 'worker-1', status: 'down', keys: ['k8s-node-uid:node-uid-w1'] },
     ],
     links: [],
   };
@@ -4062,7 +4062,7 @@ test('Round 7 / Astra P1-5: lowering maxCordonedNodePercent during cordonNode /a
   writeFileSync(kubeconfigPath, makeKubeconfig(url));
 
   const snapshot: Snapshot = {
-    entities: [{ id: 'node:worker-1', kind: 'server', name: 'worker-1', status: 'down' }],
+    entities: [{ id: 'node:worker-1', kind: 'server', name: 'worker-1', status: 'down', keys: ['k8s-node-uid:node-uid-w1'] }],
     links: [],
   };
 

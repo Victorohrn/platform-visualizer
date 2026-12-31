@@ -341,6 +341,9 @@ export class MonitorEngine {
   private readonly cancelledIncidents = new Set<string>();
   private readonly waiters: (() => void)[] = [];
   private activeGlobalRuns = 0;
+  private activeRecoveryVerifications = 0;
+  private recoveryVerifyWaiters: (() => void)[] = [];
+  private readonly activeRecoveryIncidentIds = new Set<string>();
   private abort = new AbortController();
   private stopped = false;
   private recoveryCacheKey: string | undefined;
@@ -399,6 +402,9 @@ export class MonitorEngine {
     // Wake any semaphore waiters so they see aborted/stopped state promptly.
     while (this.waiters.length > 0) {
       this.waiters.shift()?.();
+    }
+    while (this.recoveryVerifyWaiters.length > 0) {
+      this.recoveryVerifyWaiters.shift()?.();
     }
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([
@@ -1419,6 +1425,41 @@ export class MonitorEngine {
 
             if (incident.inspectedTarget) {
               const resolvedMembersByEntity = getResolutionCache().entityMembers;
+              if (incident.inspectedTarget.clusterUidUnverifiedAtOpen) {
+                const hasNonSkippedRemediation = incident.plannedRemediations.some(
+                  (r) => r.status !== 'skipped',
+                );
+                if (hasNonSkippedRemediation) {
+                  continue;
+                }
+                const pinnedSnapEntry = incident.inspectedTarget.connectorId
+                  ? snapshotByConnectorId.get(incident.inspectedTarget.connectorId)
+                  : undefined;
+                const freshSnapClusterUid =
+                  pinnedSnapEntry && !pinnedSnapEntry.stale
+                    ? extractClusterUidFromSnapshot(pinnedSnapEntry.snapshot)
+                    : undefined;
+                if (
+                  !freshSnapClusterUid ||
+                  !pinnedRawTargetStillHealthy(
+                    entity,
+                    incident.inspectedTarget,
+                    connectors,
+                    this.store,
+                    {
+                      referenceMs,
+                      snapshots,
+                      snapshotByConnectorId,
+                      resolvedMembersByEntity,
+                      verifiedClusterUid: freshSnapClusterUid,
+                    },
+                  )
+                ) {
+                  continue;
+                }
+                remediatedVerifyQueue.push({ incident, targetKey, entityName: entity.name });
+                continue;
+              }
               if (
                 !pinnedRawTargetStillHealthy(
                   entity,
@@ -1764,17 +1805,35 @@ export class MonitorEngine {
 
     const verifiedResolved: Incident[] = [];
     if (remediatedVerifyQueue.length > 0) {
-      const results = await runWithConcurrencyLimit(
-        remediatedVerifyQueue,
-        RECOVERY_VERIFY_CONCURRENCY,
-        (item) =>
-          this.runSerialized(item.targetKey, () =>
-            this.verifyUnverifiedIncidentRecovery(item.incident.id, item.entityName),
-          ),
-      );
-      for (const resolvedInc of results) {
-        if (resolvedInc) {
-          verifiedResolved.push(resolvedInc);
+      const uniqueVerifyQueue: typeof remediatedVerifyQueue = [];
+      for (const item of remediatedVerifyQueue) {
+        if (this.activeRecoveryIncidentIds.has(item.incident.id)) continue;
+        this.activeRecoveryIncidentIds.add(item.incident.id);
+        uniqueVerifyQueue.push(item);
+      }
+      if (uniqueVerifyQueue.length > 0) {
+        try {
+          const results = await runWithConcurrencyLimit(
+            uniqueVerifyQueue,
+            RECOVERY_VERIFY_CONCURRENCY,
+            (item) =>
+              this.runSerialized(item.targetKey, () =>
+                this.withRecoveryVerifySlot(() =>
+                  this.verifyUnverifiedIncidentRecovery(item.incident.id, item.entityName),
+                ),
+              ).finally(() => {
+                this.activeRecoveryIncidentIds.delete(item.incident.id);
+              }),
+          );
+          for (const resolvedInc of results) {
+            if (resolvedInc) {
+              verifiedResolved.push(resolvedInc);
+            }
+          }
+        } finally {
+          for (const item of uniqueVerifyQueue) {
+            this.activeRecoveryIncidentIds.delete(item.incident.id);
+          }
         }
       }
     }
@@ -2285,11 +2344,235 @@ export class MonitorEngine {
     const hasPendingK8sApproval = pendingK8sApprovals.length > 0;
     const isInvestigatedK8s =
       fresh.status === 'investigated' && Boolean(fresh.inspectedTarget?.resourceKind);
-    if (fresh.status !== 'remediated_unverified' && !hasPendingK8sApproval && !isInvestigatedK8s) {
+    const hasNonSkippedRemediation = fresh.plannedRemediations.some(
+      (r) => r.status !== 'skipped',
+    );
+    const isInvestigatedUnverifiedRaw =
+      fresh.status === 'investigated' &&
+      Boolean(
+        fresh.inspectedTarget &&
+          !fresh.inspectedTarget.resourceKind &&
+          fresh.inspectedTarget.clusterUidUnverifiedAtOpen &&
+          !hasNonSkippedRemediation,
+      );
+    if (
+      fresh.status !== 'remediated_unverified' &&
+      !hasPendingK8sApproval &&
+      !isInvestigatedK8s &&
+      !isInvestigatedUnverifiedRaw
+    ) {
       return undefined;
     }
     const config = this.store.getMonitoringConfig();
     if (!config.autoResolveOnRecovery) return undefined;
+
+    if (isInvestigatedUnverifiedRaw) {
+      const pinned = fresh.inspectedTarget;
+      if (
+        !pinned ||
+        !pinned.connectorId ||
+        !pinned.connectorConfigHash ||
+        !pinned.pinnedRawIds ||
+        pinned.pinnedRawIds.length === 0
+      ) {
+        return undefined;
+      }
+      const connector = this.host
+        .connectors()
+        .find((c) => c.id === pinned.connectorId && c.type === 'kubernetes' && c.enabled);
+      if (!connector || computeConnectorConfigHash(connector) !== pinned.connectorConfigHash) {
+        return undefined;
+      }
+
+      const preVerifyVersion = fresh.version;
+      const expectedStatus = fresh.status;
+      const verifyTimeoutMs = Math.min(
+        RECOVERY_VERIFY_TIMEOUT_MS,
+        this.verifyOptions?.timeoutMs ?? RECOVERY_VERIFY_TIMEOUT_MS,
+      );
+      const verifySignal = AbortSignal.any([
+        this.abort.signal,
+        AbortSignal.timeout(Math.max(500, verifyTimeoutMs + 500)),
+      ]);
+
+      try {
+        const resolvedConfig = this.host.resolveConnectorConfig(connector);
+        const k8s = await this.k8sClientFactory(connector, resolvedConfig, verifySignal, 'read');
+        if (!k8s.getClusterIdentity) {
+          return undefined;
+        }
+        const preId = await k8s.getClusterIdentity(verifySignal, { forceFresh: true });
+        if (!preId?.clusterUid) {
+          return undefined;
+        }
+        const postId = await k8s.getClusterIdentity(verifySignal, { forceFresh: true });
+        if (!postId?.clusterUid || postId.clusterUid !== preId.clusterUid) {
+          return undefined;
+        }
+
+        if (this.stopped || this.abort.signal.aborted || this.cancelledIncidents.has(incidentId)) {
+          return undefined;
+        }
+        if (!this.store.getMonitoringConfig().autoResolveOnRecovery) {
+          return undefined;
+        }
+        const latestIncident = this.store.getIncident(incidentId);
+        if (
+          !latestIncident ||
+          latestIncident.cancelled ||
+          latestIncident.status !== expectedStatus ||
+          latestIncident.version !== preVerifyVersion ||
+          !canTransitionIncident(latestIncident.status, 'resolved') ||
+          !latestIncident.inspectedTarget ||
+          latestIncident.inspectedTarget.resourceKind ||
+          !latestIncident.inspectedTarget.clusterUidUnverifiedAtOpen ||
+          latestIncident.plannedRemediations.some((r) => r.status !== 'skipped')
+        ) {
+          return undefined;
+        }
+
+        const liveTopology = this.host.topology();
+        const liveConnectors = this.host.connectors();
+        const liveEntity = liveTopology.entities.find((e) => e.id === latestIncident.entityId);
+        if (!liveEntity || liveEntity.status !== 'up') {
+          return undefined;
+        }
+
+        const liveConnectorById = new Map(liveConnectors.map((c) => [c.id, c]));
+        let liveObsLatestMs = Number.NaN;
+        let failedSourceSync = false;
+        for (const sourceId of liveEntity.sources) {
+          const conn = liveConnectorById.get(sourceId);
+          if (conn?.lastSuccessAt) {
+            const parsedMs = Date.parse(conn.lastSuccessAt);
+            if (
+              Number.isFinite(parsedMs) &&
+              (!Number.isFinite(liveObsLatestMs) || parsedMs > liveObsLatestMs)
+            ) {
+              liveObsLatestMs = parsedMs;
+            }
+          }
+          if (conn?.lastError) {
+            if (!conn.lastAttemptAt) {
+              failedSourceSync = true;
+            } else {
+              const attemptMs = Date.parse(conn.lastAttemptAt);
+              const successMs = conn.lastSuccessAt ? Date.parse(conn.lastSuccessAt) : Number.NaN;
+              if (!Number.isFinite(successMs) || !Number.isFinite(attemptMs) || attemptMs >= successMs) {
+                failedSourceSync = true;
+              }
+            }
+          }
+        }
+        const updatedMs = Date.parse(latestIncident.updatedAt);
+        const evidenceMs = latestIncident.evidenceCapturedAt
+          ? Date.parse(latestIncident.evidenceCapturedAt)
+          : Number.NaN;
+        const referenceMs = Math.max(
+          Number.isFinite(updatedMs) ? updatedMs : 0,
+          Number.isFinite(evidenceMs) ? evidenceMs : 0,
+        );
+        if (
+          !Number.isFinite(liveObsLatestMs) ||
+          referenceMs <= 0 ||
+          liveObsLatestMs <= referenceMs ||
+          failedSourceSync
+        ) {
+          return undefined;
+        }
+
+        const postVerifyCache = this.getFreshResolutionCache(liveConnectors);
+        const expectedTargetKey =
+          latestIncident.canonicalTargetKey ?? `entity:${latestIncident.entityId}`;
+        if (
+          !entityMatchesCanonicalTargetKey(
+            liveEntity,
+            expectedTargetKey,
+            liveTopology,
+            liveConnectors,
+            this.store,
+            postVerifyCache,
+          )
+        ) {
+          return undefined;
+        }
+
+        const liveSnapshots = [...postVerifyCache.snapshotByConnectorId.values()];
+        if (
+          !pinnedRawTargetStillHealthy(
+            liveEntity,
+            latestIncident.inspectedTarget,
+            liveConnectors,
+            this.store,
+            {
+              referenceMs,
+              snapshots: liveSnapshots,
+              snapshotByConnectorId: postVerifyCache.snapshotByConnectorId,
+              resolvedMembersByEntity: postVerifyCache.entityMembers,
+              verifiedClusterUid: preId.clusterUid,
+            },
+          )
+        ) {
+          return undefined;
+        }
+
+        for (const connId of liveEntity.sources) {
+          const conn = liveConnectorById.get(connId);
+          if (!conn || conn.type !== 'kubernetes') continue;
+          if (!conn.enabled || Boolean(conn.lastError)) return undefined;
+          const connSuccessMs = conn.lastSuccessAt ? Date.parse(conn.lastSuccessAt) : Number.NaN;
+          if (!Number.isFinite(connSuccessMs) || connSuccessMs <= referenceMs) return undefined;
+          const snapEntry = postVerifyCache.snapshotByConnectorId.get(connId);
+          if (!snapEntry || snapEntry.stale) return undefined;
+          const members = postVerifyCache.entityMembers.get(liveEntity.id);
+          let rawRecordsUp = false;
+          if (members !== undefined) {
+            const connMembers = members.filter((m) => m.connectorId === connId);
+            if (connMembers.length > 0) {
+              rawRecordsUp = connMembers.every((m) => {
+                const raw = snapEntry.snapshot.entities.find((e) => e.id === m.foundId);
+                return Boolean(raw && raw.status === 'up');
+              });
+            }
+          } else if (liveEntity.id.startsWith(`${connId}:`)) {
+            const rawId = liveEntity.id.slice(connId.length + 1);
+            const raw = snapEntry.snapshot.entities.find((e) => e.id === rawId);
+            rawRecordsUp = Boolean(raw && raw.status === 'up');
+          }
+          if (!rawRecordsUp) return undefined;
+        }
+
+        const now = this.nowFn().toISOString();
+        latestIncident.inspectedTarget.clusterUid = preId.clusterUid;
+        delete latestIncident.inspectedTarget.clusterUidUnverifiedAtOpen;
+        latestIncident.status = 'resolved';
+        latestIncident.restored = true;
+        latestIncident.recoveredAt = now;
+        latestIncident.updatedAt = now;
+        latestIncident.resolvedAt = now;
+        latestIncident.timeline.push({
+          id: crypto.randomUUID(),
+          timestamp: now,
+          phase: 'verification',
+          status: 'ok',
+          title: 'Live cluster identity verified',
+          detail: `Verified live Kubernetes cluster identity (${preId.clusterUid}) for ${entityName} before auto-resolving.`,
+        });
+        const saved = this.store.saveIncident(latestIncident, latestIncident.version);
+        this.recordAudit(
+          SYSTEM_ACTOR,
+          'monitoring.incident.auto_resolve',
+          'incident',
+          saved.id,
+          'succeeded',
+          `Auto-resolved ${expectedStatus} incident ${saved.id} (${entityName}) after live Kubernetes cluster identity verification succeeded`,
+        );
+        this.host.onChange();
+        return saved;
+      } catch {
+        return undefined;
+      }
+    }
 
     interface VerificationTarget {
       connectorId: string;
@@ -2749,7 +3032,8 @@ export class MonitorEngine {
         if (
           latestIncident.inspectedTarget.resourceKind === 'Node' &&
           verifiedInvestigatedNodeUid &&
-          !latestIncident.inspectedTarget.resourceUid
+          !latestIncident.inspectedTarget.resourceUid &&
+          !latestIncident.inspectedTarget.nodeIdentityUnverifiedAtOpen
         ) {
           latestIncident.inspectedTarget.resourceUid = verifiedInvestigatedNodeUid;
         }
@@ -3016,6 +3300,27 @@ export class MonitorEngine {
     } finally {
       this.activeGlobalRuns -= 1;
       this.waiters.shift()?.();
+    }
+  }
+
+  private async withRecoveryVerifySlot<T>(fn: () => Promise<T>): Promise<T | undefined> {
+    while (
+      this.activeRecoveryVerifications >= RECOVERY_VERIFY_CONCURRENCY &&
+      !this.stopped &&
+      !this.abort.signal.aborted
+    ) {
+      await new Promise<void>((resolve) => this.recoveryVerifyWaiters.push(resolve));
+    }
+    if (this.stopped || this.abort.signal.aborted) {
+      return undefined;
+    }
+    this.activeRecoveryVerifications += 1;
+    try {
+      return await fn();
+    } finally {
+      this.activeRecoveryVerifications -= 1;
+      const next = this.recoveryVerifyWaiters.shift();
+      if (next) next();
     }
   }
 

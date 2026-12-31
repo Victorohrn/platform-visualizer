@@ -317,6 +317,9 @@ export function extractSnapshotClusterUid(
 const CLUSTER_UID_UNVERIFIED_MUTATION_BLOCK_MSG =
   'Connector snapshot lacked verified kube-system cluster UID when this incident opened; automated cluster mutations are blocked for this incident (recovery will auto-verify once a fresh snapshot reports the cluster UID, or an operator can manually resolve).';
 
+const NODE_IDENTITY_UNVERIFIED_MUTATION_BLOCK_MSG =
+  'Opening connector snapshot lacked Node UID and machine/system identity keys; refusing Node mutation without original node identity evidence.';
+
 function isNodeIdentityKey(key: string): boolean {
   if (key.startsWith('machine-id:')) return key.length > 'machine-id:'.length;
   if (key.startsWith('system-uuid:')) return key.length > 'system-uuid:'.length;
@@ -465,6 +468,7 @@ export function pinnedRawTargetStillHealthy(
       { connectorId: string; snapshot: Snapshot; stale?: boolean }
     >;
     resolvedMembersByEntity?: ReadonlyMap<string, readonly ResolvedEntityMember[]>;
+    verifiedClusterUid?: string;
   },
 ): boolean {
   if (
@@ -501,7 +505,10 @@ export function pinnedRawTargetStillHealthy(
     return false;
   }
   if (pinned.clusterUidUnverifiedAtOpen) {
-    if (!extractClusterUidFromSnapshot(pinnedSnapEntry.snapshot)) {
+    if (
+      !options?.verifiedClusterUid ||
+      extractClusterUidFromSnapshot(pinnedSnapEntry.snapshot) !== options.verifiedClusterUid
+    ) {
       return false;
     }
   }
@@ -2040,6 +2047,13 @@ function planRemediations(
   }
 
   if (state.k8sTarget.targetKind === 'node') {
+    if (incident.inspectedTarget?.nodeIdentityUnverifiedAtOpen) {
+      return {
+        planned: [],
+        decisionSummary: NODE_IDENTITY_UNVERIFIED_MUTATION_BLOCK_MSG,
+      };
+    }
+
     const node = state.nodeInspection;
     if (!node) {
       return {
@@ -3635,6 +3649,17 @@ async function revalidateExecutionPlan(
 
   // Re-inspect live Kubernetes object to verify UID, generation, revision, replicas, and rollback target RS hash.
   if (plan.resourceKind === 'Node') {
+    if (incident.inspectedTarget?.nodeIdentityUnverifiedAtOpen) {
+      failStaleOrExpiredIncident(
+        incident,
+        remediation,
+        'stale',
+        'Node identity unverified at incident open',
+        NODE_IDENTITY_UNVERIFIED_MUTATION_BLOCK_MSG,
+        NODE_IDENTITY_UNVERIFIED_MUTATION_BLOCK_MSG,
+        deps,
+      );
+    }
     if (
       incident.inspectedTarget?.resourceName &&
       plan.resourceName !== incident.inspectedTarget.resourceName
@@ -4135,6 +4160,9 @@ function assertDispatchAuthorized(
   }
 
   if (plan.resourceKind === 'Node') {
+    if (incident.inspectedTarget?.nodeIdentityUnverifiedAtOpen) {
+      throw new MonitoringConflictError(NODE_IDENTITY_UNVERIFIED_MUTATION_BLOCK_MSG);
+    }
     if (
       incident.inspectedTarget?.resourceName &&
       plan.resourceName !== incident.inspectedTarget.resourceName
@@ -4398,43 +4426,51 @@ function getExecutedPlanContradiction(
         return `Connector "${planConnector.name}" failed sync after verification (${planConnector.lastError}).`;
       }
     }
+    const planSnapshot = planConnector ? store.snapshot(planConnector.id) : undefined;
     const planSuccessMs = planConnector?.lastSuccessAt ? Date.parse(planConnector.lastSuccessAt) : Number.NaN;
-    if (planConnector && Number.isFinite(planSuccessMs) && planSuccessMs > planBaselineMs) {
-      const planSnapshot = store.snapshot(planConnector.id);
-      if (planSnapshot) {
-        const expectedClusterUid = executedPlan.clusterUid ?? incident.inspectedTarget?.clusterUid;
-        if (!snapshotClusterUidMatches(planSnapshot, expectedClusterUid)) {
-          return `Connector "${planConnector.name}" snapshot cluster identity drifted from executed cluster UID (${expectedClusterUid ?? 'missing'}).`;
+    const hasNewerPlanSync = Boolean(
+      planConnector && Number.isFinite(planSuccessMs) && planSuccessMs > planBaselineMs,
+    );
+    if (planConnector && planSnapshot) {
+      const expectedClusterUid = executedPlan.clusterUid ?? incident.inspectedTarget?.clusterUid;
+      if (!snapshotClusterUidMatches(planSnapshot, expectedClusterUid)) {
+        return `Connector "${planConnector.name}" snapshot cluster identity drifted from executed cluster UID (${expectedClusterUid ?? 'missing'}).`;
+      }
+      if (executedPlan.resourceKind === 'Node') {
+        const rawNode = planSnapshot.entities.find((e) => e.id === `node:${executedPlan.resourceName}`);
+        if (!rawNode) {
+          return `Connector "${planConnector.name}" snapshot no longer reports Node ${executedPlan.resourceName} as up.`;
         }
-        if (executedPlan.resourceKind === 'Node') {
-          const rawNode = planSnapshot.entities.find((e) => e.id === `node:${executedPlan.resourceName}`);
-          if (!rawNode || rawNode.status !== 'up') {
-            return `Connector "${planConnector.name}" snapshot no longer reports Node ${executedPlan.resourceName} as up.`;
-          }
-          if (
-            !snapshotNodeIdentityMatches(
-              store,
-              planConnector.id,
-              executedPlan.resourceName,
-              executedPlan.resourceUid,
-              incident.inspectedTarget?.pinnedNodeIdentityKeys,
-              {
-                snapshotByConnectorId: new Map([
-                  [planConnector.id, { connectorId: planConnector.id, snapshot: planSnapshot }],
-                ]),
-                entityMembers: new Map(),
-              },
-            )
-          ) {
-            return `Connector "${planConnector.name}" snapshot UID/identity for Node ${executedPlan.resourceName} no longer matches executed node (${executedPlan.resourceUid}).`;
-          }
-        } else {
-          const rawWorkload = planSnapshot.entities.find(
-            (e) => e.id === `workload:${executedPlan.resourceUid}`,
-          );
-          if (!rawWorkload || rawWorkload.status !== 'up') {
-            return `Connector "${planConnector.name}" snapshot no longer reports ${executedPlan.resourceKind} ${executedPlan.namespace ? `${executedPlan.namespace}/` : ''}${executedPlan.resourceName} (${executedPlan.resourceUid}) as up.`;
-          }
+        const singleSnapCache: SnapshotResolutionCache = {
+          snapshotByConnectorId: new Map([
+            [planConnector.id, { connectorId: planConnector.id, snapshot: planSnapshot }],
+          ]),
+          entityMembers: new Map(),
+        };
+        if (
+          !snapshotNodeIdentityMatches(
+            store,
+            planConnector.id,
+            executedPlan.resourceName,
+            executedPlan.resourceUid,
+            incident.inspectedTarget?.pinnedNodeIdentityKeys,
+            singleSnapCache,
+          )
+        ) {
+          return `Connector "${planConnector.name}" snapshot UID/identity for Node ${executedPlan.resourceName} no longer matches executed node (${executedPlan.resourceUid}).`;
+        }
+        if (hasNewerPlanSync && rawNode.status !== 'up') {
+          return `Connector "${planConnector.name}" snapshot no longer reports Node ${executedPlan.resourceName} as up.`;
+        }
+      } else if (executedPlan.resourceUid) {
+        const rawWorkload = planSnapshot.entities.find(
+          (e) => e.id === `workload:${executedPlan.resourceUid}`,
+        );
+        if (!rawWorkload) {
+          return `Connector "${planConnector.name}" snapshot no longer contains ${executedPlan.resourceKind} ${executedPlan.namespace ? `${executedPlan.namespace}/` : ''}${executedPlan.resourceName} (${executedPlan.resourceUid}).`;
+        }
+        if (hasNewerPlanSync && rawWorkload.status !== 'up') {
+          return `Connector "${planConnector.name}" snapshot no longer reports ${executedPlan.resourceKind} ${executedPlan.namespace ? `${executedPlan.namespace}/` : ''}${executedPlan.resourceName} (${executedPlan.resourceUid}) as up.`;
         }
       }
     }
@@ -4659,6 +4695,8 @@ export function captureInitialInspectedTarget(
       k8sTarget.nodeName,
       cache,
     );
+    const nodeIdentityUnverifiedAtOpen =
+      Boolean(snap) && !snapshotNodeUid && pinnedNodeIdentityKeys.length === 0;
     return {
       entityId: k8sTarget.entity.id,
       connectorId: connectorObj.id,
@@ -4669,6 +4707,7 @@ export function captureInitialInspectedTarget(
       resourceName: k8sTarget.nodeName,
       ...(snapshotNodeUid ? { resourceUid: snapshotNodeUid } : {}),
       ...(pinnedNodeIdentityKeys.length > 0 ? { pinnedNodeIdentityKeys } : {}),
+      ...(nodeIdentityUnverifiedAtOpen ? { nodeIdentityUnverifiedAtOpen: true } : {}),
     };
   }
 
@@ -4735,6 +4774,7 @@ function buildInspectedTarget(
   const unverifiedClusterAtOpen = Boolean(preserved?.clusterUidUnverifiedAtOpen);
 
   if (target.targetKind === 'node') {
+    const unverifiedNodeIdentityAtOpen = Boolean(preserved?.nodeIdentityUnverifiedAtOpen);
     const inspectedNodeClusterMatches =
       !unverifiedClusterAtOpen &&
       (!preserved?.clusterUid ||
@@ -4745,7 +4785,9 @@ function buildInspectedTarget(
       preserved?.pinnedNodeIdentityKeys,
     );
     const candidateNodeUid =
-      inspectedNodeClusterMatches && inspectedNodeLiveIdentityMatches
+      !unverifiedNodeIdentityAtOpen &&
+      inspectedNodeClusterMatches &&
+      inspectedNodeLiveIdentityMatches
         ? state.nodeInspection?.uid
         : undefined;
     const inspectedNodeUid =
@@ -4783,6 +4825,7 @@ function buildInspectedTarget(
       ...(pinnedNodeIdentityKeys && pinnedNodeIdentityKeys.length > 0
         ? { pinnedNodeIdentityKeys }
         : {}),
+      ...(unverifiedNodeIdentityAtOpen ? { nodeIdentityUnverifiedAtOpen: true } : {}),
     };
   }
 
@@ -6277,7 +6320,9 @@ export async function runPlaybookAgent(
     incident.inspectedTarget.connectorId &&
     !incident.inspectedTarget.clusterUidUnverifiedAtOpen &&
     (!incident.inspectedTarget.clusterUid ||
-      (incident.inspectedTarget.resourceKind === 'Node' && !incident.inspectedTarget.resourceUid))
+      (incident.inspectedTarget.resourceKind === 'Node' &&
+        !incident.inspectedTarget.resourceUid &&
+        !incident.inspectedTarget.nodeIdentityUnverifiedAtOpen))
   ) {
     const pinnedConn = deps
       .connectors()
@@ -6310,6 +6355,7 @@ export async function runPlaybookAgent(
             clusterIdentityMatches &&
             incident.inspectedTarget.resourceKind === 'Node' &&
             !incident.inspectedTarget.resourceUid &&
+            !incident.inspectedTarget.nodeIdentityUnverifiedAtOpen &&
             !diagnosticSteps.some((s) => s.action === 'k8s_inspect_node') &&
             incident.inspectedTarget.resourceName
           ) {
@@ -6422,6 +6468,9 @@ export async function runPlaybookAgent(
         ...(incident.inspectedTarget?.pinnedNodeIdentityKeys &&
         incident.inspectedTarget.pinnedNodeIdentityKeys.length > 0
           ? { pinnedNodeIdentityKeys: incident.inspectedTarget.pinnedNodeIdentityKeys }
+          : {}),
+        ...(incident.inspectedTarget?.nodeIdentityUnverifiedAtOpen
+          ? { nodeIdentityUnverifiedAtOpen: true }
           : {}),
       };
     }
@@ -6688,6 +6737,9 @@ export async function resumePlaybookAgent(
             ...(incident.inspectedTarget?.pinnedNodeIdentityKeys &&
             incident.inspectedTarget.pinnedNodeIdentityKeys.length > 0
               ? { pinnedNodeIdentityKeys: incident.inspectedTarget.pinnedNodeIdentityKeys }
+              : {}),
+            ...(incident.inspectedTarget?.nodeIdentityUnverifiedAtOpen
+              ? { nodeIdentityUnverifiedAtOpen: true }
               : {}),
           };
         }
