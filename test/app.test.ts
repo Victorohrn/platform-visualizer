@@ -278,6 +278,56 @@ describe('access', () => {
     assert.equal(pushed.status, 200);
   });
 
+  test('proxy mode with AUTH_PROXY_SHARED_SECRET allows bearer-only PUT /api/push/:id without proxy headers while rejecting invalid bearer tokens and unauthenticated topology calls', async () => {
+    const { id } = await add({ token: 'a-long-enough-token' }, 'push');
+    app = createApp(platform, {
+      auth: {
+        mode: 'proxy',
+        userHeader: 'x-auth-request-user',
+        sharedSecret: 'proxy-shared-secret-value',
+        sharedSecretHeader: 'x-auth-proxy-secret',
+      },
+    });
+
+    const validPushOmittedHeaders = await call(
+      `/api/push/${id}`,
+      'PUT',
+      { entities: [{ id: 'svc-1', kind: 'app', name: 'Service 1' }] },
+      { host: 'viz.example', authorization: 'Bearer a-long-enough-token' },
+    );
+    assert.equal(validPushOmittedHeaders.status, 200);
+    assert.deepEqual(await validPushOmittedHeaders.json(), { entities: 1, links: 0 });
+
+    const validPushStrippedHeaders = await call(
+      `/api/push/${id}`,
+      'PUT',
+      { entities: [{ id: 'svc-2', kind: 'app', name: 'Service 2' }] },
+      {
+        host: 'viz.example',
+        authorization: 'Bearer a-long-enough-token',
+        'x-auth-request-user': '',
+        'x-auth-request-groups': '',
+        'x-auth-proxy-secret': '',
+      },
+    );
+    assert.equal(validPushStrippedHeaders.status, 200);
+
+    const invalidBearerPush = await call(
+      `/api/push/${id}`,
+      'PUT',
+      { entities: [] },
+      { host: 'viz.example', authorization: 'Bearer wrong-token' },
+    );
+    assert.equal(invalidBearerPush.status, 401);
+
+    const topologyWithoutProxySecret = await call('/api/topology', 'GET', undefined, {
+      host: 'viz.example',
+      'x-auth-request-user': 'alice',
+      'x-auth-request-groups': 'pv-admins',
+    });
+    assert.equal(topologyWithoutProxySecret.status, 401);
+  });
+
   test('proxy mode with AUTH_PROXY_ROLE_MAP enforces mapped roles and denies unmapped admin group', async () => {
     const prevRoleHeader = process.env.AUTH_PROXY_ROLE_HEADER;
     const prevRoleMap = process.env.AUTH_PROXY_ROLE_MAP;

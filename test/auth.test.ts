@@ -507,17 +507,40 @@ describe('remediationAuthPolicyError & assertStartupRemediationAuthPolicy', () =
 
 describe('deploy/k8s trust boundary manifests', () => {
   const k8sDir = resolve(import.meta.dirname, '../deploy/k8s');
+  const dockerDir = resolve(import.meta.dirname, '../deploy/docker');
   const readManifest = (name: string) => readFileSync(resolve(k8sDir, name), 'utf8');
 
-  test('auth-proxy.yaml runs oauth2-proxy with --set-xauthrequest=true and injects identity, group, and shared-secret headers', () => {
+  test('auth-proxy.yaml and compose.auth-proxy.yaml pin oauth2-proxy:v7.15.6 instead of floating :v7', () => {
+    const authProxy = readManifest('auth-proxy.yaml');
+    const composeAuthProxy = readFileSync(resolve(dockerDir, 'compose.auth-proxy.yaml'), 'utf8');
+
+    for (const manifest of [authProxy, composeAuthProxy]) {
+      assert.match(manifest, /image:\s+quay\.io\/oauth2-proxy\/oauth2-proxy:v7\.15\.6\s*$/m);
+      assert.doesNotMatch(manifest, /quay\.io\/oauth2-proxy\/oauth2-proxy:v7(?![.\d])/);
+    }
+  });
+
+  test('auth-proxy.yaml runs oauth2-proxy with --set-xauthrequest=true, session hardening, body limit, push bypass, and shared-secret headers', () => {
     const authProxy = readManifest('auth-proxy.yaml');
     assert.match(authProxy, /--set-xauthrequest=true/);
     assert.match(authProxy, /--reverse-proxy=true/);
-    assert.match(authProxy, /proxy_set_header\s+X-Auth-Request-User\s+/);
-    assert.match(authProxy, /proxy_set_header\s+X-Auth-Request-Groups\s+/);
-    assert.match(authProxy, /proxy_set_header\s+X-Auth-Proxy-Secret\s+/);
+    assert.match(authProxy, /client_max_body_size\s+20m;/);
+    assert.match(authProxy, /name:\s+OAUTH2_PROXY_COOKIE_EXPIRE\s*\n\s*value:\s+"8h"/);
+    assert.match(authProxy, /name:\s+OAUTH2_PROXY_COOKIE_REFRESH\s*\n\s*value:\s+"15m"/);
+    assert.match(authProxy, /name:\s+OAUTH2_PROXY_SCOPE\s*\n\s*value:\s+"openid email profile groups"/);
+    assert.match(authProxy, /proxy_set_header\s+X-Auth-Request-User\s+\$auth_user;/);
+    assert.match(authProxy, /proxy_set_header\s+X-Auth-Request-Groups\s+\$auth_groups;/);
+    assert.match(authProxy, /proxy_set_header\s+X-Auth-Proxy-Secret\s+"\$\{AUTH_PROXY_SHARED_SECRET\}";/);
     assert.match(authProxy, /name:\s+platform-visualizer-proxy-secret/);
     assert.match(authProxy, /proxy_pass\s+http:\/\/platform-visualizer:4680;/);
+
+    const pushLocation = authProxy.match(/location ~ \^\/api\/push\/\[A-Za-z0-9_-\]\+\$ \{[\s\S]*?\n\s{6}\}/)?.[0];
+    assert.ok(pushLocation, 'expected narrow /api/push/ regex location block');
+    assert.match(pushLocation, /limit_except\s+PUT\s*\{\s*deny\s+all;\s*\}/);
+    assert.doesNotMatch(pushLocation, /\bauth_request\b/);
+    assert.match(pushLocation, /proxy_set_header\s+X-Auth-Request-User\s+"";/);
+    assert.match(pushLocation, /proxy_set_header\s+X-Auth-Request-Groups\s+"";/);
+    assert.match(pushLocation, /proxy_set_header\s+X-Auth-Proxy-Secret\s+"";/);
   });
 
   test('ingress-auth-proxy.yaml routes to platform-visualizer-auth-proxy instead of directly to platform-visualizer', () => {
