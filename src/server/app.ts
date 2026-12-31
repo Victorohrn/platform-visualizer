@@ -136,6 +136,13 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
         break;
       }
       case 'proxy': {
+        if (auth.sharedSecret !== undefined) {
+          const secretHeader = auth.sharedSecretHeader ?? 'x-auth-proxy-secret';
+          const provided = c.req.header(secretHeader) ?? '';
+          if (!auth.sharedSecret || !same(provided, auth.sharedSecret)) {
+            return c.text('Authentication required. Invalid or missing auth proxy shared secret.', 401);
+          }
+        }
         if (auth.userHeader && !c.req.header(auth.userHeader)?.trim()) {
           return c.text(`Authentication required. Expected the ${auth.userHeader} header from the auth proxy.`, 401);
         }

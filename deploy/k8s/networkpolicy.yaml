@@ -17,8 +17,17 @@ spec:
     - Ingress
     - Egress
   ingress:
-    # Restrict `from` to your auth proxy or ingress controller namespace/pods.
-    - ports:
+    # Restrict ingress to your ingress controller or auth proxy namespace and pods.
+    # Adjust the namespaceSelector and podSelector labels below to match your cluster's
+    # ingress controller or auth proxy deployment before applying.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+      ports:
         - protocol: TCP
           port: 4680
   egress:

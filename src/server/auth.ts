@@ -3,7 +3,7 @@ import { MONITORING_ROLES, hasMonitoringRole, type MonitoringRole } from '../sha
 export type AuthConfig =
   | { mode: 'loopback' }
   | { mode: 'password'; password: string }
-  | { mode: 'proxy'; userHeader?: string };
+  | { mode: 'proxy'; userHeader?: string; sharedSecret?: string; sharedSecretHeader?: string };
 
 export interface ActorContext {
   actor: string;
@@ -26,11 +26,32 @@ export function isLoopbackHost(host: string): boolean {
   return LOOPBACK_HOSTS.has(host);
 }
 
-function parseHeaderName(value: string): string {
+function parseHeaderName(value: string, envName = 'AUTH_PROXY_HEADER'): string {
   if (!HEADER_NAME.test(value)) {
-    throw new Error(`AUTH_PROXY_HEADER "${value}" is not a valid HTTP header name.`);
+    throw new Error(`${envName} "${value}" is not a valid HTTP header name.`);
   }
   return value.toLowerCase();
+}
+
+function parseRoleMap(raw: string | undefined): Map<string, MonitoringRole> | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const map = new Map<string, MonitoringRole>();
+  for (const entry of trimmed.split(',')) {
+    const item = entry.trim();
+    if (!item) continue;
+    const eq = item.lastIndexOf('=');
+    if (eq <= 0) continue;
+    const group = item.slice(0, eq).trim().toLowerCase();
+    const role = item.slice(eq + 1).trim().toLowerCase();
+    if (!group || !ROLE_SET.has(role)) continue;
+    const candidate = role as MonitoringRole;
+    const existing = map.get(group);
+    if (!existing || hasMonitoringRole(candidate, existing)) {
+      map.set(group, candidate);
+    }
+  }
+  return map;
 }
 
 function parseUserList(raw: string | undefined): Set<string> {
@@ -81,6 +102,8 @@ export function parseAuthConfig(env: NodeJS.ProcessEnv, host: string): AuthConfi
   const rawMode = env.AUTH_MODE?.trim().toLowerCase() || undefined;
   const password = env.PLATFORM_PASSWORD || undefined;
   const rawHeader = env.AUTH_PROXY_HEADER?.trim() || undefined;
+  const rawSharedSecret = env.AUTH_PROXY_SHARED_SECRET?.trim() || undefined;
+  const rawSharedSecretHeader = env.AUTH_PROXY_SHARED_SECRET_HEADER?.trim() || undefined;
 
   let config: AuthConfig;
   switch (rawMode) {
@@ -119,6 +142,26 @@ export function parseAuthConfig(env: NodeJS.ProcessEnv, host: string): AuthConfi
       break;
     default:
       throw new Error(`AUTH_MODE "${env.AUTH_MODE}" is invalid. Use loopback, password, or proxy.`);
+  }
+
+  if (config.mode !== 'proxy') {
+    if (rawSharedSecret) {
+      throw new Error('AUTH_PROXY_SHARED_SECRET can only be used in proxy auth mode.');
+    }
+    if (rawSharedSecretHeader) {
+      throw new Error('AUTH_PROXY_SHARED_SECRET_HEADER can only be used in proxy auth mode.');
+    }
+  } else if (rawSharedSecret) {
+    config = {
+      ...config,
+      sharedSecret: rawSharedSecret,
+      sharedSecretHeader: rawSharedSecretHeader
+        ? parseHeaderName(rawSharedSecretHeader, 'AUTH_PROXY_SHARED_SECRET_HEADER')
+        : 'x-auth-proxy-secret',
+    };
+  } else if (rawSharedSecretHeader) {
+    parseHeaderName(rawSharedSecretHeader, 'AUTH_PROXY_SHARED_SECRET_HEADER');
+    throw new Error('AUTH_PROXY_SHARED_SECRET_HEADER requires AUTH_PROXY_SHARED_SECRET to be set.');
   }
 
   if (config.mode === 'loopback' && !isLoopbackHost(host)) {
@@ -170,12 +213,18 @@ function resolveProxyHeaderRole(
   }
   const value = headers.get(rawHeaderName.toLowerCase()) ?? headers.get(rawHeaderName);
   if (!value) return { configured: true };
+  const roleMap = parseRoleMap(env.AUTH_PROXY_ROLE_MAP);
   let best: MonitoringRole | undefined;
   for (const token of value.split(/[\s,;]+/)) {
     const normalized = token.trim().toLowerCase();
-    if (!ROLE_SET.has(normalized)) continue;
-    const candidate = normalized as MonitoringRole;
-    if (!best || hasMonitoringRole(candidate, best)) {
+    if (!normalized) continue;
+    let candidate: MonitoringRole | undefined;
+    if (roleMap !== undefined) {
+      candidate = roleMap.get(normalized);
+    } else if (ROLE_SET.has(normalized)) {
+      candidate = normalized as MonitoringRole;
+    }
+    if (candidate && (!best || hasMonitoringRole(candidate, best))) {
       best = candidate;
     }
   }

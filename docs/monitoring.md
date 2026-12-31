@@ -61,7 +61,7 @@ After a workload mutation, Platform Visualizer polls Kubernetes controller rollo
 
 ## Role-Based Access Control (RBAC)
 
-Per-user RBAC and four-eyes approval (`MONITORING_REQUIRE_SEPARATE_APPROVER=true`) **require `AUTH_MODE=proxy` with `AUTH_PROXY_HEADER`**. Shared `PLATFORM_PASSWORD` mode represents a single principal (`shared-password-operator`) and refuses to start if `AUTH_PROXY_ROLE_HEADER`, `MONITORING_*_USERS`, or `MONITORING_REQUIRE_SEPARATE_APPROVER=true` is configured.
+Per-user RBAC and four-eyes approval (`MONITORING_REQUIRE_SEPARATE_APPROVER=true`) **require `AUTH_MODE=proxy` with `AUTH_PROXY_HEADER`**. Shared `PLATFORM_PASSWORD` mode represents a single principal (`shared-password-operator`) and refuses to start if `AUTH_PROXY_ROLE_HEADER`, `MONITORING_*_USERS`, or `MONITORING_REQUIRE_SEPARATE_APPROVER=true` is configured. Your auth proxy **must set or strip both `AUTH_PROXY_HEADER` and `AUTH_PROXY_ROLE_HEADER` on every request** (for example `nginx.ingress.kubernetes.io/auth-response-headers: "X-Auth-Request-User,X-Auth-Request-Groups"` in [`deploy/k8s/ingress-auth-proxy.yaml`](../deploy/k8s/ingress-auth-proxy.yaml)) so clients cannot spoof role headers.
 
 When running behind an auth proxy, RBAC protects **both monitoring and platform mutation routes** across four roles (`viewer < operator < approver < admin`):
 
@@ -74,7 +74,10 @@ Configure roles and security guardrails via environment variables:
 
 | Variable | Description |
 | --- | --- |
-| `AUTH_PROXY_ROLE_HEADER` | HTTP header containing comma/space-separated role(s) from your auth proxy (for example `X-Auth-Request-Groups` or `X-Forwarded-Roles`). |
+| `AUTH_PROXY_ROLE_HEADER` | HTTP header containing comma/space-separated role(s) or group(s) from your auth proxy (for example `X-Auth-Request-Groups` or `X-Forwarded-Roles`). The proxy must set or strip this header on every request alongside `AUTH_PROXY_HEADER`. |
+| `AUTH_PROXY_ROLE_MAP` | Optional comma-separated `group=role` mapping (for example `pv-admins=admin,pv-approvers=approver,pv-ops=operator,pv-viewers=viewer`, case-insensitive). When set, only groups in this map grant roles; unmapped groups (including `admin`) resolve to `viewer`. |
+| `AUTH_PROXY_SHARED_SECRET` | Optional shared secret (valid only in `AUTH_MODE=proxy`) injected by the auth proxy or ingress controller. Requests missing or mismatching this secret receive HTTP `401`. |
+| `AUTH_PROXY_SHARED_SECRET_HEADER` | Optional HTTP header name carrying `AUTH_PROXY_SHARED_SECRET` (defaults to `X-Auth-Proxy-Secret`). |
 | `MONITORING_ADMIN_USERS` | Comma-separated usernames granted `admin`. |
 | `MONITORING_APPROVER_USERS` | Comma-separated usernames granted `approver`. |
 | `MONITORING_OPERATOR_USERS` | Comma-separated usernames granted `operator`. |
@@ -104,4 +107,6 @@ Every connector mutation, sync trigger, AI advisor configuration/analysis action
 
 ## Kubernetes Permissions and Credential Separation
 
-Platform Visualizer never reads Kubernetes `Secret` objects. Keep the discovery `kubeconfig` strictly read-only and supply a separate least-privilege **`remediationKubeconfig`** (and optional `remediationContext`) on the Kubernetes connector for remediation writes. Set `MONITORING_REQUIRE_SEPARATE_KUBECONFIG=true` to refuse writes when `remediationKubeconfig` is not configured. For Kubernetes deployments, use the hardened defaults in [`deploy/k8s/deployment.yaml`](../deploy/k8s/deployment.yaml), apply the least-privilege namespace-scoped manifest in [`deploy/k8s/rbac-remediation.yaml`](../deploy/k8s/rbac-remediation.yaml) to each target application namespace instead of granting cluster-wide admin roles, and restrict pod ingress/egress with [`deploy/k8s/networkpolicy.yaml`](../deploy/k8s/networkpolicy.yaml).
+Platform Visualizer never reads Kubernetes `Secret` objects. Keep the discovery `kubeconfig` strictly read-only and supply a separate least-privilege **`remediationKubeconfig`** (and optional `remediationContext`) on the Kubernetes connector for remediation writes. Set `MONITORING_REQUIRE_SEPARATE_KUBECONFIG=true` to refuse writes when `remediationKubeconfig` is not configured. For Kubernetes deployments, use the hardened defaults in [`deploy/k8s/deployment.yaml`](../deploy/k8s/deployment.yaml) (`serviceAccountName: platform-visualizer` with `automountServiceAccountToken: false`), apply the least-privilege manifest in [`deploy/k8s/rbac-remediation.yaml`](../deploy/k8s/rbac-remediation.yaml) to each target application namespace instead of granting cluster-wide admin roles, and restrict pod ingress/egress with [`deploy/k8s/networkpolicy.yaml`](../deploy/k8s/networkpolicy.yaml).
+
+[`deploy/k8s/rbac-remediation.yaml`](../deploy/k8s/rbac-remediation.yaml) also defines a minimal `ClusterRole` (`platform-visualizer-cluster-identity`) and `ClusterRoleBinding` granting only `get` on `namespaces` restricted to `resourceNames: ["kube-system"]`. This enables mandatory `kube-system` UID verification so remediation confirms it is talking to the expected cluster without granting cluster-wide read or write permissions.

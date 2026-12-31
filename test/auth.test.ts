@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, test } from 'node:test';
 import {
   assertStartupRemediationAuthPolicy,
@@ -127,6 +129,68 @@ describe('parseAuthConfig', () => {
     assert.equal(hasExplicitRbacConfig({ AUTH_PROXY_ROLE_HEADER: 'X-Roles' }), true);
     assert.equal(hasExplicitRbacConfig({ MONITORING_APPROVER_USERS: 'alice' }), true);
   });
+
+  test('parses AUTH_PROXY_SHARED_SECRET and optional AUTH_PROXY_SHARED_SECRET_HEADER only in proxy mode', () => {
+    assert.deepEqual(
+      parseAuthConfig(
+        { AUTH_MODE: 'proxy', AUTH_PROXY_HEADER: 'X-Auth-Request-User', AUTH_PROXY_SHARED_SECRET: '  top-secret  ' },
+        '0.0.0.0',
+      ),
+      {
+        mode: 'proxy',
+        userHeader: 'x-auth-request-user',
+        sharedSecret: 'top-secret',
+        sharedSecretHeader: 'x-auth-proxy-secret',
+      },
+    );
+    assert.deepEqual(
+      parseAuthConfig(
+        {
+          AUTH_MODE: 'proxy',
+          AUTH_PROXY_SHARED_SECRET: 'top-secret',
+          AUTH_PROXY_SHARED_SECRET_HEADER: 'X-Custom-Proxy-Secret',
+        },
+        '0.0.0.0',
+      ),
+      {
+        mode: 'proxy',
+        sharedSecret: 'top-secret',
+        sharedSecretHeader: 'x-custom-proxy-secret',
+      },
+    );
+    assert.throws(
+      () =>
+        parseAuthConfig(
+          {
+            AUTH_MODE: 'proxy',
+            AUTH_PROXY_SHARED_SECRET: 'top-secret',
+            AUTH_PROXY_SHARED_SECRET_HEADER: 'bad header',
+          },
+          '0.0.0.0',
+        ),
+      /AUTH_PROXY_SHARED_SECRET_HEADER.*valid HTTP header name/,
+    );
+    assert.throws(
+      () => parseAuthConfig({ AUTH_MODE: 'proxy', AUTH_PROXY_SHARED_SECRET_HEADER: 'X-Secret' }, '0.0.0.0'),
+      /AUTH_PROXY_SHARED_SECRET_HEADER requires AUTH_PROXY_SHARED_SECRET/,
+    );
+    assert.throws(
+      () => parseAuthConfig({ AUTH_MODE: 'loopback', AUTH_PROXY_SHARED_SECRET: 'top-secret' }, '127.0.0.1'),
+      /AUTH_PROXY_SHARED_SECRET can only be used in proxy auth mode/,
+    );
+    assert.throws(
+      () => parseAuthConfig({ AUTH_PROXY_SHARED_SECRET: 'top-secret' }, '127.0.0.1'),
+      /AUTH_PROXY_SHARED_SECRET can only be used in proxy auth mode/,
+    );
+    assert.throws(
+      () =>
+        parseAuthConfig(
+          { AUTH_MODE: 'password', PLATFORM_PASSWORD: 'secret', AUTH_PROXY_SHARED_SECRET: 'top-secret' },
+          '0.0.0.0',
+        ),
+      /AUTH_PROXY_SHARED_SECRET can only be used in proxy auth mode/,
+    );
+  });
 });
 
 describe('resolveActor', () => {
@@ -234,6 +298,37 @@ describe('resolveActor', () => {
       { actor: 'guest', role: 'viewer', authMode: 'proxy', verifiedIdentity: true },
     );
   });
+
+  test('maps only groups in AUTH_PROXY_ROLE_MAP and treats unmapped admin group as viewer', () => {
+    const env = {
+      AUTH_PROXY_ROLE_HEADER: 'X-Auth-Request-Groups',
+      AUTH_PROXY_ROLE_MAP: 'pv-admins=admin, pv-approvers=approver, pv-ops=operator, pv-viewers=viewer',
+    };
+    assert.deepEqual(
+      resolveActor(
+        { mode: 'proxy', userHeader: 'x-auth-request-user' },
+        headersOf({ 'x-auth-request-user': 'alice', 'x-auth-request-groups': 'PV-Admins, general' }),
+        env,
+      ),
+      { actor: 'alice', role: 'admin', authMode: 'proxy', verifiedIdentity: true },
+    );
+    assert.deepEqual(
+      resolveActor(
+        { mode: 'proxy', userHeader: 'x-auth-request-user' },
+        headersOf({ 'x-auth-request-user': 'bob', 'x-auth-request-groups': 'pv-ops, pv-approvers' }),
+        env,
+      ),
+      { actor: 'bob', role: 'approver', authMode: 'proxy', verifiedIdentity: true },
+    );
+    assert.deepEqual(
+      resolveActor(
+        { mode: 'proxy', userHeader: 'x-auth-request-user' },
+        headersOf({ 'x-auth-request-user': 'mallory', 'x-auth-request-groups': 'admin, approver, operator' }),
+        env,
+      ),
+      { actor: 'mallory', role: 'viewer', authMode: 'proxy', verifiedIdentity: true },
+    );
+  });
 });
 
 describe('remediationAuthPolicyError & assertStartupRemediationAuthPolicy', () => {
@@ -294,5 +389,44 @@ describe('remediationAuthPolicyError & assertStartupRemediationAuthPolicy', () =
         { MONITORING_ADMIN_USERS: 'alice' },
       ),
     );
+  });
+});
+
+describe('deploy/k8s trust boundary manifests', () => {
+  const k8sDir = resolve(import.meta.dirname, '../deploy/k8s');
+  const readManifest = (name: string) => readFileSync(resolve(k8sDir, name), 'utf8');
+
+  test('ingress-auth-proxy.yaml forwards both user and group headers in auth-response-headers', () => {
+    const ingress = readManifest('ingress-auth-proxy.yaml');
+    assert.match(
+      ingress,
+      /nginx\.ingress\.kubernetes\.io\/auth-response-headers:\s*"[^"]*X-Auth-Request-User[^"]*X-Auth-Request-Groups[^"]*"/,
+    );
+  });
+
+  test('networkpolicy.yaml restricts ingress with a from selector and is included in kustomization.yaml', () => {
+    const netpol = readManifest('networkpolicy.yaml');
+    assert.match(netpol, /ingress:\s*(?:\n\s*#.*)*\n\s*-\s+from:/);
+    assert.match(netpol, /namespaceSelector:/);
+    assert.match(netpol, /podSelector:/);
+
+    const kustomization = readManifest('kustomization.yaml');
+    assert.match(kustomization, /-\s+networkpolicy\.yaml/);
+  });
+
+  test('rbac-remediation.yaml grants get on kube-system namespace for cluster-identity verification', () => {
+    const rbac = readManifest('rbac-remediation.yaml');
+    assert.match(rbac, /kind:\s+ClusterRole\b[\s\S]*name:\s+platform-visualizer-cluster-identity/);
+    assert.match(
+      rbac,
+      /resources:\s*\["namespaces"\][\s\S]*resourceNames:\s*\["kube-system"\][\s\S]*verbs:\s*\["get"\]/,
+    );
+    assert.match(rbac, /kind:\s+ClusterRoleBinding\b[\s\S]*name:\s+platform-visualizer-cluster-identity/);
+  });
+
+  test('deployment.yaml sets serviceAccountName and disables automountServiceAccountToken', () => {
+    const deployment = readManifest('deployment.yaml');
+    assert.match(deployment, /serviceAccountName:\s+platform-visualizer/);
+    assert.match(deployment, /automountServiceAccountToken:\s+false/);
   });
 });

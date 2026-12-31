@@ -215,6 +215,101 @@ describe('access', () => {
     assert.equal(pushed.status, 200);
   });
 
+  test('proxy mode with AUTH_PROXY_SHARED_SECRET rejects missing or spoofed secret headers with 401', async () => {
+    const { id } = await add({ token: 'a-long-enough-token' }, 'push');
+    app = createApp(platform, {
+      auth: {
+        mode: 'proxy',
+        userHeader: 'x-auth-request-user',
+        sharedSecret: 'proxy-shared-secret-value',
+        sharedSecretHeader: 'x-auth-proxy-secret',
+      },
+    });
+
+    const missingSecret = await call('/api/topology', 'GET', undefined, {
+      host: 'viz.example',
+      'x-auth-request-user': 'alice',
+    });
+    assert.equal(missingSecret.status, 401);
+
+    const wrongSecret = await call('/api/topology', 'GET', undefined, {
+      host: 'viz.example',
+      'x-auth-request-user': 'alice',
+      'x-auth-proxy-secret': 'spoofed-secret',
+    });
+    assert.equal(wrongSecret.status, 401);
+
+    const validSecret = await call('/api/topology', 'GET', undefined, {
+      host: 'viz.example',
+      'x-auth-request-user': 'alice',
+      'x-auth-proxy-secret': 'proxy-shared-secret-value',
+    });
+    assert.equal(validSecret.status, 200);
+
+    const health = await call('/healthz', 'GET', undefined, { host: 'viz.example' });
+    assert.equal(health.status, 200);
+
+    const pushed = await call(
+      `/api/push/${id}`,
+      'PUT',
+      { entities: [] },
+      { host: 'viz.example', authorization: 'Bearer a-long-enough-token' },
+    );
+    assert.equal(pushed.status, 200);
+  });
+
+  test('proxy mode with AUTH_PROXY_ROLE_MAP enforces mapped roles and denies unmapped admin group', async () => {
+    const prevRoleHeader = process.env.AUTH_PROXY_ROLE_HEADER;
+    const prevRoleMap = process.env.AUTH_PROXY_ROLE_MAP;
+    process.env.AUTH_PROXY_ROLE_HEADER = 'X-Auth-Request-Groups';
+    process.env.AUTH_PROXY_ROLE_MAP = 'pv-admins=admin,pv-ops=operator';
+    try {
+      app = createApp(platform, {
+        auth: { mode: 'proxy', userHeader: 'x-auth-request-user', sharedSecret: 's3cr3t' },
+      });
+
+      const unmappedActor = await call('/api/monitoring/actor', 'GET', undefined, {
+        host: 'viz.example',
+        'x-auth-proxy-secret': 's3cr3t',
+        'x-auth-request-user': 'bob',
+        'x-auth-request-groups': 'admin',
+      });
+      assert.equal(unmappedActor.status, 200);
+      assert.equal(((await unmappedActor.json()) as { role: string }).role, 'viewer');
+
+      const deniedCreate = await call(
+        '/api/connectors',
+        'POST',
+        { type: 'fake', name: 'blocked', config: { url: 'https://x' } },
+        {
+          host: 'viz.example',
+          'x-auth-proxy-secret': 's3cr3t',
+          'x-auth-request-user': 'bob',
+          'x-auth-request-groups': 'admin',
+        },
+      );
+      assert.equal(deniedCreate.status, 403);
+
+      const allowedCreate = await call(
+        '/api/connectors',
+        'POST',
+        { type: 'fake', name: 'allowed', config: { url: 'https://x' } },
+        {
+          host: 'viz.example',
+          'x-auth-proxy-secret': 's3cr3t',
+          'x-auth-request-user': 'alice',
+          'x-auth-request-groups': 'pv-admins',
+        },
+      );
+      assert.equal(allowedCreate.status, 201);
+    } finally {
+      if (prevRoleHeader === undefined) delete process.env.AUTH_PROXY_ROLE_HEADER;
+      else process.env.AUTH_PROXY_ROLE_HEADER = prevRoleHeader;
+      if (prevRoleMap === undefined) delete process.env.AUTH_PROXY_ROLE_MAP;
+      else process.env.AUTH_PROXY_ROLE_MAP = prevRoleMap;
+    }
+  });
+
   test('proxy mode without a user header allows requests with any Host header', async () => {
     app = createApp(platform, { auth: { mode: 'proxy' } });
     assert.equal((await call('/api/topology', 'GET', undefined, { host: 'viz.internal:4680' })).status, 200);
