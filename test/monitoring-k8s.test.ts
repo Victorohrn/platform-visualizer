@@ -3184,13 +3184,26 @@ test('Round 5 / Astra P1-6: single-credential connector with unreadable kube-sys
   const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot, { autonomousPlaybook: false });
   const entityId = platform.topology().entities[0]!.id;
 
+  // Round 8 / Astra P1-1: unreadable kube-system UID during planning refuses to enter awaiting_approval (falls back to investigated/skipped).
+  const blockedAtPlan = await platform.triggerTroubleshooting({ entityId, mode: 'approval_required' });
+  assert.equal(blockedAtPlan.status, 'investigated');
+  assert.equal(blockedAtPlan.plannedRemediations[0]!.status, 'skipped');
+  assert.match(blockedAtPlan.plannedRemediations[0]!.result ?? '', /cluster UID and resource UID/i);
+  assert.equal(state.patches.length, 0);
+  await platform.resolveIncident(blockedAtPlan.id);
+
+  // If kube-system UID was readable during planning and later returns 403 at approval time, approval still fails closed as stale with zero PATCHes.
+  state.kubeSystemUid = 'cluster-uid-p16';
+  state.kubeSystemStatus = 200;
   const paused = await platform.triggerTroubleshooting({ entityId, mode: 'approval_required' });
   assert.equal(paused.status, 'awaiting_approval');
-  assert.equal(paused.plannedRemediations[0]!.executionPlan?.clusterUid, undefined);
+  assert.equal(paused.plannedRemediations[0]!.executionPlan?.clusterUid, 'cluster-uid-p16');
 
+  state.kubeSystemUid = undefined;
+  state.kubeSystemStatus = 403;
   await assert.rejects(
     () => platform.approveRemediation(paused.id, { decision: 'approve' }),
-    /Cannot verify kube-system namespace UID/i,
+    /cluster UID mismatch|Cannot verify kube-system namespace UID/i,
   );
   assert.equal(state.patches.length, 0, 'single-credential unreadable kube-system UID must fail closed with zero PATCHes');
 
@@ -4231,5 +4244,112 @@ test('Round 7 / Astra P1-2: awaiting_approval claims live UID atomically at plan
   assert.match(blockedAutoB.lastError ?? '', new RegExp(`Another active incident \\(${pausedA.id}, status=awaiting_approval\\) already claims target k8s:uid-1:deployment:dep-1`));
   assert.equal(state.patches.length, 0, 'autonomous remediation must send ZERO PATCHes while Connector A holds awaiting_approval claim');
   assert.equal(store.listRemediationAttempts('k8s:uid-1:deployment:dep-1', 10).length, 0, 'blocked autonomous attempt must create ZERO ledger rows');
+  await platform.stop();
+});
+
+test('Round 8 / Fable P2-4: scan() sweeps expired awaiting_approval incidents to failed/expired and releases live UID claim for alias remediation', async () => {
+  const state = createBadImageRolloutState();
+  state.kubeSystemUid = 'uid-expire-1';
+  state.deployment!.metadata.uid = 'dep-expire-1';
+  state.deployment!.metadata.name = 'checkout';
+  state.deployment!.metadata.namespace = 'prod';
+  for (const rs of state.replicaSets) {
+    rs.metadata.ownerReferences[0].uid = 'dep-expire-1';
+  }
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const altUrl = url.replace('127.0.0.1', 'localhost');
+
+  const kcA = join(directory, 'kc-expire-a.yaml');
+  const kcB = join(directory, 'kc-expire-b.yaml');
+  writeFileSync(kcA, makeKubeconfig(url));
+  writeFileSync(kcB, makeKubeconfig(altUrl));
+
+  const snapA: Snapshot = {
+    entities: [
+      { id: 'cluster:alias-a', kind: 'cluster', name: 'alias-a', status: 'up', attributes: { 'API server': url } },
+      { id: 'workload:dep-expire-a', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+    ],
+    links: [{ from: 'workload:dep-expire-a', to: 'cluster:alias-a', relation: 'part_of' }],
+  };
+  const snapB: Snapshot = {
+    entities: [
+      { id: 'cluster:alias-b', kind: 'cluster', name: 'alias-b', status: 'up', attributes: { 'API server': altUrl } },
+      { id: 'workload:dep-expire-b', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+    ],
+    links: [{ from: 'workload:dep-expire-b', to: 'cluster:alias-b', relation: 'part_of' }],
+  };
+
+  let nowMs = Date.parse('2026-12-30T19:00:00.000Z');
+  const staticK8sConnector: ConnectorDefinition = {
+    ...kubernetes,
+    collect: async () => snapA,
+  };
+  const platform = new Platform(store, new Map([['kubernetes', staticK8sConnector]]), {
+    monitoring: {
+      now: () => new Date(nowMs),
+      verifyOptions: { timeoutMs: 80, pollIntervalMs: 10 },
+    },
+  });
+
+  const connA = store.create({
+    type: 'kubernetes',
+    name: 'Cluster Alias A',
+    enabled: true,
+    intervalMinutes: 5,
+    config: { path: kcA, kubeconfig: '', context: 'test-cluster', exclude: '' },
+  });
+  const connB = store.create({
+    type: 'kubernetes',
+    name: 'Cluster Alias B',
+    enabled: true,
+    intervalMinutes: 5,
+    config: { path: kcB, kubeconfig: '', context: 'test-cluster', exclude: '' },
+  });
+  store.recordSuccess(connA, snapA, []);
+  store.recordSuccess(connB, snapB, []);
+
+  store.saveMonitoringConfig({
+    ...DEFAULT_MONITORING_CONFIG,
+    enabled: false,
+    remediationEnabled: true,
+    maxAttemptsPerEntity: 5,
+    maxMutationsPerHour: 20,
+  });
+
+  const entities = platform.topology().entities.filter((e) => e.kind === 'workload');
+  const entA = entities.find((e) => e.sources.includes(connA))!;
+  const entB = entities.find((e) => e.sources.includes(connB))!;
+
+  // 1. Connector A opens an awaiting_approval incident claiming k8s:uid-expire-1:deployment:dep-expire-1
+  const pausedA = await platform.triggerTroubleshooting({ entityId: entA.id, mode: 'approval_required' });
+  assert.equal(pausedA.status, 'awaiting_approval');
+  assert.equal(pausedA.reconciledBudgetKey, 'k8s:uid-expire-1:deployment:dep-expire-1');
+  assert.ok(pausedA.approvalExpiresAt, 'awaiting_approval incident must have approvalExpiresAt');
+
+  // 2. While still unexpired, Connector B is blocked by Connector A's live UID claim
+  const blockedB = await platform.triggerTroubleshooting({ entityId: entB.id, mode: 'approval_required' });
+  assert.equal(blockedB.status, 'investigated');
+  assert.equal(blockedB.plannedRemediations[0]!.status, 'skipped');
+  await platform.resolveIncident(blockedB.id);
+
+  // 3. Advance clock past approvalExpiresAt and run scan() -> sweeps Connector A's incident to failed/expired and releases its UID claim!
+  nowMs = Date.parse(pausedA.approvalExpiresAt!) + 60_000;
+  await platform.scanMonitoring();
+
+  const sweptA = store.getIncident(pausedA.id)!;
+  assert.equal(sweptA.status, 'failed', 'expired awaiting_approval incident must be swept to failed');
+  assert.equal(sweptA.lastError, 'Approval plan expired');
+  assert.equal(sweptA.plannedRemediations[0]!.status, 'expired');
+  assert.equal(sweptA.plannedRemediations[0]!.result, 'Approval plan expired before operator decision');
+  assert.ok(sweptA.timeline.some((t) => t.status === 'warning' && t.title === 'Approval plan expired'));
+
+  // 4. Now Connector B can claim the target UID cleanly!
+  const pausedB = await platform.triggerTroubleshooting({ entityId: entB.id, mode: 'approval_required' });
+  assert.equal(pausedB.status, 'awaiting_approval', 'Connector B must be able to claim target UID after expired approval is swept');
+  assert.equal(pausedB.reconciledBudgetKey, 'k8s:uid-expire-1:deployment:dep-expire-1');
+  assert.equal(pausedB.plannedRemediations[0]!.status, 'pending_approval');
+
   await platform.stop();
 });

@@ -523,17 +523,18 @@ export class MonitorEngine {
           continue;
         }
 
+        let current = incident;
         let revertedApproved = false;
-        for (const rem of incident.plannedRemediations) {
+        for (const rem of current.plannedRemediations) {
           if (rem.status === 'approved') {
             rem.status = 'pending_approval';
             revertedApproved = true;
           }
         }
         if (revertedApproved) {
-          incident.approvedBy = undefined;
-          incident.updatedAt = now;
-          incident.timeline.push({
+          current.approvedBy = undefined;
+          current.updatedAt = now;
+          current.timeline.push({
             id: crypto.randomUUID(),
             timestamp: now,
             phase: 'approval',
@@ -542,8 +543,75 @@ export class MonitorEngine {
             detail:
               'Server restarted before approved remediation began execution; reverted remediation status back to pending_approval.',
           });
-          this.store.saveIncident(incident, incident.version);
+          current = this.store.saveIncident(current, current.version);
           changed = true;
+        }
+
+        const pendingK8s = current.plannedRemediations.filter(
+          (rem) => rem.status === 'pending_approval' && rem.executionPlan !== undefined,
+        );
+        if (pendingK8s.length > 0 && !current.reconciledBudgetKey) {
+          const allVerified = pendingK8s.every((rem) => {
+            const p = rem.executionPlan;
+            return Boolean(
+              p?.clusterUid && p.resourceUid && p.connectorConfigHash && p.playbookFingerprint,
+            );
+          });
+          if (allVerified) {
+            const primaryPlan = pendingK8s[0]!.executionPlan!;
+            const backfillKey = `k8s:${primaryPlan.clusterUid}:${primaryPlan.resourceKind.toLowerCase()}:${primaryPlan.resourceUid}`;
+            const claim = this.store.claimReconciledTargetOnIncident(
+              current,
+              current.version,
+              backfillKey,
+            );
+            if (claim.ok) {
+              changed = true;
+            } else {
+              const reason = `Invalidated on startup: target UID already claimed by active incident ${claim.conflictingIncidentId}`;
+              for (const rem of current.plannedRemediations) {
+                if (rem.status === 'pending_approval') {
+                  rem.status = 'stale';
+                  rem.result = reason;
+                }
+              }
+              current.status = 'failed';
+              current.updatedAt = now;
+              current.lastError = reason;
+              current.timeline.push({
+                id: crypto.randomUUID(),
+                timestamp: now,
+                phase: 'approval',
+                status: 'warning',
+                title: 'Duplicate pending approval invalidated on startup',
+                detail: reason,
+              });
+              this.store.saveIncident(current, current.version);
+              changed = true;
+            }
+          } else {
+            const reason =
+              'Invalidated on startup: pending approval plan lacks verified target UID or integrity fingerprints';
+            for (const rem of current.plannedRemediations) {
+              if (rem.status === 'pending_approval') {
+                rem.status = 'stale';
+                rem.result = reason;
+              }
+            }
+            current.status = 'failed';
+            current.updatedAt = now;
+            current.lastError = reason;
+            current.timeline.push({
+              id: crypto.randomUUID(),
+              timestamp: now,
+              phase: 'approval',
+              status: 'warning',
+              title: 'Unverified pending approval invalidated on startup',
+              detail: reason,
+            });
+            this.store.saveIncident(current, current.version);
+            changed = true;
+          }
         }
         continue;
       }
@@ -1045,8 +1113,64 @@ export class MonitorEngine {
       }
     }
 
+    const expiredIds = new Set<string>();
+    for (const incident of activeIncidents) {
+      if (incident.status !== 'awaiting_approval') continue;
+      const targetKey = incident.canonicalTargetKey ?? `entity:${incident.entityId}`;
+      if (this.targetQueues.has(targetKey)) continue;
+      if (incident.reconciledBudgetKey && this.targetQueues.has(incident.reconciledBudgetKey)) {
+        continue;
+      }
+
+      const expiryCandidates: number[] = [];
+      if (incident.approvalExpiresAt) {
+        const parsed = Date.parse(incident.approvalExpiresAt);
+        if (Number.isFinite(parsed)) expiryCandidates.push(parsed);
+      }
+      for (const rem of incident.plannedRemediations) {
+        if (rem.status === 'pending_approval' && rem.executionPlan?.expiresAt) {
+          const parsed = Date.parse(rem.executionPlan.expiresAt);
+          if (Number.isFinite(parsed)) expiryCandidates.push(parsed);
+        }
+      }
+      if (expiryCandidates.length === 0) continue;
+      const expiresMs = Math.min(...expiryCandidates);
+      if (!Number.isFinite(expiresMs) || expiresMs > nowMs) continue;
+      if (!canTransitionIncident(incident.status, 'failed')) continue;
+
+      for (const rem of incident.plannedRemediations) {
+        if (rem.status === 'pending_approval') {
+          rem.status = 'expired';
+          rem.result = 'Approval plan expired before operator decision';
+        }
+      }
+      incident.status = 'failed';
+      incident.updatedAt = now;
+      incident.lastError = 'Approval plan expired';
+      incident.timeline.push({
+        id: crypto.randomUUID(),
+        timestamp: now,
+        phase: 'approval',
+        status: 'warning',
+        title: 'Approval plan expired',
+        detail: 'Approval plan expired before operator decision; released target claim.',
+      });
+      updatedById.set(incident.id, incident);
+      expiredIds.add(incident.id);
+      if (activeByTargetKey.get(targetKey)?.id === incident.id) {
+        activeByTargetKey.delete(targetKey);
+      }
+      if (
+        incident.reconciledBudgetKey &&
+        activeByTargetKey.get(incident.reconciledBudgetKey)?.id === incident.id
+      ) {
+        activeByTargetKey.delete(incident.reconciledBudgetKey);
+      }
+    }
+
     if (config.autoResolveOnRecovery) {
       for (const incident of activeIncidents) {
+        if (updatedById.has(incident.id)) continue;
         const targetKey = incident.canonicalTargetKey ?? `entity:${incident.entityId}`;
         if (this.targetQueues.has(targetKey)) continue;
         const entity = entityById.get(incident.entityId);
@@ -1361,7 +1485,7 @@ export class MonitorEngine {
       );
     }
 
-    if (changes.length > 0 || opened.length > 0 || resolved.length > 0) {
+    if (changes.length > 0 || opened.length > 0 || resolved.length > 0 || expiredIds.size > 0) {
       this.host.onChange();
     }
 
@@ -1834,6 +1958,9 @@ export class MonitorEngine {
       return undefined;
     }
 
+    const preVerifyVersion = fresh.version;
+    const expectedStatus = fresh.status;
+
     const verifyTimeoutMs = Math.min(
       RECOVERY_VERIFY_TIMEOUT_MS,
       this.verifyOptions?.timeoutMs ?? RECOVERY_VERIFY_TIMEOUT_MS,
@@ -1918,17 +2045,86 @@ export class MonitorEngine {
 
       const summary = summaries.join('; ');
 
-      const latest = this.store.getIncident(incidentId);
-      if (!latest || latest.status !== fresh.status || latest.cancelled) {
+      if (this.stopped || this.abort.signal.aborted || this.cancelledIncidents.has(incidentId)) {
         return undefined;
       }
-      if (!canTransitionIncident(latest.status, 'resolved')) {
+      if (!this.store.getMonitoringConfig().autoResolveOnRecovery) {
         return undefined;
       }
 
+      const latestIncident = this.store.getIncident(incidentId);
+      if (
+        !latestIncident ||
+        latestIncident.cancelled ||
+        latestIncident.status !== expectedStatus ||
+        latestIncident.version !== preVerifyVersion
+      ) {
+        return undefined;
+      }
+      if (!canTransitionIncident(latestIncident.status, 'resolved')) {
+        return undefined;
+      }
+
+      const liveTopology = this.host.topology();
+      const liveConnectors = this.host.connectors();
+      const liveEntity = liveTopology.entities.find((e) => e.id === latestIncident.entityId);
+      if (!liveEntity || liveEntity.status !== 'up') {
+        return undefined;
+      }
+
+      const liveConnectorById = new Map(liveConnectors.map((c) => [c.id, c]));
+      let liveObsLatestMs = Number.NaN;
+      for (const sourceId of liveEntity.sources) {
+        const ts = liveConnectorById.get(sourceId)?.lastSuccessAt;
+        if (!ts) continue;
+        const parsedMs = Date.parse(ts);
+        if (Number.isFinite(parsedMs) && (!Number.isFinite(liveObsLatestMs) || parsedMs > liveObsLatestMs)) {
+          liveObsLatestMs = parsedMs;
+        }
+      }
+      const updatedMs = Date.parse(latestIncident.updatedAt);
+      const evidenceMs = latestIncident.evidenceCapturedAt
+        ? Date.parse(latestIncident.evidenceCapturedAt)
+        : Number.NaN;
+      const referenceMs = Math.max(
+        Number.isFinite(updatedMs) ? updatedMs : 0,
+        Number.isFinite(evidenceMs) ? evidenceMs : 0,
+      );
+      if (!Number.isFinite(liveObsLatestMs) || referenceMs <= 0 || liveObsLatestMs <= referenceMs) {
+        return undefined;
+      }
+
+      const expectedTargetKey = latestIncident.canonicalTargetKey ?? `entity:${latestIncident.entityId}`;
+      if (computeCanonicalTargetKey(liveEntity, liveTopology, liveConnectors) !== expectedTargetKey) {
+        return undefined;
+      }
+
+      for (const targetRem of targetRemediations) {
+        const plan = targetRem.executionPlan;
+        if (!plan) return undefined;
+        if (plan.sourceEntityId) {
+          const sourceEntity = liveTopology.entities.find((e) => e.id === plan.sourceEntityId);
+          if (!sourceEntity) return undefined;
+          const resolvedNow = resolveK8sTarget(sourceEntity, liveTopology);
+          if (plan.resourceKind === 'Node') {
+            if (!resolvedNow || resolvedNow.targetKind !== 'node' || resolvedNow.nodeName !== plan.resourceName) {
+              return undefined;
+            }
+          } else if (
+            !resolvedNow ||
+            resolvedNow.targetKind !== 'workload' ||
+            resolvedNow.namespace !== plan.namespace ||
+            resolvedNow.workloadKind !== plan.resourceKind ||
+            resolvedNow.name !== plan.resourceName
+          ) {
+            return undefined;
+          }
+        }
+      }
+
       const now = this.nowFn().toISOString();
-      if (latest.status === 'awaiting_approval') {
-        for (const rem of latest.plannedRemediations) {
+      if (latestIncident.status === 'awaiting_approval') {
+        for (const rem of latestIncident.plannedRemediations) {
           if (rem.status === 'pending_approval') {
             rem.status = 'skipped';
             rem.result =
@@ -1938,12 +2134,12 @@ export class MonitorEngine {
           }
         }
       }
-      latest.status = 'resolved';
-      latest.restored = true;
-      latest.recoveredAt = now;
-      latest.updatedAt = now;
-      latest.resolvedAt = now;
-      latest.timeline.push({
+      latestIncident.status = 'resolved';
+      latestIncident.restored = true;
+      latestIncident.recoveredAt = now;
+      latestIncident.updatedAt = now;
+      latestIncident.resolvedAt = now;
+      latestIncident.timeline.push({
         id: crypto.randomUUID(),
         timestamp: now,
         phase: 'verification',
@@ -1951,14 +2147,14 @@ export class MonitorEngine {
         title: 'Live recovery verified',
         detail: summary || `${entityName} passed live Kubernetes health verification.`,
       });
-      const saved = this.store.saveIncident(latest, latest.version);
+      const saved = this.store.saveIncident(latestIncident, latestIncident.version);
       this.recordAudit(
         SYSTEM_ACTOR,
         'monitoring.incident.auto_resolve',
         'incident',
         saved.id,
         'succeeded',
-        `Auto-resolved ${fresh.status} incident ${saved.id} (${entityName}) after live Kubernetes verification succeeded`,
+        `Auto-resolved ${expectedStatus} incident ${saved.id} (${entityName}) after live Kubernetes verification succeeded`,
       );
       this.host.onChange();
       return saved;

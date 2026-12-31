@@ -23,6 +23,7 @@ import {
   type RemediationLedgerEntry,
 } from '../shared/monitoring.ts';
 import type { Config, Snapshot } from './connectors/contract.ts';
+import { redactText } from './monitoring/redact.ts';
 
 export class IncidentConflictError extends Error {
   constructor(message: string) {
@@ -115,7 +116,7 @@ const MAX_AUDIT_LOG_ROWS = 10_000;
 const MAX_AUDIT_DENIAL_ROWS = 2_000;
 const DEFAULT_DENIAL_COALESCE_WINDOW_MS = 60_000;
 const MAX_REMEDIATION_LEDGER_ROWS = 5_000;
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
 
 export interface StoreOptions {
   auditStdout?: (line: string) => void;
@@ -287,6 +288,9 @@ export class Store {
   }
 
   private migrateSchema(): void {
+    const versionRow = this.db.prepare('PRAGMA user_version').get() as Row | undefined;
+    const currentVersion = Number(versionRow?.user_version ?? 0);
+
     const columns = this.db.prepare('PRAGMA table_info(incidents)').all() as Row[];
     const colNames = new Set(columns.map((c) => String(c.name)));
     if (!colNames.has('version')) {
@@ -331,9 +335,35 @@ export class Store {
        CREATE INDEX IF NOT EXISTS idx_incidents_prune ON incidents (status, has_protected_remediation, updated_at DESC);
        CREATE INDEX IF NOT EXISTS idx_audit_log_outcome_ts ON audit_log (outcome, timestamp DESC, seq DESC);
        CREATE INDEX IF NOT EXISTS idx_audit_denials_actor_action_ts ON audit_denials (actor, action, timestamp DESC);
-       CREATE INDEX IF NOT EXISTS idx_audit_denials_timestamp ON audit_denials (timestamp DESC, seq DESC);
-       PRAGMA user_version = ${SCHEMA_VERSION};`,
+       CREATE INDEX IF NOT EXISTS idx_audit_denials_timestamp ON audit_denials (timestamp DESC, seq DESC);`,
     );
+
+    if (currentVersion < 7) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const existing = this.db.prepare('SELECT id, incident FROM incidents').all() as Row[];
+        const updateIncident = this.db.prepare('UPDATE incidents SET incident = ? WHERE id = ?');
+        for (const row of existing) {
+          const parsed = parseJsonRow(incidentSchema, row.incident, `incidents:migrate-v7:${String(row.id)}`);
+          if (!parsed) continue;
+          const scrubbed = redactIncidentTextFields(parsed);
+          if (scrubbed !== parsed) {
+            updateIncident.run(JSON.stringify(scrubbed), String(row.id));
+          }
+        }
+        this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+        this.db.exec('COMMIT');
+      } catch (error) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // Already rolled back.
+        }
+        throw error;
+      }
+    } else if (currentVersion !== SCHEMA_VERSION) {
+      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+    }
   }
 
   list(): StoredConnector[] {
@@ -548,7 +578,7 @@ export class Store {
   }
 
   saveIncident(incident: Incident, expectedVersion?: number): Incident {
-    const parsed = incidentSchema.parse(incident);
+    const parsed = redactPlannedRemediationResults(incidentSchema.parse(incident));
     if (expectedVersion !== undefined) {
       const nextVersion = expectedVersion + 1;
       const updated: Incident = { ...parsed, version: nextVersion };
@@ -1498,7 +1528,7 @@ export class Store {
   }
 
   commitRemediationOutcome(params: CommitRemediationOutcomeParams): CommitRemediationOutcomeResult {
-    const parsedIncident = incidentSchema.parse(params.incident);
+    const parsedIncident = redactPlannedRemediationResults(incidentSchema.parse(params.incident));
     const nextVersion = params.expectedVersion + 1;
     const updatedIncident: Incident = { ...parsedIncident, version: nextVersion };
 
@@ -1857,6 +1887,86 @@ function parseAuditDenialRows(rows: readonly Row[]): { seq: number; event: Audit
     }
   }
   return results;
+}
+
+function redactPlannedRemediationResults(incident: Incident): Incident {
+  let changed = false;
+  const plannedRemediations = incident.plannedRemediations.map((rem) => {
+    if (!rem.result) return rem;
+    const scrubbed = redactText(rem.result);
+    if (scrubbed === rem.result) return rem;
+    changed = true;
+    return { ...rem, result: scrubbed };
+  });
+  return changed ? { ...incident, plannedRemediations } : incident;
+}
+
+function redactIncidentTextFields(incident: Incident): Incident {
+  let changed = false;
+  const redactOpt = (value: string | undefined): string | undefined => {
+    if (value === undefined || value.length === 0) return value;
+    const scrubbed = redactText(value);
+    if (scrubbed !== value) changed = true;
+    return scrubbed;
+  };
+  const redactReq = (value: string): string => {
+    if (value.length === 0) return value;
+    const scrubbed = redactText(value);
+    if (scrubbed !== value) changed = true;
+    return scrubbed;
+  };
+
+  const triggerReason = redactReq(incident.triggerReason);
+  const lastError = redactOpt(incident.lastError);
+
+  const plannedRemediations = incident.plannedRemediations.map((rem) => {
+    const rationale = redactReq(rem.rationale);
+    const result = redactOpt(rem.result);
+    if (rationale === rem.rationale && result === rem.result) return rem;
+    return {
+      ...rem,
+      rationale,
+      ...(result !== undefined ? { result } : {}),
+    };
+  });
+
+  const timeline = incident.timeline.map((entry) => {
+    const detail = redactReq(entry.detail);
+    if (detail === entry.detail) return entry;
+    return {
+      ...entry,
+      detail,
+    };
+  });
+
+  let rca = incident.rca;
+  if (rca) {
+    const summary = redactReq(rca.summary);
+    const rootCause = redactReq(rca.rootCause);
+    const evidence = rca.evidence.map((item) => redactReq(item));
+    const restorationActions = rca.restorationActions.map((item) => redactReq(item));
+    const evidenceChanged = evidence.some((item, idx) => item !== rca!.evidence[idx]);
+    const actionsChanged = restorationActions.some((item, idx) => item !== rca!.restorationActions[idx]);
+    if (summary !== rca.summary || rootCause !== rca.rootCause || evidenceChanged || actionsChanged) {
+      rca = {
+        ...rca,
+        summary,
+        rootCause,
+        evidence,
+        restorationActions,
+      };
+    }
+  }
+
+  if (!changed) return incident;
+  return {
+    ...incident,
+    triggerReason,
+    ...(lastError !== undefined ? { lastError } : {}),
+    plannedRemediations,
+    timeline,
+    ...(rca !== undefined ? { rca } : {}),
+  };
 }
 
 function isUniqueConstraintError(error: unknown): boolean {

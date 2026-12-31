@@ -698,7 +698,7 @@ test('Store enforces optimistic concurrency, quarantines corrupt rows, commits a
   const rawDb = new DatabaseSync(join(directory, 'platform-visualizer.db'));
   try {
     const versionRow = rawDb.prepare('PRAGMA user_version').get() as { user_version: number };
-    assert.equal(versionRow.user_version, 6);
+    assert.equal(versionRow.user_version, 7);
     rawDb
       .prepare(
         "INSERT INTO incidents (id, entity_id, status, opened_at, updated_at, version, incident) VALUES ('inc-corrupt-json', 'e1', 'open', '2026-01-01T10:00:00Z', '2026-01-01T10:03:00Z', 1, '{not-json')",
@@ -1827,5 +1827,139 @@ test('Round 7 / Astra P1-1, P1-2 & Fable P3: atomic beginRemediationExecution wi
     }
   } finally {
     rmSync(legacyDir, { recursive: true, force: true });
+  }
+});
+
+test('Round 8 / Astra P1-4: schema v6 -> v7 migration scrubs secrets across incident fields and saveIncident/commitRemediationOutcome redact rem.result', () => {
+  const v6Dir = mkdtempSync(join(tmpdir(), 'pv-mon-v6-model-'));
+  try {
+    const seed = new Store(v6Dir);
+    seed.close();
+
+    const secretA = 'legacy-secret-alpha';
+    const secretB = 'legacy-secret-beta';
+    const legacyIncident = makeIncident({
+      id: 'inc-v6-full',
+      triggerReason: `Crash DB_PASSWORD=${secretA}`,
+      lastError: `API_TOKEN=${secretB}`,
+      timeline: [
+        {
+          id: 'tl-1',
+          timestamp: '2026-12-30T18:01:00.000Z',
+          phase: 'decision',
+          status: 'info',
+          title: 'Note',
+          detail: `Skipped by bob: DB_PASSWORD=${secretA}`,
+        },
+      ],
+      plannedRemediations: [
+        {
+          stepId: 'rollback-deployment',
+          action: 'k8s_rollback_deployment',
+          title: 'Rollback',
+          target: 'prod/api',
+          rationale: `Secret DB_PASSWORD=${secretA}`,
+          status: 'skipped',
+          result: `Skipped by bob: DB_PASSWORD=${secretA}`,
+        },
+      ],
+      rca: {
+        summary: `Summary API_TOKEN=${secretB}`,
+        rootCauseCategory: 'deployment_change',
+        rootCause: `Root DB_PASSWORD=${secretA}`,
+        confidence: 'high',
+        generatedBy: 'heuristic',
+        changeCorrelation: { changeDetected: false, summary: 'No changes' },
+        impact: { entityId: 'e1', entityName: 'api', downstreamDown: [], downstreamAtRisk: [] },
+        evidence: [`Pod env DB_PASSWORD=${secretA}`],
+        restorationActions: [`Rotate API_TOKEN=${secretB}`],
+        preventiveActions: ['Use secrets manager'],
+        generatedAt: '2026-12-30T18:02:00.000Z',
+      },
+    });
+
+    const rawDb = new DatabaseSync(join(v6Dir, 'platform-visualizer.db'));
+    try {
+      rawDb
+        .prepare(
+          'INSERT INTO incidents (id, entity_id, status, opened_at, updated_at, version, has_protected_remediation, incident) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          legacyIncident.id,
+          legacyIncident.entityId,
+          legacyIncident.status,
+          legacyIncident.openedAt,
+          legacyIncident.updatedAt,
+          legacyIncident.version,
+          0,
+          JSON.stringify(legacyIncident),
+        );
+      rawDb.exec('PRAGMA user_version = 6;');
+    } finally {
+      rawDb.close();
+    }
+
+    const migrated = new Store(v6Dir);
+    try {
+      const inc = migrated.getIncident('inc-v6-full')!;
+      assert.equal(inc.triggerReason, 'Crash DB_PASSWORD=[REDACTED]');
+      assert.equal(inc.lastError, 'API_TOKEN=[REDACTED]');
+      assert.equal(inc.timeline[0]!.detail, 'Skipped by bob: DB_PASSWORD=[REDACTED]');
+      assert.equal(inc.plannedRemediations[0]!.rationale, 'Secret DB_PASSWORD=[REDACTED]');
+      assert.equal(inc.plannedRemediations[0]!.result, 'Skipped by bob: DB_PASSWORD=[REDACTED]');
+      assert.equal(inc.rca!.summary, 'Summary API_TOKEN=[REDACTED]');
+      assert.equal(inc.rca!.rootCause, 'Root DB_PASSWORD=[REDACTED]');
+      assert.equal(inc.rca!.evidence[0], 'Pod env DB_PASSWORD=[REDACTED]');
+      assert.equal(inc.rca!.restorationActions[0], 'Rotate API_TOKEN=[REDACTED]');
+
+      // Defense-in-depth: saveIncident redacts rem.result
+      const saved = migrated.saveIncident(
+        makeIncident({
+          id: 'inc-save-redact',
+          plannedRemediations: [
+            {
+              stepId: 's1',
+              action: 'k8s_rollback_deployment',
+              title: 'Rollback',
+              target: 'prod/api',
+              rationale: 'Rollback',
+              status: 'skipped',
+              result: 'Operator note: DB_PASSWORD=save-secret-123',
+            },
+          ],
+        }),
+      );
+      assert.equal(saved.plannedRemediations[0]!.result, 'Operator note: DB_PASSWORD=[REDACTED]');
+      assert.equal(
+        migrated.getIncident('inc-save-redact')!.plannedRemediations[0]!.result,
+        'Operator note: DB_PASSWORD=[REDACTED]',
+      );
+
+      // Defense-in-depth: commitRemediationOutcome redacts rem.result
+      const committed = migrated.commitRemediationOutcome({
+        incident: {
+          ...saved,
+          plannedRemediations: [
+            {
+              ...saved.plannedRemediations[0]!,
+              status: 'failed',
+              result: 'Failed executing with API_TOKEN=commit-secret-456',
+            },
+          ],
+        },
+        expectedVersion: saved.version,
+        operationId: 'op-commit-redact',
+        ledgerOutcome: 'failed',
+      });
+      assert.equal(committed.incident.plannedRemediations[0]!.result, 'Failed executing with API_TOKEN=[REDACTED]');
+      assert.equal(
+        migrated.getIncident('inc-save-redact')!.plannedRemediations[0]!.result,
+        'Failed executing with API_TOKEN=[REDACTED]',
+      );
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    rmSync(v6Dir, { recursive: true, force: true });
   }
 });

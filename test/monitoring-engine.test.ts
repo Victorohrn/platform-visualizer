@@ -46,6 +46,7 @@ function makeWorkloadInspection(overrides: Partial<WorkloadInspection> = {}): Wo
     namespace: 'prod',
     name: 'api',
     workloadKind: 'Deployment',
+    clusterUid: 'cluster-uid-test',
     uid: 'dep-uid-api',
     resourceVersion: '100',
     generation: 2,
@@ -170,6 +171,7 @@ function makeFakeK8sOps(
       calls.push(`inspectNode:${nodeName}`);
       return {
         name: nodeName,
+        clusterUid: 'cluster-uid-test',
         uid: `node-uid-${nodeName}`,
         resourceVersion: '10',
         ready: false,
@@ -2400,6 +2402,7 @@ test('Unit 5 / Fable P0-2 & Astra P0-D: revalidateExecutionPlan rejects recovere
         k8sCalls.push(`inspectNode:${nodeName}`);
         return {
           name: nodeName,
+          clusterUid: 'cluster-uid-test',
           uid: `uid-${nodeName}`,
           resourceVersion: '10',
           ready: liveReady,
@@ -4560,4 +4563,374 @@ test('Round 7 / Astra P1-3: scan() requires fresh observation AND live verifyWor
   assert.equal(resolved.status, 'resolved');
   assert.equal(resolved.restored, true);
   assert.equal(resolved.plannedRemediations[0]!.status, 'skipped');
+});
+
+test('Round 8 / Astra P1-1: missing clusterUid refuses awaiting_approval and startup recovery backfills or invalidates unclaimed approvals', async () => {
+  enableRemediation();
+  currentSnapshot = {
+    entities: [
+      { id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+    ],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+  const wlEntity = platform.topology().entities.find((e) => e.name === 'api')!;
+
+  // Part 1: kube-system UID lookup failed during inspection -> clusterUid is undefined -> MUST NOT enter awaiting_approval!
+  currentInspection = makeWorkloadInspection({ clusterUid: undefined });
+  const blocked = await platform.triggerTroubleshooting({
+    entityId: wlEntity.id,
+    playbookId: 'builtin-k8s-workload-recovery',
+    mode: 'approval_required',
+  });
+  assert.equal(blocked.status, 'investigated', 'missing clusterUid must fall back to investigated instead of awaiting_approval');
+  assert.equal(blocked.reconciledBudgetKey, undefined);
+  assert.equal(blocked.plannedRemediations[0]!.status, 'skipped');
+  assert.equal(
+    blocked.plannedRemediations[0]!.result,
+    'Skipped: cannot enter approval without verified kube-system cluster UID and resource UID',
+  );
+  assert.ok(blocked.timeline.some((t) => t.status === 'warning' && t.detail.includes('kube-system cluster UID')));
+  await platform.resolveIncident(blocked.id);
+
+  // Part 2: reconcileInterruptedIncidents on startup backfills valid unclaimed approvals and invalidates duplicate or unverified rows.
+  const storedConn = store.get(connectorId)!;
+  const pb = platform.playbooks().find((p) => p.id === 'builtin-k8s-workload-recovery')!;
+  const configHash = computeConnectorConfigHash(storedConn);
+  const pbFingerprint = computePlaybookFingerprint(pb);
+
+  const makeLegacyApproval = (
+    id: string,
+    opts: {
+      resourceUid: string;
+      clusterUid?: string;
+      connectorConfigHash?: string;
+      playbookFingerprint?: string;
+      reconciledBudgetKey?: string;
+    },
+  ): Incident => ({
+    id,
+    version: 1,
+    entityId: wlEntity.id,
+    canonicalTargetKey: `k8s:conn:${connectorId}:prod:Deployment:${id}`,
+    ...(opts.reconciledBudgetKey ? { reconciledBudgetKey: opts.reconciledBudgetKey } : {}),
+    correlatedEntityIds: [],
+    entityName: id,
+    entityKind: 'workload',
+    group: 'prod',
+    connectorId,
+    connectorType: 'kubernetes',
+    playbookId: pb.id,
+    playbookName: pb.name,
+    mode: 'approval_required',
+    status: 'awaiting_approval',
+    severity: 'high',
+    triggerReason: 'Pre-upgrade approval',
+    attemptCount: 0,
+    openedAt: new Date(clockMs).toISOString(),
+    updatedAt: new Date(clockMs).toISOString(),
+    restored: false,
+    timeline: [],
+    plannedRemediations: [
+      {
+        stepId: 'rollback-deployment',
+        action: 'k8s_rollback_deployment',
+        title: 'Rollback deployment',
+        target: `prod/${id}`,
+        rationale: 'Bad rollout',
+        status: 'pending_approval',
+        executionPlan: {
+          operationId: `op-${id}`,
+          clusterName: storedConn.name,
+          ...(opts.clusterUid ? { clusterUid: opts.clusterUid } : {}),
+          connectorId,
+          namespace: 'prod',
+          resourceKind: 'Deployment',
+          resourceName: id,
+          resourceUid: opts.resourceUid,
+          expectedResourceVersion: '100',
+          restoredImages: ['api:v1'],
+          diffSummary: [],
+          capturedAt: new Date(clockMs).toISOString(),
+          expiresAt: new Date(clockMs + 60 * 60_000).toISOString(),
+          playbookId: pb.id,
+          ...(opts.connectorConfigHash ? { connectorConfigHash: opts.connectorConfigHash } : {}),
+          ...(opts.playbookFingerprint ? { playbookFingerprint: opts.playbookFingerprint } : {}),
+        },
+      },
+    ],
+  });
+
+  // Valid pre-upgrade row -> backfills reconciledBudgetKey
+  store.saveIncident(
+    makeLegacyApproval('inc-backfill-valid', {
+      resourceUid: 'uid-valid-1',
+      clusterUid: 'cluster-uid-test',
+      connectorConfigHash: configHash,
+      playbookFingerprint: pbFingerprint,
+    }),
+  );
+
+  // Already-claimed active incident for uid-conflict-1 + unclaimed duplicate row targeting same uid-conflict-1
+  store.saveIncident(
+    makeLegacyApproval('inc-conflict-owner', {
+      resourceUid: 'uid-conflict-1',
+      clusterUid: 'cluster-uid-test',
+      connectorConfigHash: configHash,
+      playbookFingerprint: pbFingerprint,
+      reconciledBudgetKey: 'k8s:cluster-uid-test:deployment:uid-conflict-1',
+    }),
+  );
+  store.saveIncident(
+    makeLegacyApproval('inc-conflict-dup', {
+      resourceUid: 'uid-conflict-1',
+      clusterUid: 'cluster-uid-test',
+      connectorConfigHash: configHash,
+      playbookFingerprint: pbFingerprint,
+    }),
+  );
+
+  // Unclaimed legacy row missing clusterUid -> invalidated on startup
+  store.saveIncident(
+    makeLegacyApproval('inc-missing-cluster-uid', {
+      resourceUid: 'uid-missing-cluster',
+      connectorConfigHash: configHash,
+      playbookFingerprint: pbFingerprint,
+    }),
+  );
+
+  // Unclaimed legacy row missing integrity fingerprints -> invalidated on startup
+  store.saveIncident(
+    makeLegacyApproval('inc-missing-fingerprints', {
+      resourceUid: 'uid-missing-fp',
+      clusterUid: 'cluster-uid-test',
+    }),
+  );
+
+  platform.start();
+
+  const validAfter = store.getIncident('inc-backfill-valid')!;
+  assert.equal(validAfter.status, 'awaiting_approval');
+  assert.equal(validAfter.reconciledBudgetKey, 'k8s:cluster-uid-test:deployment:uid-valid-1');
+  assert.equal(validAfter.plannedRemediations[0]!.status, 'pending_approval');
+
+  const ownerAfter = store.getIncident('inc-conflict-owner')!;
+  assert.equal(ownerAfter.status, 'awaiting_approval');
+  assert.equal(ownerAfter.reconciledBudgetKey, 'k8s:cluster-uid-test:deployment:uid-conflict-1');
+
+  const dupAfter = store.getIncident('inc-conflict-dup')!;
+  assert.equal(dupAfter.status, 'failed');
+  assert.equal(dupAfter.plannedRemediations[0]!.status, 'stale');
+  assert.match(
+    dupAfter.plannedRemediations[0]!.result ?? '',
+    /Invalidated on startup: target UID already claimed by active incident inc-conflict-owner/,
+  );
+
+  const missingClusterAfter = store.getIncident('inc-missing-cluster-uid')!;
+  assert.equal(missingClusterAfter.status, 'failed');
+  assert.equal(missingClusterAfter.plannedRemediations[0]!.status, 'stale');
+  assert.match(
+    missingClusterAfter.plannedRemediations[0]!.result ?? '',
+    /Invalidated on startup: pending approval plan lacks verified target UID or integrity fingerprints/,
+  );
+
+  const missingFpAfter = store.getIncident('inc-missing-fingerprints')!;
+  assert.equal(missingFpAfter.status, 'failed');
+  assert.equal(missingFpAfter.plannedRemediations[0]!.status, 'stale');
+});
+
+test('Round 8 / Astra P1-3: newer down observation arriving during async verifyWorkloadHealth aborts recovery and preserves awaiting_approval', async () => {
+  enableRemediation({ autoResolveOnRecovery: true });
+  currentSnapshot = {
+    entities: [
+      { id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'up', attributes: { Type: 'Deployment' } },
+    ],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+  const wlEntity = platform.topology().entities.find((e) => e.name === 'api')!;
+
+  const cachedSuccessMs = Date.parse(store.get(connectorId)!.lastSuccessAt!);
+  clockMs = cachedSuccessMs + 60_000;
+
+  let verifyInvoked = false;
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async verifyWorkloadHealth(ns, name, kind) {
+      verifyInvoked = true;
+      k8sCalls.push(`verifyWorkloadHealth:${ns}/${name}:${kind}`);
+      // While slow K8s verification is in-flight, a newer 'down' observation arrives in topology!
+      currentSnapshot = {
+        entities: [
+          { id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+        ],
+        links: [],
+      };
+      store.recordSuccess(connectorId, currentSnapshot, []);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      return {
+        healthy: true,
+        timedOut: false,
+        readyReplicas: 2,
+        updatedReplicas: 2,
+        desiredReplicas: 2,
+        failingReasons: [],
+        summary: 'Deployment prod/api briefly reported healthy',
+      };
+    },
+  };
+
+  currentInspection = makeWorkloadInspection({
+    clusterUid: 'cluster-uid-test',
+    desiredReplicas: 2,
+    readyReplicas: 1,
+    availableReplicas: 1,
+    unavailableReplicas: 1,
+    rolloutAt: new Date(clockMs - 5 * 60_000).toISOString(),
+  });
+
+  const paused = await platform.triggerTroubleshooting({
+    entityId: wlEntity.id,
+    playbookId: 'builtin-k8s-workload-recovery',
+    mode: 'approval_required',
+  });
+  assert.equal(paused.status, 'awaiting_approval');
+  assert.equal(paused.plannedRemediations[0]!.status, 'pending_approval');
+
+  // Advance connector last_success_at past incident.updatedAt/evidenceCapturedAt so scan() triggers live recovery verification
+  const freshSyncIso = new Date(clockMs + 120_000).toISOString();
+  const db = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    db.prepare('UPDATE connectors SET last_success_at = ? WHERE id = ?').run(freshSyncIso, connectorId);
+  } finally {
+    db.close();
+  }
+
+  const scanRes = await platform.scanMonitoring();
+  assert.equal(verifyInvoked, true, 'verifyWorkloadHealth must have been invoked');
+  assert.equal(scanRes.incidentsResolved, 0, 'newer down observation arriving mid-verification must abort auto-resolve');
+
+  const preserved = store.getIncident(paused.id)!;
+  assert.equal(preserved.status, 'awaiting_approval', 'awaiting_approval incident must be preserved');
+  assert.equal(preserved.plannedRemediations[0]!.status, 'pending_approval', 'pending rollback must NOT be skipped');
+});
+
+test('Round 8 / Astra P1-4: v6 -> v7 SQLite migration scrubs historical unredacted rem.result and viewer GET API returns [REDACTED]', async () => {
+  const v6Dir = mkdtempSync(join(tmpdir(), 'pv-mon-v6-scrub-'));
+  let v6Platform: Platform | undefined;
+  let v6Store: Store | undefined;
+  try {
+    // Seed a valid schema first, then downgrade user_version to 6 and inject a raw unredacted incident row directly in SQLite
+    const initStore = new Store(v6Dir);
+    initStore.close();
+
+    const rawSecret = 'legacy-secret-pw';
+    const rawIncident: Incident = {
+      id: 'inc-v6-secret',
+      version: 1,
+      entityId: 'conn1:workload:api',
+      correlatedEntityIds: [],
+      entityName: 'api',
+      entityKind: 'workload',
+      playbookId: BUILTIN_PLAYBOOKS[0]!.id,
+      playbookName: BUILTIN_PLAYBOOKS[0]!.name,
+      mode: 'approval_required',
+      status: 'investigated',
+      severity: 'high',
+      triggerReason: `CrashLoopBackOff with DB_PASSWORD=${rawSecret}`,
+      attemptCount: 0,
+      openedAt: '2026-12-30T18:00:00.000Z',
+      updatedAt: '2026-12-30T18:05:00.000Z',
+      restored: false,
+      lastError: `Error DB_PASSWORD=${rawSecret}`,
+      timeline: [
+        {
+          id: 'tl-v6-1',
+          timestamp: '2026-12-30T18:05:00.000Z',
+          phase: 'approval',
+          status: 'info',
+          title: 'Remediation skipped',
+          detail: `Skipped by bob: DB_PASSWORD=${rawSecret}`,
+        },
+      ],
+      plannedRemediations: [
+        {
+          stepId: 'rollback-deployment',
+          action: 'k8s_rollback_deployment',
+          title: 'Rollback deployment',
+          target: 'prod/api',
+          rationale: `Failed with DB_PASSWORD=${rawSecret}`,
+          status: 'skipped',
+          result: `Skipped by bob: DB_PASSWORD=${rawSecret}`,
+        },
+      ],
+    };
+
+    const rawDb = new DatabaseSync(join(v6Dir, 'platform-visualizer.db'));
+    try {
+      rawDb
+        .prepare(
+          'INSERT INTO incidents (id, entity_id, status, opened_at, updated_at, version, has_protected_remediation, incident) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          rawIncident.id,
+          rawIncident.entityId,
+          rawIncident.status,
+          rawIncident.openedAt,
+          rawIncident.updatedAt,
+          rawIncident.version,
+          0,
+          JSON.stringify(rawIncident),
+        );
+      rawDb.exec('PRAGMA user_version = 6;');
+    } finally {
+      rawDb.close();
+    }
+
+    // Re-open Store -> runs v7 migration
+    v6Store = new Store(v6Dir);
+    const verifyDb = new DatabaseSync(join(v6Dir, 'platform-visualizer.db'));
+    try {
+      const ver = verifyDb.prepare('PRAGMA user_version').get() as { user_version: number };
+      assert.equal(ver.user_version, 7, 'database must migrate to schema version 7');
+      const row = verifyDb.prepare('SELECT incident FROM incidents WHERE id = ?').get('inc-v6-secret') as {
+        incident: string;
+      };
+      assert.ok(!row.incident.includes(rawSecret), 'v7 migration must scrub raw secret from SQLite JSON');
+      assert.ok(row.incident.includes('[REDACTED]'), 'v7 migration must replace secret with [REDACTED]');
+    } finally {
+      verifyDb.close();
+    }
+
+    // Verify viewer GET /api/monitoring/incidents/:id returns [REDACTED] and zero raw secret
+    const prevRoleHeader = process.env.AUTH_PROXY_ROLE_HEADER;
+    process.env.AUTH_PROXY_ROLE_HEADER = 'x-role';
+    try {
+      v6Platform = new Platform(v6Store, new Map([['kubernetes', kubernetes]]), {
+        monitoring: { now: () => new Date(clockMs) },
+      });
+      const v6App = createApp(v6Platform, {
+        auth: { mode: 'proxy', userHeader: 'x-user' },
+      });
+      const viewerRes = await v6App.request('http://localhost/api/monitoring/incidents/inc-v6-secret', {
+        method: 'GET',
+        headers: { host: 'localhost', 'x-user': 'valerie', 'x-role': 'viewer' },
+      });
+      assert.equal(viewerRes.status, 200);
+      const viewerBody = await viewerRes.text();
+      assert.ok(!viewerBody.includes(rawSecret), 'viewer GET /api/monitoring/incidents/:id must not leak historical secret');
+      assert.ok(viewerBody.includes('[REDACTED]'), 'viewer GET /api/monitoring/incidents/:id must contain [REDACTED]');
+    } finally {
+      if (prevRoleHeader === undefined) {
+        delete process.env.AUTH_PROXY_ROLE_HEADER;
+      } else {
+        process.env.AUTH_PROXY_ROLE_HEADER = prevRoleHeader;
+      }
+    }
+  } finally {
+    await v6Platform?.stop();
+    v6Store?.close();
+    rmSync(v6Dir, { recursive: true, force: true });
+  }
 });

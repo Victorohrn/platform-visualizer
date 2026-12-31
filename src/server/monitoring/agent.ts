@@ -4251,7 +4251,34 @@ export async function runPlaybookAgent(
       }
 
       case 'approval_required': {
-        const plan = planned[0]?.executionPlan;
+        const k8sPlanned = incident.plannedRemediations.filter((rem) => rem.executionPlan !== undefined);
+        const missingIdentity = k8sPlanned.find(
+          (rem) => !rem.executionPlan?.clusterUid || !rem.executionPlan?.resourceUid,
+        );
+        if (missingIdentity) {
+          const skipNow = deps.now().toISOString();
+          const skipReason =
+            'Skipped: cannot enter approval without verified kube-system cluster UID and resource UID';
+          for (const rem of incident.plannedRemediations) {
+            if (rem.executionPlan) {
+              rem.status = 'skipped';
+              rem.result = skipReason;
+            }
+          }
+          incident.restored = false;
+          incident.resolvedAt = undefined;
+          appendTimeline(incident, skipNow, {
+            phase: 'decision',
+            status: 'warning',
+            title: 'Cluster or resource UID unverifiable',
+            detail: skipReason,
+          });
+          transitionIncident(incident, 'investigated', skipNow);
+          persistIncident(incident, deps);
+          return incident;
+        }
+
+        const plan = k8sPlanned[0]?.executionPlan;
         const plannedReconciledKey =
           plan?.clusterUid && plan.resourceUid
             ? `k8s:${plan.clusterUid}:${plan.resourceKind.toLowerCase()}:${plan.resourceUid}`
