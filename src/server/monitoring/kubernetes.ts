@@ -52,6 +52,12 @@ export interface KubernetesConnection {
   clusterUid?: string;
 }
 
+export interface BeforeDispatchContext {
+  projectedCordonedPercent?: number;
+  cordonedAfter?: number;
+  totalNodes?: number;
+}
+
 export interface MutationOptions {
   expectedUid?: string;
   expectedResourceVersion?: string;
@@ -61,7 +67,7 @@ export interface MutationOptions {
   actor: string;
   dryRun?: boolean;
   signal?: AbortSignal;
-  beforeDispatch?: () => void;
+  beforeDispatch?: (context?: BeforeDispatchContext) => void;
 }
 
 export interface RollbackOptions extends MutationOptions {
@@ -2507,11 +2513,12 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
 
         const totalNodes = Math.max(allNodes.length, 1);
         const alreadyCordonedCount = allNodes.filter((n) => n.spec?.unschedulable === true).length;
-        const projectedPercent = ((alreadyCordonedCount + 1) / totalNodes) * 100;
+        const cordonedAfter = alreadyCordonedCount + 1;
+        const projectedCordonedPercent = (cordonedAfter / totalNodes) * 100;
         const maxPercent = options.maxCordonedNodePercent ?? 25;
-        if (projectedPercent > maxPercent) {
+        if (projectedCordonedPercent > maxPercent) {
           throw new KubernetesClientError(
-            `Refusing to cordon node "${nodeName}": cordoning would make ${alreadyCordonedCount + 1}/${totalNodes} (${Math.round(projectedPercent)}%) nodes unschedulable, exceeding maxCordonedNodePercent (${maxPercent}%).`,
+            `Refusing to cordon node "${nodeName}": cordoning would make ${cordonedAfter}/${totalNodes} (${Math.round(projectedCordonedPercent)}%) nodes unschedulable, exceeding maxCordonedNodePercent (${maxPercent}%).`,
           );
         }
 
@@ -2537,7 +2544,11 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
           }),
         );
 
-        options.beforeDispatch?.();
+        options.beforeDispatch?.({
+          projectedCordonedPercent,
+          cordonedAfter,
+          totalNodes,
+        });
 
         try {
           await patchJson(
@@ -2737,7 +2748,9 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
               inspected.desiredReplicas > 0 &&
               totalReplicas === inspected.desiredReplicas &&
               inspected.updatedReplicas === inspected.desiredReplicas &&
+              inspected.availableReplicas === inspected.desiredReplicas &&
               inspected.readyReplicas === inspected.desiredReplicas &&
+              inspected.unavailableReplicas === 0 &&
               readyCurrentPodCount >= inspected.desiredReplicas &&
               (!inspected.updateRevisionName ||
                 !inspected.currentRevisionName ||
@@ -2824,6 +2837,16 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
         totalReplicas !== inspected.desiredReplicas
       ) {
         reasons.push(`total replicas ${totalReplicas} !== desired ${inspected.desiredReplicas}`);
+      }
+      if (workloadKind === 'StatefulSet') {
+        if (inspected.availableReplicas < inspected.desiredReplicas) {
+          reasons.push(`available replicas ${inspected.availableReplicas}/${inspected.desiredReplicas}`);
+        } else if (inspected.availableReplicas !== inspected.desiredReplicas) {
+          reasons.push(`available replicas ${inspected.availableReplicas} !== desired ${inspected.desiredReplicas}`);
+        }
+        if (inspected.unavailableReplicas > 0) {
+          reasons.push(`unavailable replicas ${inspected.unavailableReplicas} > 0`);
+        }
       }
       const currentRevisionPods = inspected.pods.filter(
         (p) => p.isCurrentRevision === true && !p.terminating,

@@ -4097,3 +4097,145 @@ test('Round 6 / Astra P1-9: persisted legacy awaiting_approval plans missing con
 
   assert.ok(!k8sCalls.some((c) => c.startsWith('rollbackDeployment') || c.startsWith('restartWorkload')));
 });
+
+test('Round 7 / Astra P1-5: mock cordon client without beforeDispatch context conservatively blocks PATCH when live maxCordonedNodePercent is tightened during dispatch', async () => {
+  enableRemediation({ maxCordonedNodePercent: 50 });
+  currentSnapshot = {
+    entities: [{ id: 'node:worker-1', kind: 'server', name: 'worker-1', status: 'down', attributes: {} }],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+
+  let patchesSent = 0;
+  k8sOps = {
+    ...makeFakeK8sOps(() => currentInspection, k8sCalls),
+    supportsBeforeDispatchHook: true,
+    async cordonNode(nodeName, opts) {
+      k8sCalls.push(`cordonNode:${nodeName}`);
+      store.saveMonitoringConfig({
+        ...store.getMonitoringConfig(),
+        maxCordonedNodePercent: 20,
+      });
+      // Mock client invokes beforeDispatch without projectedCordonedPercent context
+      opts.beforeDispatch?.();
+      patchesSent += 1;
+      return { nodeName, alreadyCordoned: false, summary: `Cordoned node ${nodeName}` };
+    },
+  };
+
+  const cordonPb = platform.createPlaybook({
+    name: 'Cordon Node Test',
+    description: 'Cordon unhealthy node',
+    instructions: '',
+    enabled: true,
+    mode: 'approval_required',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['server'], triggerStatus: ['down'] },
+    steps: [
+      { id: 's1', action: 'k8s_inspect_node', title: 'Inspect node', continueOnError: true },
+      { id: 's2', action: 'k8s_cordon_node', title: 'Cordon node', continueOnError: true },
+    ],
+  });
+
+  const nodeEntity = platform.topology().entities.find((e) => e.name === 'worker-1')!;
+  const paused = await platform.triggerTroubleshooting({
+    entityId: nodeEntity.id,
+    playbookId: cordonPb.id,
+    mode: 'approval_required',
+  });
+  assert.equal(paused.status, 'awaiting_approval');
+  const opId = paused.plannedRemediations[0]!.executionPlan!.operationId;
+
+  const res = await api(`incidents/${paused.id}/approve`, 'POST', { decision: 'approve' });
+  assert.equal(res.status, 409);
+  assert.match(await res.text(), /maxCordonedNodePercent/i);
+  assert.equal(patchesSent, 0, 'tightened maxCordonedNodePercent must block mock cordon before PATCH');
+  assert.equal(store.getRemediationLedgerOutcome(opId), 'skipped');
+  const after = store.getIncident(paused.id)!;
+  assert.equal(after.status, 'failed');
+  assert.equal(after.plannedRemediations[0]!.status, 'skipped');
+});
+
+test('Round 7 / Astra P1-6: approver skip and approval notes are redacted before persisting in rem.result, timeline, SQLite, and viewer API', async () => {
+  enableRemediation();
+  currentSnapshot = {
+    entities: [
+      {
+        id: 'workload:api',
+        kind: 'workload',
+        name: 'api',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment', Image: 'api:v2' },
+      },
+    ],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+  const wlEntity = platform.topology().entities.find((e) => e.name === 'api')!;
+
+  const rawPassword = 'supersecret-note-pw';
+  const rawJwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345';
+  const secretSkipNote = `skipping due to DB_PASSWORD=${rawPassword} and Bearer ${rawJwt}`;
+
+  // Case 1: Skip with credential-bearing note
+  const pausedSkip = await platform.triggerTroubleshooting({
+    entityId: wlEntity.id,
+    playbookId: 'builtin-k8s-workload-recovery',
+    mode: 'approval_required',
+  });
+  assert.equal(pausedSkip.status, 'awaiting_approval');
+
+  const skipRes = await api(`incidents/${pausedSkip.id}/approve`, 'POST', {
+    decision: 'skip',
+    note: secretSkipNote,
+  });
+  assert.equal(skipRes.status, 200);
+  const skippedIncident = (await skipRes.json()) as Incident;
+  const skippedResult = skippedIncident.plannedRemediations[0]!.result ?? '';
+  assert.match(skippedResult, /\[REDACTED\]/);
+  assert.ok(!skippedResult.includes(rawPassword), 'rem.result must not contain raw password');
+  assert.ok(!skippedResult.includes(rawJwt), 'rem.result must not contain raw JWT');
+
+  // Verify viewer-accessible GET /api/monitoring/incidents/:id response contains zero raw secrets
+  const getRes = await api(`incidents/${pausedSkip.id}`, 'GET');
+  assert.equal(getRes.status, 200);
+  const getBody = await getRes.text();
+  assert.ok(!getBody.includes(rawPassword), 'GET /api/monitoring/incidents/:id must not leak raw password');
+  assert.ok(!getBody.includes(rawJwt), 'GET /api/monitoring/incidents/:id must not leak raw JWT');
+
+  await platform.resolveIncident(pausedSkip.id);
+
+  // Case 2: Approve with credential-bearing note
+  const rawApproveSecret = 'approve-only-secret-token-999';
+  const pausedApprove = await platform.triggerTroubleshooting({
+    entityId: wlEntity.id,
+    playbookId: 'builtin-k8s-workload-recovery',
+    mode: 'approval_required',
+  });
+  assert.equal(pausedApprove.status, 'awaiting_approval');
+  const approveRes = await api(`incidents/${pausedApprove.id}/approve`, 'POST', {
+    decision: 'approve',
+    note: `approved with API_KEY=${rawApproveSecret}`,
+  });
+  assert.equal(approveRes.status, 200);
+  const approveGetBody = await (await api(`incidents/${pausedApprove.id}`, 'GET')).text();
+  assert.ok(!approveGetBody.includes(rawApproveSecret), 'approved incident API response must not leak raw API key');
+
+  // Verify raw SQLite rows in incidents AND audit_log contain zero raw secrets
+  const db = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    const incidentRows = db.prepare('SELECT incident FROM incidents').all() as { incident: string }[];
+    const allIncidentsText = incidentRows.map((r) => r.incident).join('\n');
+    assert.ok(!allIncidentsText.includes(rawPassword), 'SQLite incidents table must not store raw password');
+    assert.ok(!allIncidentsText.includes(rawJwt), 'SQLite incidents table must not store raw JWT');
+    assert.ok(!allIncidentsText.includes(rawApproveSecret), 'SQLite incidents table must not store raw approve API key');
+
+    const auditRows = db.prepare('SELECT detail, metadata FROM audit_log').all() as { detail: string; metadata: string | null }[];
+    const allAuditText = auditRows.map((r) => `${r.detail} ${r.metadata ?? ''}`).join('\n');
+    assert.ok(!allAuditText.includes(rawPassword), 'SQLite audit_log must not store raw password');
+    assert.ok(!allAuditText.includes(rawJwt), 'SQLite audit_log must not store raw JWT');
+    assert.ok(!allAuditText.includes(rawApproveSecret), 'SQLite audit_log must not store raw approve API key');
+  } finally {
+    db.close();
+  }
+});

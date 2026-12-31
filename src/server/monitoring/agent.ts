@@ -40,6 +40,7 @@ import {
   createKubernetesClient,
   normalizeClusterServerUrl,
   parseWorkloadKind,
+  type BeforeDispatchContext,
   type K8sEventSummary,
   type KubernetesOperations,
   type NodeInspection,
@@ -2941,10 +2942,12 @@ async function revalidateExecutionPlan(
 
 function assertDispatchAuthorized(
   plan: ExecutionPlan,
-  _remediation: PlannedRemediation,
+  remediation: PlannedRemediation,
   incident: Incident,
   deps: AgentDependencies,
   expectedClusterUid?: string,
+  dispatchContext?: BeforeDispatchContext,
+  initialMaxCordonedPercent?: number,
 ): void {
   if (deps.isCancelled?.(incident.id) || deps.signal?.aborted) {
     throw new Error('Playbook run was cancelled');
@@ -3073,6 +3076,30 @@ function assertDispatchAuthorized(
       'Mass outage circuit breaker is active; autonomous remediation dispatch blocked before PATCH.',
     );
   }
+
+  if (remediation.action === 'k8s_cordon_node') {
+    if (
+      dispatchContext?.projectedCordonedPercent !== undefined &&
+      dispatchContext.projectedCordonedPercent > config.maxCordonedNodePercent
+    ) {
+      const ratio =
+        dispatchContext.cordonedAfter !== undefined && dispatchContext.totalNodes !== undefined
+          ? `${dispatchContext.cordonedAfter}/${dispatchContext.totalNodes} (${Math.round(dispatchContext.projectedCordonedPercent)}%)`
+          : `${Math.round(dispatchContext.projectedCordonedPercent)}%`;
+      throw new MonitoringConflictError(
+        `Refusing to cordon node "${plan.resourceName}" before PATCH: cordoning would make ${ratio} nodes unschedulable, exceeding live maxCordonedNodePercent (${config.maxCordonedNodePercent}%).`,
+      );
+    }
+    if (
+      dispatchContext?.projectedCordonedPercent === undefined &&
+      initialMaxCordonedPercent !== undefined &&
+      config.maxCordonedNodePercent < initialMaxCordonedPercent
+    ) {
+      throw new MonitoringConflictError(
+        `Refusing to cordon node "${plan.resourceName}" before PATCH: live maxCordonedNodePercent was tightened from ${initialMaxCordonedPercent}% to ${config.maxCordonedNodePercent}% during dispatch.`,
+      );
+    }
+  }
 }
 
 async function executePlannedRemediation(
@@ -3085,7 +3112,7 @@ async function executePlannedRemediation(
   actorName: string,
   expectedClusterUid?: string,
   signal?: AbortSignal,
-  beforeDispatch?: () => void,
+  beforeDispatch?: (context?: BeforeDispatchContext) => void,
 ): Promise<{ summary: string; patchedGeneration?: number; restoredImmediately?: boolean }> {
   const action = remediation.action;
   const common = {
@@ -3569,15 +3596,32 @@ async function executeRemediationsAndConclude(
         let beforeDispatchHookInvoked = false;
         let patchDispatched = false;
         let enteredExecutePlanned = false;
+        const initialMaxCordonedPercent = preDispatchConfig.maxCordonedNodePercent;
 
-        const beforeDispatch = () => {
+        const beforeDispatch = (dispatchContext?: BeforeDispatchContext) => {
           beforeDispatchHookInvoked = true;
-          assertDispatchAuthorized(plan, remediation, incident, deps, expectedClusterUid);
+          assertDispatchAuthorized(
+            plan,
+            remediation,
+            incident,
+            deps,
+            expectedClusterUid,
+            dispatchContext,
+            initialMaxCordonedPercent,
+          );
           patchDispatched = true;
         };
 
         try {
-          assertDispatchAuthorized(plan, remediation, incident, deps, expectedClusterUid);
+          assertDispatchAuthorized(
+            plan,
+            remediation,
+            incident,
+            deps,
+            expectedClusterUid,
+            undefined,
+            initialMaxCordonedPercent,
+          );
           enteredExecutePlanned = true;
           const result = await executePlannedRemediation(
             remediation,
@@ -4182,6 +4226,7 @@ export async function resumePlaybookAgent(
   };
   const now = deps.now().toISOString();
   const actorLabel = deps.actor?.actor ?? 'operator';
+  const redactedNote = input.note ? redactText(input.note) : undefined;
 
   switch (input.decision) {
     case 'approve': {
@@ -4206,8 +4251,8 @@ export async function resumePlaybookAgent(
         phase: 'approval',
         status: 'ok',
         title: 'Remediation approved',
-        detail: input.note
-          ? `${actorLabel} approved remediation: ${input.note}`
+        detail: redactedNote
+          ? `${actorLabel} approved remediation: ${redactedNote}`
           : `${actorLabel} approved planned remediation.`,
       });
       persistIncident(incident, deps);
@@ -4236,15 +4281,15 @@ export async function resumePlaybookAgent(
       for (const rem of incident.plannedRemediations) {
         if (rem.status === 'pending_approval') {
           rem.status = 'skipped';
-          rem.result = input.note ? `Skipped by ${actorLabel}: ${input.note}` : `Skipped by ${actorLabel}`;
+          rem.result = redactedNote ? `Skipped by ${actorLabel}: ${redactedNote}` : `Skipped by ${actorLabel}`;
         }
       }
       appendTimeline(incident, now, {
         phase: 'approval',
         status: 'info',
         title: 'Remediation skipped',
-        detail: input.note
-          ? `${actorLabel} skipped remediation: ${input.note}`
+        detail: redactedNote
+          ? `${actorLabel} skipped remediation: ${redactedNote}`
           : `${actorLabel} skipped remediation and requested RCA only.`,
       });
       await maybeAttachRca(incident, playbook, state, deps);

@@ -3553,6 +3553,8 @@ test('Round 6 / Astra P1-5: DaemonSet and StatefulSet verification fails closed 
         replicas: 1,
         updatedReplicas: 1,
         readyReplicas: 1,
+        availableReplicas: 1,
+        unavailableReplicas: 0,
       },
     },
   ];
@@ -3878,5 +3880,212 @@ test('Round 6 / Astra P1-3 & Fable minor: pre-PATCH conflict, HPA refusal, and p
     .listAuditEvents(50)
     .find((e) => e.action === 'monitoring.remediation.outcome' && e.metadata?.operationId === opNoop);
   assert.equal(noopAudit?.metadata?.patchDispatched, false, 'no-op uncordon audit must record patchDispatched=false');
+  await platform.stop();
+});
+
+test('Round 7 / Astra P1-4: StatefulSet verifyWorkloadHealth requires availableReplicas === desiredReplicas and unavailableReplicas === 0', async () => {
+  const state = createBadImageRolloutState();
+  state.statefulSets = [
+    {
+      metadata: { name: 'db', namespace: 'prod', uid: 'sts-uid-avail', resourceVersion: '60', generation: 2 },
+      spec: {
+        replicas: 2,
+        selector: { matchLabels: { app: 'db' } },
+        template: { spec: { containers: [{ name: 'pg', image: 'postgres:16.2' }] } },
+      },
+      status: {
+        observedGeneration: 2,
+        replicas: 2,
+        updatedReplicas: 2,
+        readyReplicas: 2,
+        currentRevision: 'db-rev2',
+        updateRevision: 'db-rev2',
+      },
+    },
+  ];
+  state.pods.push(
+    {
+      metadata: {
+        name: 'db-0',
+        namespace: 'prod',
+        uid: 'pod-db-avail-0',
+        labels: { app: 'db', 'controller-revision-hash': 'db-rev2' },
+        ownerReferences: [{ kind: 'StatefulSet', name: 'db', uid: 'sts-uid-avail', controller: true }],
+      },
+      status: {
+        phase: 'Running',
+        containerStatuses: [{ name: 'pg', image: 'postgres:16.2', ready: true, restartCount: 0, state: { running: {} } }],
+      },
+    },
+    {
+      metadata: {
+        name: 'db-1',
+        namespace: 'prod',
+        uid: 'pod-db-avail-1',
+        labels: { app: 'db', 'controller-revision-hash': 'db-rev2' },
+        ownerReferences: [{ kind: 'StatefulSet', name: 'db', uid: 'sts-uid-avail', controller: true }],
+      },
+      status: {
+        phase: 'Running',
+        containerStatuses: [{ name: 'pg', image: 'postgres:16.2', ready: true, restartCount: 0, state: { running: {} } }],
+      },
+    },
+  );
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig-sts-avail.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, kubeconfig: '', context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  // Case 1: availableReplicas omitted (undefined) -> must NOT default to readyReplicas; verification fails
+  const inspectedMissing = await client.inspectWorkload('prod', 'db', 'StatefulSet');
+  assert.equal(inspectedMissing.availableReplicas, 0);
+  assert.equal(inspectedMissing.unavailableReplicas, 2);
+  const resMissing = await client.verifyWorkloadHealth('prod', 'db', 'StatefulSet', {
+    timeoutMs: 80,
+    pollIntervalMs: 20,
+    expectedGeneration: 2,
+    expectedUid: 'sts-uid-avail',
+  });
+  assert.equal(resMissing.healthy, false, 'omitted availableReplicas must fail StatefulSet verification');
+  assert.ok(resMissing.failingReasons.some((r) => r.includes('available replicas 0/2')));
+
+  // Case 2: availableReplicas < desiredReplicas (1 < 2) -> fails
+  state.statefulSets[0]!.status.availableReplicas = 1;
+  state.statefulSets[0]!.status.unavailableReplicas = 1;
+  const resPartial = await client.verifyWorkloadHealth('prod', 'db', 'StatefulSet', {
+    timeoutMs: 80,
+    pollIntervalMs: 20,
+    expectedGeneration: 2,
+    expectedUid: 'sts-uid-avail',
+  });
+  assert.equal(resPartial.healthy, false, 'availableReplicas < desiredReplicas must fail StatefulSet verification');
+  assert.ok(resPartial.failingReasons.some((r) => r.includes('available replicas 1/2')));
+  assert.ok(resPartial.failingReasons.some((r) => r.includes('unavailable replicas 1 > 0')));
+
+  // Case 3: availableReplicas === desiredReplicas BUT unavailableReplicas > 0 -> fails
+  state.statefulSets[0]!.status.availableReplicas = 2;
+  state.statefulSets[0]!.status.unavailableReplicas = 1;
+  const resUnavailable = await client.verifyWorkloadHealth('prod', 'db', 'StatefulSet', {
+    timeoutMs: 80,
+    pollIntervalMs: 20,
+    expectedGeneration: 2,
+    expectedUid: 'sts-uid-avail',
+  });
+  assert.equal(resUnavailable.healthy, false, 'unavailableReplicas > 0 must fail StatefulSet verification');
+  assert.ok(resUnavailable.failingReasons.some((r) => r.includes('unavailable replicas 1 > 0')));
+
+  // Case 4: availableReplicas === desiredReplicas && unavailableReplicas === 0 -> passes
+  state.statefulSets[0]!.status.availableReplicas = 2;
+  state.statefulSets[0]!.status.unavailableReplicas = 0;
+  const resHealthy = await client.verifyWorkloadHealth('prod', 'db', 'StatefulSet', {
+    timeoutMs: 200,
+    pollIntervalMs: 20,
+    expectedGeneration: 2,
+    expectedUid: 'sts-uid-avail',
+  });
+  assert.equal(resHealthy.healthy, true, 'StatefulSet with availableReplicas === desired and unavailableReplicas === 0 must verify healthy');
+});
+
+test('Round 7 / Astra P1-5: lowering maxCordonedNodePercent during cordonNode /api/v1/nodes discovery blocks PATCH inside beforeDispatch with zero PATCHes and skipped ledger', async () => {
+  const state = createBadImageRolloutState();
+  state.kubeSystemUid = 'uid-p15-cordon';
+  state.nodes = [
+    {
+      metadata: { name: 'worker-1', uid: 'node-uid-w1', resourceVersion: '30' },
+      spec: { unschedulable: false },
+      status: { conditions: [{ type: 'Ready', status: 'False', reason: 'KubeletNotReady' }] },
+    },
+    {
+      metadata: { name: 'worker-2', uid: 'node-uid-w2', resourceVersion: '31' },
+      spec: { unschedulable: false },
+      status: { conditions: [{ type: 'Ready', status: 'True' }] },
+    },
+    {
+      metadata: { name: 'worker-3', uid: 'node-uid-w3', resourceVersion: '32' },
+      spec: { unschedulable: false },
+      status: { conditions: [{ type: 'Ready', status: 'True' }] },
+    },
+    {
+      metadata: { name: 'worker-4', uid: 'node-uid-w4', resourceVersion: '33' },
+      spec: { unschedulable: false },
+      status: { conditions: [{ type: 'Ready', status: 'True' }] },
+    },
+  ];
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig-p15-cordon.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+
+  const snapshot: Snapshot = {
+    entities: [{ id: 'node:worker-1', kind: 'server', name: 'worker-1', status: 'down' }],
+    links: [],
+  };
+
+  const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot, { autonomousPlaybook: false });
+  store.saveMonitoringConfig({
+    ...DEFAULT_MONITORING_CONFIG,
+    remediationEnabled: true,
+    maxCordonedNodePercent: 50,
+    maxAttemptsPerEntity: 3,
+    maxMutationsPerHour: 10,
+  });
+
+  const cordonPb = platform.createPlaybook({
+    name: 'Cordon NotReady Node',
+    description: 'Cordon an unhealthy node',
+    instructions: '',
+    enabled: true,
+    mode: 'approval_required',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['server'], triggerStatus: ['down'] },
+    steps: [
+      { id: 's1', action: 'k8s_inspect_node', title: 'Inspect node', continueOnError: true },
+      { id: 's2', action: 'k8s_cordon_node', title: 'Cordon node', continueOnError: true },
+    ],
+  });
+
+  const nodeEntityId = platform.topology().entities.find((e) => e.kind === 'server')!.id;
+  const paused = await platform.triggerTroubleshooting({
+    entityId: nodeEntityId,
+    playbookId: cordonPb.id,
+    mode: 'approval_required',
+  });
+  assert.equal(paused.status, 'awaiting_approval');
+  const opId = paused.plannedRemediations[0]!.executionPlan!.operationId;
+
+  // Lower live maxCordonedNodePercent from 50 -> 20 while cordonNode awaits GET /api/v1/nodes.
+  // Projected cordoned ratio is 1/4 = 25% (allowed by stale 50%, forbidden by live 20%).
+  let nodesListSeen = 0;
+  state.onGet = (path) => {
+    if (path === '/api/v1/nodes') {
+      nodesListSeen += 1;
+      store.saveMonitoringConfig({
+        ...store.getMonitoringConfig(),
+        maxCordonedNodePercent: 20,
+      });
+    }
+  };
+
+  await assert.rejects(
+    () => platform.approveRemediation(paused.id, { decision: 'approve' }),
+    /maxCordonedNodePercent.*20%/i,
+  );
+  state.onGet = undefined;
+
+  assert.equal(nodesListSeen, 1, 'cordonNode must have queried /api/v1/nodes before beforeDispatch');
+  assert.equal(state.patches.length, 0, 'beforeDispatch must block cordon PATCH with zero PATCHes sent');
+  assert.equal(store.getRemediationLedgerOutcome(opId), 'skipped', 'blocked cordon must record skipped in ledger');
+
+  const stored = store.getIncident(paused.id)!;
+  assert.equal(stored.status, 'failed', 'pre-PATCH cordon block must NOT mark incident remediated_unverified');
+  assert.equal(stored.plannedRemediations[0]!.status, 'skipped', 'pre-PATCH cordon block must NOT mark remediation uncertain');
+  const audit = store
+    .listAuditEvents(50)
+    .find((e) => e.action === 'monitoring.remediation.outcome' && e.metadata?.operationId === opId);
+  assert.equal(audit?.metadata?.patchDispatched, false);
+  assert.equal(audit?.metadata?.uncertain, false);
   await platform.stop();
 });
