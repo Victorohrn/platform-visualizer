@@ -7624,6 +7624,7 @@ test('Round 13 / Astra R12 P1-4: unrelated Linux connector sync cannot mask stal
         name: nodeName,
         clusterUid: 'cluster-uid-1',
         uid: 'node-uid-worker-1',
+        machineId: 'worker-1',
         resourceVersion: uncordonedA ? '11' : '10',
         ready,
         unschedulable: !uncordonedA,
@@ -7759,6 +7760,7 @@ test('Round 13 / Astra R12 P1-4: unrelated Linux connector sync cannot mask stal
         name: nodeName,
         clusterUid: 'cluster-uid-1',
         uid: 'node-uid-worker-1',
+        machineId: 'worker-1',
         resourceVersion: uncordonedB ? '21' : '20',
         ready: true,
         unschedulable: !uncordonedB,
@@ -8344,6 +8346,7 @@ test('Round 14 / Astra R13 P1-3: fresh K8s snapshot omitting node entity (warnin
         name: nodeName,
         clusterUid: 'cluster-uid-1',
         uid: 'node-uid-worker-1',
+        machineId: 'worker-1',
         resourceVersion: uncordonedA ? '11' : '10',
         ready,
         unschedulable: !uncordonedA,
@@ -8458,6 +8461,7 @@ test('Round 14 / Astra R13 P1-3: fresh K8s snapshot omitting node entity (warnin
         name: nodeName,
         clusterUid: 'cluster-uid-1',
         uid: 'node-uid-worker-1',
+        machineId: 'worker-1',
         resourceVersion: uncordonedB ? '21' : '20',
         ready: true,
         unschedulable: !uncordonedB,
@@ -11314,6 +11318,7 @@ test('Round 19 / Astra R18 P0-2: merged Linux+K8s server binds Node name strictl
         name: nodeName,
         clusterUid: 'cluster-uid-r19-node',
         uid: `node-uid-${nodeName}`,
+        machineId: 'm-r19',
         resourceVersion: '10',
         ready: nodeReady,
         unschedulable: nodeUnschedulable,
@@ -12170,6 +12175,7 @@ test('Round 20 / Astra R19 P1-3: approval revalidation rejects with 409 stale an
         clusterUid: 'cluster-uid-test',
         clusterKey: 'k8s-cluster:cluster-uid-test',
         uid: 'uid-w1',
+        machineId: 'm-1',
         resourceVersion: '10',
         ready: false,
         unschedulable: false,
@@ -12319,6 +12325,7 @@ test('Round 20 / Astra R19 P1-4: healthy Node on cluster A refuses immediate res
         clusterUid: 'cluster-a-uid',
         clusterKey: 'k8s-cluster:cluster-a-uid',
         uid: 'uid-w14',
+        machineId: 'm-14',
         resourceVersion: '11',
         ready: true,
         unschedulable: false,
@@ -12584,4 +12591,438 @@ test('Round 20 / Astra R19 P1-6 & Fable R19 P1: scanMonitoring scales with 150 f
     scanDurationMs < 1500,
     `scanMonitoring() must complete quickly for 150 failing Nodes + 2000 workloads (took ${scanDurationMs.toFixed(1)}ms)`,
   );
+});
+
+test('Round 21 / Astra R20 P0-1: legacy Node snapshot without k8s-node-uid refuses replacement UID adoption and cordon when live inspectNode machineId drifts before snapshot refreshes', async () => {
+  enableRemediation({ maxCordonedNodePercent: 50 });
+  makeAutonomousPlaybooks();
+
+  currentSnapshot = {
+    entities: [
+      {
+        id: 'cluster',
+        kind: 'cluster',
+        name: 'prod-k8s',
+        status: 'up',
+        keys: ['k8s-cluster:cluster-uid-test'],
+        attributes: { 'API server': 'https://k8s.prod:6443' },
+      },
+      {
+        id: 'node:worker-r21-p01',
+        kind: 'server',
+        name: 'worker-r21-p01',
+        status: 'down',
+        keys: ['machine-id:m-old'],
+      },
+    ],
+    links: [{ from: 'cluster', to: 'node:worker-r21-p01', relation: 'runs_on' }],
+  };
+  platform.receive(connectorId, currentSnapshot);
+  await platform.waitForMonitoringIdle();
+
+  const nodeEntity = platform.topology().entities.find((e) => e.name === 'worker-r21-p01')!;
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async getClusterIdentity() {
+      return { clusterUid: 'cluster-uid-test', clusterKey: 'k8s-cluster:cluster-uid-test' };
+    },
+    async inspectNode(nodeName) {
+      k8sCalls.push(`inspectNode:${nodeName}`);
+      // Live cluster already replaced worker-r21-p01 with a different machineId before snapshot refreshed!
+      return {
+        name: nodeName,
+        clusterUid: 'cluster-uid-test',
+        clusterKey: 'k8s-cluster:cluster-uid-test',
+        uid: 'node-uid-replacement',
+        machineId: 'm-new',
+        resourceVersion: '10',
+        ready: false,
+        unschedulable: false,
+        isControlPlane: false,
+        conditions: [{ type: 'Ready', status: 'False' }],
+        failingConditions: [{ type: 'Ready', status: 'False' }],
+        taints: [],
+        capacity: {},
+        allocatable: {},
+        pods: [],
+        summary: `Node ${nodeName}: NotReady`,
+      };
+    },
+  };
+
+  const inc = await platform.triggerTroubleshooting({
+    entityId: nodeEntity.id,
+    playbookId: 'builtin-k8s-node-triage',
+    mode: 'autonomous',
+  });
+
+  assert.equal(
+    inc.inspectedTarget?.resourceUid,
+    undefined,
+    'buildInspectedTarget must NOT adopt replacement node UID when live machineId does not match pinnedNodeIdentityKeys',
+  );
+  assert.deepEqual(inc.inspectedTarget?.pinnedNodeIdentityKeys, ['machine-id:m-old']);
+  assert.equal(inc.plannedRemediations.length, 0, 'planRemediations must refuse cordon on replacement node');
+  assert.ok(!k8sCalls.some((c) => c.startsWith('cordonNode')), '0 cordonNode PATCHes on machineId drift');
+  assert.equal(inc.status, 'investigated', 'incident must stay investigated when replacement node is detected');
+});
+
+test('Round 21 / Astra R20 P1-2: executed Node uncordon passing live verification is contradicted during RCA when newer snapshot drifts node UID or cluster UID', async () => {
+  enableRemediation({ sendTelemetryToAi: true, autoResolveOnRecovery: true });
+  platform.saveAdvisorConfig({ provider: 'openai', model: 'gpt-4.1', apiKey: 'sk-test-r21-p1-2' });
+
+  const uncordonPb = platform.createPlaybook({
+    name: 'Autonomous Node Uncordon R21 P1-2',
+    description: 'Uncordon node and generate RCA',
+    instructions: '',
+    enabled: true,
+    mode: 'autonomous',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['server'], triggerStatus: ['down'] },
+    steps: [
+      { id: 's1', action: 'k8s_inspect_node', title: 'Inspect node', continueOnError: true },
+      { id: 's2', action: 'k8s_uncordon_node', title: 'Uncordon node', continueOnError: true },
+      { id: 's3', action: 'generate_rca', title: 'Generate RCA', continueOnError: true },
+    ],
+  });
+
+  const makeNodeSnap = (
+    nodeName: string,
+    clusterUid: string,
+    nodeUid: string,
+    machineId: string,
+    status: 'down' | 'up',
+  ): Snapshot => ({
+    entities: [
+      {
+        id: 'cluster',
+        kind: 'cluster',
+        name: 'prod-k8s',
+        status: 'up',
+        keys: [`k8s-cluster:${clusterUid}`],
+        attributes: { 'API server': 'https://k8s.prod:6443' },
+      },
+      {
+        id: `node:${nodeName}`,
+        kind: 'server',
+        name: nodeName,
+        status,
+        keys: [`k8s-node-uid:${nodeUid}`, `machine-id:${machineId}`],
+      },
+    ],
+    links: [{ from: 'cluster', to: `node:${nodeName}`, relation: 'runs_on' }],
+  });
+
+  const scenarios = [
+    {
+      label: 'replacement node UID in newer snapshot',
+      nodeName: 'worker-r21-p12-a',
+      rcaSnap: makeNodeSnap('worker-r21-p12-a', 'cluster-a-uid', 'node-uid-2', 'm-1', 'up'),
+    },
+    {
+      label: 'drifted cluster UID in newer snapshot',
+      nodeName: 'worker-r21-p12-b',
+      rcaSnap: makeNodeSnap('worker-r21-p12-b', 'cluster-b-uid', 'node-uid-1', 'm-1', 'up'),
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    currentSnapshot = makeNodeSnap(scenario.nodeName, 'cluster-a-uid', 'node-uid-1', 'm-1', 'down');
+    platform.receive(connectorId, currentSnapshot);
+    await platform.waitForMonitoringIdle();
+    const nodeEntity = platform.topology().entities.find((e) => e.name === scenario.nodeName)!;
+    clockMs = Date.parse(store.get(connectorId)!.lastSuccessAt!) + 60_000;
+
+    let uncordoned = false;
+    let rcaInjected = false;
+    const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+    k8sOps = {
+      ...baseOps,
+      async getClusterIdentity() {
+        return { clusterUid: 'cluster-a-uid', clusterKey: 'k8s-cluster:cluster-a-uid' };
+      },
+      async inspectNode(nodeName) {
+        return {
+          name: nodeName,
+          clusterUid: 'cluster-a-uid',
+          clusterKey: 'k8s-cluster:cluster-a-uid',
+          uid: 'node-uid-1',
+          machineId: 'm-1',
+          resourceVersion: uncordoned ? '11' : '10',
+          ready: true,
+          unschedulable: !uncordoned,
+          isControlPlane: false,
+          cordonedByPlatformVisualizer: !uncordoned,
+          conditions: [{ type: 'Ready', status: 'True' }],
+          failingConditions: [],
+          taints: [],
+          capacity: {},
+          allocatable: {},
+          pods: [],
+          summary: `Node ${nodeName}: Ready`,
+        };
+      },
+      async uncordonNode(nodeName) {
+        uncordoned = true;
+        return { nodeName, alreadySchedulable: false, summary: `Uncordoned ${nodeName}` };
+      },
+    };
+
+    aiResponder = () => {
+      rcaInjected = true;
+      currentSnapshot = scenario.rcaSnap;
+      platform.receive(connectorId, scenario.rcaSnap);
+      const newerIso = new Date(clockMs + 30_000).toISOString();
+      const db = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+      try {
+        db.prepare('UPDATE connectors SET last_success_at = ?, last_attempt_at = ? WHERE id = ?').run(
+          newerIso,
+          newerIso,
+          connectorId,
+        );
+      } finally {
+        db.close();
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: `Node ${scenario.nodeName} uncordoned. Service health was verified restored.`,
+                  rootCause: 'Node remained cordoned after maintenance.',
+                  preventiveActions: ['Automate post-maintenance uncordon checks.'],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    };
+
+    const res = await platform.triggerTroubleshooting({
+      entityId: nodeEntity.id,
+      playbookId: uncordonPb.id,
+      mode: 'autonomous',
+    });
+
+    assert.equal(uncordoned, true, `${scenario.label}: uncordon must execute`);
+    assert.equal(rcaInjected, true, `${scenario.label}: RCA hook must inject drifted snapshot`);
+    assert.equal(
+      res.status,
+      'remediated_unverified',
+      `${scenario.label}: getExecutedPlanContradiction must prevent resolved`,
+    );
+    assert.equal(res.restored, false, `${scenario.label}: restored must be false`);
+    assert.equal(res.resolvedAt, undefined, `${scenario.label}: resolvedAt must be undefined`);
+    assert.ok(
+      res.timeline.some(
+        (t) => t.status === 'warning' && t.title === 'Recovery contradicted by newer topology evidence',
+      ),
+      `${scenario.label}: timeline must record contradiction warning`,
+    );
+    await platform.resolveIncident(res.id);
+  }
+});
+
+test('Round 21 / Fable R20 P1-1: clusterUidUnverifiedAtOpen blocks mutations with warning timeline (even diagnostic-only), stays investigated while cluster UID missing, and auto-resolves once cluster UID & live health recover', async () => {
+  enableRemediation({ autoResolveOnRecovery: true, cooldownMinutes: 1 });
+  makeAutonomousPlaybooks();
+
+  const updateConnSuccess = (iso: string) => {
+    const db = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+    try {
+      db.prepare('UPDATE connectors SET last_success_at = ?, last_attempt_at = ? WHERE id = ?').run(
+        iso,
+        iso,
+        connectorId,
+      );
+    } finally {
+      db.close();
+    }
+  };
+
+  const makeWorkloadSnap = (clusterKeys: string[], status: 'down' | 'up'): Snapshot => ({
+    entities: [
+      {
+        id: 'cluster',
+        kind: 'cluster',
+        name: 'prod-k8s',
+        status: 'up',
+        keys: clusterKeys,
+        attributes: { 'API server': 'https://k8s.prod:6443' },
+      },
+      {
+        id: 'workload:dep-uid-api',
+        kind: 'workload',
+        name: 'api',
+        group: 'prod',
+        status,
+        attributes: { Type: 'Deployment', 'Pods ready': status === 'up' ? '2 of 2' : '0 of 2' },
+      },
+    ],
+    links: [{ from: 'workload:dep-uid-api', to: 'cluster', relation: 'part_of' }],
+  });
+
+  const diagPlaybook = platform.createPlaybook({
+    name: 'Diagnostic Only R21 P1-1',
+    description: 'Diagnostic-only workload inspection',
+    instructions: '',
+    enabled: true,
+    mode: 'autonomous',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['workload'], triggerStatus: ['down'] },
+    steps: [
+      { id: 'd1', action: 'k8s_inspect_workload', title: 'Inspect workload', continueOnError: true },
+    ],
+  });
+
+  // 1. Open incident from snapshot with cluster entity keys: [] -> clusterUidUnverifiedAtOpen: true
+  currentSnapshot = makeWorkloadSnap([], 'down');
+  platform.receive(connectorId, currentSnapshot);
+  await platform.waitForMonitoringIdle();
+  const wlEntity = platform.topology().entities.find((e) => e.name === 'api')!;
+  clockMs = Date.parse(store.get(connectorId)!.lastSuccessAt!) + 60_000;
+
+  let verifyHealthy = false;
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async getClusterIdentity() {
+      return { clusterUid: 'cluster-uid-test', clusterKey: 'k8s-cluster:cluster-uid-test' };
+    },
+    async inspectWorkload(ns, name, kind) {
+      k8sCalls.push(`inspectWorkload:${ns}/${name}:${kind}`);
+      return makeWorkloadInspection({
+        namespace: ns,
+        name,
+        workloadKind: kind,
+        uid: 'dep-uid-api',
+        clusterUid: 'cluster-uid-test',
+        readyReplicas: verifyHealthy ? 2 : 0,
+        availableReplicas: verifyHealthy ? 2 : 0,
+        unavailableReplicas: verifyHealthy ? 0 : 2,
+        failingReasons: verifyHealthy ? [] : ['CrashLoopBackOff'],
+      });
+    },
+    async verifyWorkloadHealth(ns, name, kind) {
+      k8sCalls.push(`verifyWorkloadHealth:${ns}/${name}:${kind}`);
+      return {
+        healthy: verifyHealthy,
+        timedOut: !verifyHealthy,
+        observedGeneration: 3,
+        generation: 3,
+        readyReplicas: verifyHealthy ? 2 : 0,
+        updatedReplicas: 2,
+        desiredReplicas: 2,
+        summary: verifyHealthy ? 'Deployment prod/api healthy (2/2)' : 'Unhealthy',
+        failingReasons: verifyHealthy ? [] : ['CrashLoopBackOff'],
+        resourceUid: 'dep-uid-api',
+        clusterUid: 'cluster-uid-test',
+      };
+    },
+  };
+
+  // First verify diagnostic-only playbook ALSO records the warning timeline entry
+  const diagInc = await platform.triggerTroubleshooting({
+    entityId: wlEntity.id,
+    playbookId: diagPlaybook.id,
+    mode: 'autonomous',
+  });
+  assert.equal(diagInc.inspectedTarget?.clusterUidUnverifiedAtOpen, true);
+  assert.equal(diagInc.status, 'investigated');
+  assert.ok(
+    diagInc.timeline.some(
+      (t) =>
+        t.phase === 'decision' &&
+        t.status === 'warning' &&
+        t.title === 'Cluster identity unverified at incident open',
+    ),
+    'diagnostic-only playbook must record Cluster identity unverified at incident open warning',
+  );
+  await platform.resolveIncident(diagInc.id);
+
+  // Now run full autonomous recovery playbook -> must refuse mutations (0 PATCHes) & record warning
+  k8sCalls.length = 0;
+  clockMs += 10_000;
+  const inc = await platform.triggerTroubleshooting({
+    entityId: wlEntity.id,
+    playbookId: 'builtin-k8s-workload-recovery',
+    mode: 'autonomous',
+  });
+  assert.equal(inc.status, 'investigated');
+  assert.equal(inc.inspectedTarget?.clusterUidUnverifiedAtOpen, true);
+  assert.equal(inc.inspectedTarget?.clusterUid, undefined);
+  assert.equal(inc.plannedRemediations.length, 0);
+  assert.ok(
+    !k8sCalls.some(
+      (c) =>
+        c.startsWith('rollbackDeployment') ||
+        c.startsWith('restartWorkload') ||
+        c.startsWith('scaleWorkload'),
+    ),
+    'must execute 0 mutation PATCHes when clusterUidUnverifiedAtOpen is true',
+  );
+  assert.ok(
+    inc.timeline.some(
+      (t) =>
+        t.phase === 'decision' &&
+        t.status === 'warning' &&
+        t.title === 'Cluster identity unverified at incident open',
+    ),
+    'recovery playbook must record Cluster identity unverified at incident open warning',
+  );
+
+  // 2. Fresh sync reporting workload 'up' but STILL lacking k8s-cluster: -> MUST stay investigated!
+  verifyHealthy = true;
+  const noUidIso = new Date(Date.parse(inc.updatedAt) + 30_000).toISOString();
+  clockMs = Date.parse(noUidIso) + 5_000;
+  currentSnapshot = makeWorkloadSnap([], 'up');
+  platform.receive(connectorId, currentSnapshot);
+  await platform.waitForMonitoringIdle();
+  updateConnSuccess(noUidIso);
+
+  const scanStillMissingUid = await platform.scanMonitoring();
+  await platform.waitForMonitoringIdle();
+  assert.equal(
+    scanStillMissingUid.incidentsResolved,
+    0,
+    'fresh sync still lacking k8s-cluster: must NOT resolve clusterUidUnverifiedAtOpen incident',
+  );
+  assert.equal(store.getIncident(inc.id)!.status, 'investigated');
+
+  // 3. Fresh sync carrying k8s-cluster:cluster-uid-test + workload 'up' + healthy live verifyWorkloadHealth -> resolves cleanly!
+  const withUidIso = new Date(Date.parse(noUidIso) + 30_000).toISOString();
+  clockMs = Date.parse(withUidIso) + 5_000;
+  currentSnapshot = makeWorkloadSnap(['k8s-cluster:cluster-uid-test'], 'up');
+  platform.receive(connectorId, currentSnapshot);
+  await platform.waitForMonitoringIdle();
+  updateConnSuccess(withUidIso);
+
+  const scanRecovered = await platform.scanMonitoring();
+  await platform.waitForMonitoringIdle();
+  assert.equal(
+    scanRecovered.incidentsResolved,
+    1,
+    'fresh sync with verified k8s-cluster: UID + live health must resolve clusterUidUnverifiedAtOpen incident',
+  );
+  const resolvedInc = store.getIncident(inc.id)!;
+  assert.equal(resolvedInc.status, 'resolved');
+  assert.equal(resolvedInc.inspectedTarget?.clusterUid, 'cluster-uid-test');
+  assert.equal(resolvedInc.inspectedTarget?.clusterUidUnverifiedAtOpen, undefined);
+
+  // 4. Subsequent outage can now open a brand new incident (not stuck forever!)
+  enableRemediation({ autoResolveOnRecovery: true, consecutiveFailuresBeforeOpen: 1, cooldownMinutes: 1 });
+  verifyHealthy = false;
+  const nextOutageIso = new Date(Date.parse(resolvedInc.resolvedAt!) + 120_000).toISOString();
+  clockMs = Date.parse(nextOutageIso) + 5_000;
+  currentSnapshot = makeWorkloadSnap(['k8s-cluster:cluster-uid-test'], 'down');
+  store.recordSuccess(connectorId, currentSnapshot, []);
+  platform.topology();
+  updateConnSuccess(nextOutageIso);
+  platform.receive(connectorId, currentSnapshot);
+  await platform.waitForMonitoringIdle();
+
+  const openedNext = store.listActiveIncidents().find((i) => i.id !== inc.id && i.entityId === wlEntity.id);
+  assert.ok(openedNext, 'subsequent outage after safe recovery must open a new incident');
 });

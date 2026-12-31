@@ -49,6 +49,8 @@ import {
   computeConnectorConfigHash,
   defaultK8sClientFactory,
   entityMatchesCanonicalTargetKey,
+  extractClusterUidFromSnapshot,
+  liveNodeIdentityMatches,
   pinnedRawTargetStillHealthy,
   resolveK8sTarget,
   resumePlaybookAgent,
@@ -1256,7 +1258,6 @@ export class MonitorEngine {
               );
               if (
                 !inspected ||
-                inspected.clusterUidUnverifiedAtOpen ||
                 !inspected.resourceKind ||
                 !inspected.connectorId ||
                 !inspected.connectorConfigHash ||
@@ -1264,6 +1265,18 @@ export class MonitorEngine {
                 (inspected.resourceKind !== 'Node' && !inspected.namespace)
               ) {
                 continue;
+              }
+              if (inspected.clusterUidUnverifiedAtOpen) {
+                if (hasNonSkippedRemediation) {
+                  continue;
+                }
+                const hasPinnedResourceIdentity =
+                  inspected.resourceKind === 'Node'
+                    ? Boolean(inspected.resourceUid || inspected.pinnedNodeIdentityKeys?.length)
+                    : Boolean(inspected.resourceUid);
+                if (!hasPinnedResourceIdentity) {
+                  continue;
+                }
               }
               if (inspected.resourceKind !== 'Node') {
                 if (!inspected.resourceUid) {
@@ -1307,6 +1320,12 @@ export class MonitorEngine {
                 continue;
               }
               const snap = snapEntry.snapshot;
+              if (inspected.clusterUidUnverifiedAtOpen) {
+                const freshSnapClusterUid = extractClusterUidFromSnapshot(snap);
+                if (!freshSnapClusterUid) {
+                  continue;
+                }
+              }
               if (
                 inspected.clusterUid &&
                 !snapshotClusterUidMatches(snap, inspected.clusterUid)
@@ -2217,6 +2236,7 @@ export class MonitorEngine {
       connectorId: string;
       connectorConfigHash: string;
       clusterUid?: string;
+      clusterUidUnverifiedAtOpen?: boolean;
       verifiedClusterUid?: string;
       verifiedNodeUid?: string;
       pinnedNodeIdentityKeys?: readonly string[];
@@ -2230,7 +2250,7 @@ export class MonitorEngine {
       expectedGeneration?: number;
     }
 
-    if (fresh.inspectedTarget?.clusterUidUnverifiedAtOpen) {
+    if (fresh.inspectedTarget?.clusterUidUnverifiedAtOpen && !isInvestigatedK8s) {
       return undefined;
     }
 
@@ -2242,7 +2262,6 @@ export class MonitorEngine {
       );
       if (
         !inspected ||
-        inspected.clusterUidUnverifiedAtOpen ||
         !inspected.resourceKind ||
         !inspected.connectorId ||
         !inspected.connectorConfigHash ||
@@ -2250,6 +2269,18 @@ export class MonitorEngine {
         (inspected.resourceKind !== 'Node' && !inspected.namespace)
       ) {
         return undefined;
+      }
+      if (inspected.clusterUidUnverifiedAtOpen) {
+        if (hasNonSkippedRemediation) {
+          return undefined;
+        }
+        const hasPinnedResourceIdentity =
+          inspected.resourceKind === 'Node'
+            ? Boolean(inspected.resourceUid || inspected.pinnedNodeIdentityKeys?.length)
+            : Boolean(inspected.resourceUid);
+        if (!hasPinnedResourceIdentity) {
+          return undefined;
+        }
       }
       if (inspected.resourceKind !== 'Node') {
         if (!inspected.resourceUid) {
@@ -2265,6 +2296,7 @@ export class MonitorEngine {
         connectorId: inspected.connectorId,
         connectorConfigHash: inspected.connectorConfigHash,
         ...(inspected.clusterUid ? { clusterUid: inspected.clusterUid } : {}),
+        ...(inspected.clusterUidUnverifiedAtOpen ? { clusterUidUnverifiedAtOpen: true } : {}),
         ...(inspected.pinnedNodeIdentityKeys && inspected.pinnedNodeIdentityKeys.length > 0
           ? { pinnedNodeIdentityKeys: inspected.pinnedNodeIdentityKeys }
           : {}),
@@ -2380,6 +2412,13 @@ export class MonitorEngine {
             return undefined;
           }
           if (!liveNode.clusterUid || liveNode.clusterUid !== effectiveClusterUid) {
+            return undefined;
+          }
+          if (
+            target.pinnedNodeIdentityKeys &&
+            target.pinnedNodeIdentityKeys.length > 0 &&
+            !liveNodeIdentityMatches(liveNode, target.pinnedNodeIdentityKeys)
+          ) {
             return undefined;
           }
           target.verifiedNodeUid = liveNode.uid;
@@ -2547,6 +2586,14 @@ export class MonitorEngine {
         if (!planSnapshot) {
           return undefined;
         }
+        if (target.clusterUidUnverifiedAtOpen) {
+          if (
+            !target.verifiedClusterUid ||
+            extractClusterUidFromSnapshot(planSnapshot) !== target.verifiedClusterUid
+          ) {
+            return undefined;
+          }
+        }
         if (
           !snapshotClusterUidMatches(
             planSnapshot,
@@ -2567,6 +2614,12 @@ export class MonitorEngine {
               target.resourceName,
               target.verifiedNodeUid ?? target.resourceUid,
               target.pinnedNodeIdentityKeys,
+              {
+                snapshotByConnectorId: new Map([
+                  [target.connectorId, { connectorId: target.connectorId, snapshot: planSnapshot }],
+                ]),
+                entityMembers: new Map(),
+              },
             )
           ) {
             return undefined;
@@ -2628,6 +2681,12 @@ export class MonitorEngine {
       if (isInvestigatedK8s && latestIncident.inspectedTarget) {
         if (verifiedInvestigatedClusterUid && !latestIncident.inspectedTarget.clusterUid) {
           latestIncident.inspectedTarget.clusterUid = verifiedInvestigatedClusterUid;
+        }
+        if (
+          latestIncident.inspectedTarget.clusterUidUnverifiedAtOpen &&
+          latestIncident.inspectedTarget.clusterUid
+        ) {
+          delete latestIncident.inspectedTarget.clusterUidUnverifiedAtOpen;
         }
         if (
           latestIncident.inspectedTarget.resourceKind === 'Node' &&

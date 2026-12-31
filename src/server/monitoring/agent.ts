@@ -33,6 +33,7 @@ import { generateAiJson, prepareAiConfig, type AiPrompts } from '../ai.ts';
 import { remediationAuthPolicyError, type ActorContext, type AuthConfig } from '../auth.ts';
 import { messageOf, text, type Config, type Snapshot } from '../connectors/contract.ts';
 import { HttpError } from '../io.ts';
+import { uuidKey } from '../net.ts';
 import { resolveSources, type ResolvedEntityMember } from '../resolve.ts';
 import type {
   BeginRemediationExecutionResult,
@@ -280,7 +281,7 @@ export function snapshotHasClusterEntity(snap: Snapshot): boolean {
   return snap.entities.some((e) => e.kind === 'cluster' || e.id === 'cluster');
 }
 
-function extractClusterUidFromSnapshot(snap: Snapshot): string | undefined {
+export function extractClusterUidFromSnapshot(snap: Snapshot): string | undefined {
   const uids = new Set<string>();
   for (const e of snap.entities) {
     if (e.kind !== 'cluster' && e.id !== 'cluster') continue;
@@ -313,11 +314,44 @@ export function extractSnapshotClusterUid(
   return extractClusterUidFromSnapshot(snap);
 }
 
+const CLUSTER_UID_UNVERIFIED_MUTATION_BLOCK_MSG =
+  'Connector snapshot lacked verified kube-system cluster UID when this incident opened; automated cluster mutations are blocked for this incident (recovery will auto-verify once a fresh snapshot reports the cluster UID, or an operator can manually resolve).';
+
 function isNodeIdentityKey(key: string): boolean {
   if (key.startsWith('machine-id:')) return key.length > 'machine-id:'.length;
   if (key.startsWith('system-uuid:')) return key.length > 'system-uuid:'.length;
   if (key.startsWith('uuid:')) return key.length > 'uuid:'.length;
   return false;
+}
+
+export function liveNodeIdentityMatches(
+  liveNode: Pick<NodeInspection, 'machineId' | 'systemUuid'> | undefined,
+  pinnedKeys: readonly string[] | undefined,
+): boolean {
+  if (!pinnedKeys || pinnedKeys.length === 0) return true;
+  if (!liveNode) return false;
+  const liveKeys = new Set<string>();
+  if (liveNode.machineId) {
+    liveKeys.add(`machine-id:${liveNode.machineId}`);
+  }
+  if (liveNode.systemUuid) {
+    for (const k of uuidKey(liveNode.systemUuid)) {
+      liveKeys.add(k);
+    }
+    liveKeys.add(`system-uuid:${liveNode.systemUuid}`);
+  }
+  return pinnedKeys.every((k) => liveKeys.has(k));
+}
+
+function extractNodeUidFromRawEntity(rawNode: Snapshot['entities'][number]): string | undefined {
+  const uids = new Set<string>();
+  for (const key of rawNode.keys ?? []) {
+    if (key.startsWith('k8s-node-uid:')) {
+      const uid = key.slice('k8s-node-uid:'.length).trim();
+      if (uid.length > 0) uids.add(uid);
+    }
+  }
+  return uids.size === 1 ? [...uids][0] : undefined;
 }
 
 export function extractSnapshotNodeUid(
@@ -330,14 +364,7 @@ export function extractSnapshotNodeUid(
   if (!snap) return undefined;
   const rawNode = snap.entities.find((e) => e.id === `node:${nodeName}`);
   if (!rawNode) return undefined;
-  const uids = new Set<string>();
-  for (const key of rawNode.keys ?? []) {
-    if (key.startsWith('k8s-node-uid:')) {
-      const uid = key.slice('k8s-node-uid:'.length).trim();
-      if (uid.length > 0) uids.add(uid);
-    }
-  }
-  return uids.size === 1 ? [...uids][0] : undefined;
+  return extractNodeUidFromRawEntity(rawNode);
 }
 
 export function extractSnapshotNodeIdentityKeys(
@@ -366,7 +393,7 @@ export function snapshotNodeIdentityMatches(
   const rawNode = snap.entities.find((e) => e.id === `node:${nodeName}`);
   if (!rawNode) return false;
   if (liveUid) {
-    const snapNodeUid = extractSnapshotNodeUid(store, connectorId, nodeName, cache);
+    const snapNodeUid = extractNodeUidFromRawEntity(rawNode);
     if (snapNodeUid && snapNodeUid !== liveUid) {
       return false;
     }
@@ -474,7 +501,9 @@ export function pinnedRawTargetStillHealthy(
     return false;
   }
   if (pinned.clusterUidUnverifiedAtOpen) {
-    return false;
+    if (!extractClusterUidFromSnapshot(pinnedSnapEntry.snapshot)) {
+      return false;
+    }
   }
   if (
     pinned.clusterUid &&
@@ -1648,8 +1677,7 @@ function planRemediations(
   if (incident.inspectedTarget?.clusterUidUnverifiedAtOpen) {
     return {
       planned: [],
-      decisionSummary:
-        'Connector snapshot lacked verified kube-system cluster UID when this incident opened; refusing cluster mutation until snapshot captures cluster identity.',
+      decisionSummary: CLUSTER_UID_UNVERIFIED_MUTATION_BLOCK_MSG,
     };
   }
 
@@ -2038,6 +2066,17 @@ function planRemediations(
       return {
         planned: [],
         decisionSummary: `Skipped node remediation because connector "${connector.name}" snapshot membership for ${state.k8sTarget.entity.id} no longer resolves uniquely to Node "${state.k8sTarget.nodeName}".`,
+      };
+    }
+
+    if (
+      incident.inspectedTarget?.pinnedNodeIdentityKeys &&
+      incident.inspectedTarget.pinnedNodeIdentityKeys.length > 0 &&
+      !liveNodeIdentityMatches(node, incident.inspectedTarget.pinnedNodeIdentityKeys)
+    ) {
+      return {
+        planned: [],
+        decisionSummary: `Skipped node remediation because live Kubernetes node "${state.k8sTarget.nodeName}" machine/system identity does not match originally pinned node identity; refusing to mutate replacement node.`,
       };
     }
 
@@ -3440,8 +3479,8 @@ async function revalidateExecutionPlan(
       remediation,
       'stale',
       'Cluster identity unverified at incident open',
-      'Connector snapshot lacked verified kube-system cluster UID when this incident opened; refusing cluster mutation until snapshot captures cluster identity.',
-      'Connector snapshot lacked verified kube-system cluster UID when this incident opened; refusing cluster mutation until snapshot captures cluster identity.',
+      CLUSTER_UID_UNVERIFIED_MUTATION_BLOCK_MSG,
+      CLUSTER_UID_UNVERIFIED_MUTATION_BLOCK_MSG,
       deps,
     );
   }
@@ -3643,6 +3682,21 @@ async function revalidateExecutionPlan(
         'Node target drifted',
         `Node ${plan.resourceName} UID changed (expected ${plan.resourceUid}, found ${liveNode.uid}); aborting stale remediation.`,
         `Node ${plan.resourceName} changed since approval was requested; re-run troubleshooting.`,
+        deps,
+      );
+    }
+    if (
+      incident.inspectedTarget?.pinnedNodeIdentityKeys &&
+      incident.inspectedTarget.pinnedNodeIdentityKeys.length > 0 &&
+      !liveNodeIdentityMatches(liveNode, incident.inspectedTarget.pinnedNodeIdentityKeys)
+    ) {
+      failStaleOrExpiredIncident(
+        incident,
+        remediation,
+        'stale',
+        'Node machine identity drifted',
+        `Live Kubernetes node ${plan.resourceName} machine/system identity no longer matches originally pinned node identity; aborting stale remediation.`,
+        `Node ${plan.resourceName} machine identity changed since approval was requested; re-run troubleshooting.`,
         deps,
       );
     }
@@ -4008,9 +4062,7 @@ function assertDispatchAuthorized(
     );
   }
   if (incident.inspectedTarget?.clusterUidUnverifiedAtOpen) {
-    throw new MonitoringConflictError(
-      'Connector snapshot lacked verified kube-system cluster UID when this incident opened; refusing cluster mutation until snapshot captures cluster identity.',
-    );
+    throw new MonitoringConflictError(CLUSTER_UID_UNVERIFIED_MUTATION_BLOCK_MSG);
   }
 
   const liveConnector = deps.connectors().find((c) => c.id === plan.connectorId);
@@ -4348,10 +4400,31 @@ function getExecutedPlanContradiction(
     if (planConnector && Number.isFinite(planSuccessMs) && planSuccessMs > planBaselineMs) {
       const planSnapshot = store.snapshot(planConnector.id);
       if (planSnapshot) {
+        const expectedClusterUid = executedPlan.clusterUid ?? incident.inspectedTarget?.clusterUid;
+        if (!snapshotClusterUidMatches(planSnapshot, expectedClusterUid)) {
+          return `Connector "${planConnector.name}" snapshot cluster identity drifted from executed cluster UID (${expectedClusterUid ?? 'missing'}).`;
+        }
         if (executedPlan.resourceKind === 'Node') {
           const rawNode = planSnapshot.entities.find((e) => e.id === `node:${executedPlan.resourceName}`);
           if (!rawNode || rawNode.status !== 'up') {
             return `Connector "${planConnector.name}" snapshot no longer reports Node ${executedPlan.resourceName} as up.`;
+          }
+          if (
+            !snapshotNodeIdentityMatches(
+              store,
+              planConnector.id,
+              executedPlan.resourceName,
+              executedPlan.resourceUid,
+              incident.inspectedTarget?.pinnedNodeIdentityKeys,
+              {
+                snapshotByConnectorId: new Map([
+                  [planConnector.id, { connectorId: planConnector.id, snapshot: planSnapshot }],
+                ]),
+                entityMembers: new Map(),
+              },
+            )
+          ) {
+            return `Connector "${planConnector.name}" snapshot UID/identity for Node ${executedPlan.resourceName} no longer matches executed node (${executedPlan.resourceUid}).`;
           }
         } else {
           const rawWorkload = planSnapshot.entities.find(
@@ -4665,7 +4738,14 @@ function buildInspectedTarget(
       (!preserved?.clusterUid ||
         (Boolean(state.nodeInspection?.clusterUid) &&
           state.nodeInspection!.clusterUid === preserved.clusterUid));
-    const candidateNodeUid = inspectedNodeClusterMatches ? state.nodeInspection?.uid : undefined;
+    const inspectedNodeLiveIdentityMatches = liveNodeIdentityMatches(
+      state.nodeInspection,
+      preserved?.pinnedNodeIdentityKeys,
+    );
+    const candidateNodeUid =
+      inspectedNodeClusterMatches && inspectedNodeLiveIdentityMatches
+        ? state.nodeInspection?.uid
+        : undefined;
     const inspectedNodeUid =
       candidateNodeUid &&
       snapshotNodeIdentityMatches(
@@ -4681,6 +4761,7 @@ function buildInspectedTarget(
     const inspectedNodeClusterUid =
       !unverifiedClusterAtOpen &&
       inspectedNodeClusterMatches &&
+      inspectedNodeLiveIdentityMatches &&
       state.nodeInspection?.clusterUid &&
       (!preserved?.resourceUid || inspectedNodeUid === resolvedUid)
         ? state.nodeInspection.clusterUid
@@ -5655,11 +5736,18 @@ async function executeRemediationsAndConclude(
         const clusterUidMatches =
           !executedNodePlan.clusterUid ||
           (Boolean(liveNode.clusterUid) && liveNode.clusterUid === executedNodePlan.clusterUid);
+        const machineIdentityMatches = liveNodeIdentityMatches(
+          liveNode,
+          incident.inspectedTarget?.pinnedNodeIdentityKeys,
+        );
         if (!uidMatches) {
           nodeIdentityMismatchDetail = `Post-remediation node verification rejected: node ${executedNodePlan.resourceName} UID ${liveNode.uid ?? 'missing'} did not match planned UID ${executedNodePlan.resourceUid}.`;
           nodeVerifiedRestored = false;
         } else if (!clusterUidMatches) {
           nodeIdentityMismatchDetail = `Post-remediation node verification rejected: node ${executedNodePlan.resourceName} cluster UID ${liveNode.clusterUid ?? 'missing'} did not match planned cluster UID ${executedNodePlan.clusterUid}.`;
+          nodeVerifiedRestored = false;
+        } else if (!machineIdentityMatches) {
+          nodeIdentityMismatchDetail = `Post-remediation node verification rejected: node ${executedNodePlan.resourceName} machine/system identity no longer matches originally pinned node identity.`;
           nodeVerifiedRestored = false;
         } else {
           nodeVerifiedRestored =
@@ -5797,6 +5885,7 @@ async function executeRemediationsAndConclude(
       (!incident.inspectedTarget?.clusterUid ||
         (Boolean(state.nodeInspection.clusterUid) &&
           state.nodeInspection.clusterUid === incident.inspectedTarget.clusterUid)) &&
+      liveNodeIdentityMatches(state.nodeInspection, incident.inspectedTarget?.pinnedNodeIdentityKeys) &&
       snapshotClusterUidMatches(activeConnectorSnapshot, expectedNodeSnapshotClusterUid) &&
       (!activeWorkloadConnectorId ||
         !activeConnectorSnapshot ||
@@ -6071,6 +6160,12 @@ async function executeRemediationsAndConclude(
                   targetNodeName,
                   state.nodeInspection?.uid,
                   incident.inspectedTarget?.pinnedNodeIdentityKeys,
+                  {
+                    snapshotByConnectorId: new Map([
+                      [planConnector.id, { connectorId: planConnector.id, snapshot: planSnapshot }],
+                    ]),
+                    entityMembers: new Map(),
+                  },
                 )
               ) {
                 contradictionDetail = `Connector "${planConnector.name}" snapshot identity for Node ${targetNodeName} no longer matches inspected/pinned node identity.`;
@@ -6221,6 +6316,7 @@ export async function runPlaybookAgent(
               nodeInfo.uid &&
               (!incident.inspectedTarget.clusterUid ||
                 nodeInfo.clusterUid === incident.inspectedTarget.clusterUid) &&
+              liveNodeIdentityMatches(nodeInfo, incident.inspectedTarget.pinnedNodeIdentityKeys) &&
               snapshotNodeIdentityMatches(
                 deps.store,
                 pinnedConn.id,
@@ -6335,6 +6431,15 @@ export async function runPlaybookAgent(
     title: 'Remediation plan',
     detail: decisionSummary,
   });
+  if (incident.inspectedTarget?.clusterUidUnverifiedAtOpen) {
+    appendTimeline(incident, nowDate.toISOString(), {
+      phase: 'decision',
+      status: 'warning',
+      title: 'Cluster identity unverified at incident open',
+      detail:
+        'Opening connector snapshot lacked a verified kube-system cluster UID; automated cluster mutations are blocked for this incident. Auto-recovery will verify live cluster identity once a fresh connector snapshot carries the cluster UID, or an operator can manually resolve.',
+    });
+  }
   persistIncident(incident, deps);
 
   if (planned.length > 0) {

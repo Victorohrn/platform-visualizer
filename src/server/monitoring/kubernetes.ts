@@ -253,6 +253,8 @@ export interface NodeInspection {
   clusterUid?: string;
   clusterKey?: string;
   uid?: string;
+  machineId?: string;
+  systemUuid?: string;
   resourceVersion?: string;
   ready: boolean;
   unschedulable: boolean;
@@ -592,6 +594,10 @@ interface K8sNode {
     }[];
     capacity?: Record<string, string>;
     allocatable?: Record<string, string>;
+    nodeInfo?: {
+      machineID?: string;
+      systemUUID?: string;
+    };
   };
 }
 
@@ -2046,11 +2052,16 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
           : 'Ready=True';
       const summary = `Node ${nodeName}: ${ready ? 'Ready' : 'NotReady'}${unschedulable ? ' (cordoned)' : ''}; ${conditionSummary}; ${pods.length} scheduled pod(s)`;
 
+      const machineId = node.status?.nodeInfo?.machineID?.trim() || undefined;
+      const systemUuid = node.status?.nodeInfo?.systemUUID?.trim() || undefined;
+
       return {
         name: nodeName,
         ...(clusterIdentity.clusterUid ? { clusterUid: clusterIdentity.clusterUid } : {}),
         clusterKey: clusterIdentity.clusterKey,
         ...(node.metadata.uid ? { uid: node.metadata.uid } : {}),
+        ...(machineId ? { machineId } : {}),
+        ...(systemUuid ? { systemUuid } : {}),
         ...(node.metadata.resourceVersion ? { resourceVersion: node.metadata.resourceVersion } : {}),
         ready,
         unschedulable,
