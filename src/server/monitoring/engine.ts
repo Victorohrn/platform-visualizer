@@ -50,6 +50,7 @@ import {
   resolveK8sTarget,
   resumePlaybookAgent,
   runPlaybookAgent,
+  snapshotWorkloadUidMatches,
   sourceRoutesToPlanTarget,
   type AgentDependencies,
   type K8sClientFactory,
@@ -2144,21 +2145,19 @@ export class MonitorEngine {
         if (!sourceRoutesToPlanTarget(sourceEntity, plan, liveTopology)) {
           return undefined;
         }
-        if (plan.resourceKind !== 'Node') {
-          const connectorSnapshot = this.store.snapshot(plan.connectorId);
-          if (connectorSnapshot) {
-            const matchingWorkloads = connectorSnapshot.entities.filter(
-              (e) =>
-                e.kind === 'workload' &&
-                e.name === plan.resourceName &&
-                (e.group || 'default') === (plan.namespace || 'default'),
-            );
-            const hasUidKeyedWorkload = matchingWorkloads.some((e) => e.id.startsWith('workload:'));
-            const expectedRawId = `workload:${plan.resourceUid}`;
-            if (hasUidKeyedWorkload && !matchingWorkloads.some((e) => e.id === expectedRawId)) {
-              return undefined;
-            }
-          }
+        if (
+          plan.resourceKind !== 'Node' &&
+          plan.namespace &&
+          !snapshotWorkloadUidMatches(
+            this.store,
+            plan.connectorId,
+            plan.namespace,
+            plan.resourceName,
+            plan.resourceUid,
+            plan.sourceEntityId ?? liveEntity.id,
+          )
+        ) {
+          return undefined;
         }
       }
 

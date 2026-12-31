@@ -2803,16 +2803,16 @@ test('Unit 6 / Astra P0-E: two K8s connectors with different API server URL alia
   const snap1: Snapshot = {
     entities: [
       { id: 'cluster', kind: 'cluster', name: 'alias-1', status: 'up', attributes: { 'API server': urlAlias1 } },
-      { id: 'workload:dep-alias-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'workload:dep-uid-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
     ],
-    links: [{ from: 'workload:dep-alias-1', to: 'cluster', relation: 'part_of' }],
+    links: [{ from: 'workload:dep-uid-1', to: 'cluster', relation: 'part_of' }],
   };
   const snap2: Snapshot = {
     entities: [
       { id: 'cluster', kind: 'cluster', name: 'alias-2', status: 'up', attributes: { 'API server': urlAlias2 } },
-      { id: 'workload:dep-alias-2', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'workload:dep-uid-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
     ],
-    links: [{ from: 'workload:dep-alias-2', to: 'cluster', relation: 'part_of' }],
+    links: [{ from: 'workload:dep-uid-1', to: 'cluster', relation: 'part_of' }],
   };
 
   const staticK8sConnector: ConnectorDefinition = {
@@ -2895,12 +2895,12 @@ test('Unit 6 / Astra P0-E: beforeDispatch mass-outage gate is cluster-scoped (al
   const baseK8sSnap: Snapshot = {
     entities: [
       { id: 'cluster', kind: 'cluster', name: 'prod', status: 'up', keys: ['k8s-cluster:cluster-uid-dispatch-scope'], attributes: { 'API server': url } },
-      { id: 'workload:dep-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'workload:dep-uid-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
       { id: 'workload:dep-2', kind: 'workload', name: 'billing', group: 'prod', status: 'up', attributes: { Type: 'Deployment' } },
       { id: 'workload:dep-3', kind: 'workload', name: 'orders', group: 'prod', status: 'up', attributes: { Type: 'Deployment' } },
     ],
     links: [
-      { from: 'workload:dep-1', to: 'cluster', relation: 'part_of' },
+      { from: 'workload:dep-uid-1', to: 'cluster', relation: 'part_of' },
       { from: 'workload:dep-2', to: 'cluster', relation: 'part_of' },
       { from: 'workload:dep-3', to: 'cluster', relation: 'part_of' },
     ],
@@ -3627,16 +3627,16 @@ test('Round 6 / Astra P0-1: cross-alias active remediated_unverified incident at
   const snap1: Snapshot = {
     entities: [
       { id: 'cluster:alias-1', kind: 'cluster', name: 'Prod A', status: 'up', attributes: { 'API server': url } },
-      { id: 'workload:alias-1:checkout', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'workload:dep-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
     ],
-    links: [{ from: 'workload:alias-1:checkout', to: 'cluster:alias-1', relation: 'part_of' }],
+    links: [{ from: 'workload:dep-1', to: 'cluster:alias-1', relation: 'part_of' }],
   };
   const snap2: Snapshot = {
     entities: [
       { id: 'cluster:alias-2', kind: 'cluster', name: 'Prod B', status: 'up', attributes: { 'API server': aliasUrl } },
-      { id: 'workload:alias-2:checkout', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'workload:dep-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
     ],
-    links: [{ from: 'workload:alias-2:checkout', to: 'cluster:alias-2', relation: 'part_of' }],
+    links: [{ from: 'workload:dep-1', to: 'cluster:alias-2', relation: 'part_of' }],
   };
 
   const staticK8sConnector: ConnectorDefinition = {
@@ -4154,16 +4154,16 @@ test('Round 7 / Astra P1-2: awaiting_approval claims live UID atomically at plan
   const snap1: Snapshot = {
     entities: [
       { id: 'cluster:r7-a', kind: 'cluster', name: 'Prod A', status: 'up', attributes: { 'API server': url } },
-      { id: 'workload:r7-a:checkout', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'workload:dep-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
     ],
-    links: [{ from: 'workload:r7-a:checkout', to: 'cluster:r7-a', relation: 'part_of' }],
+    links: [{ from: 'workload:dep-1', to: 'cluster:r7-a', relation: 'part_of' }],
   };
   const snap2: Snapshot = {
     entities: [
       { id: 'cluster:r7-b', kind: 'cluster', name: 'Prod B', status: 'up', attributes: { 'API server': aliasUrl } },
-      { id: 'workload:r7-b:checkout', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'workload:dep-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
     ],
-    links: [{ from: 'workload:r7-b:checkout', to: 'cluster:r7-b', relation: 'part_of' }],
+    links: [{ from: 'workload:dep-1', to: 'cluster:r7-b', relation: 'part_of' }],
   };
 
   const staticK8sConnector: ConnectorDefinition = {
@@ -4269,16 +4269,16 @@ test('Round 8 / Fable P2-4: scan() sweeps expired awaiting_approval incidents to
   const snapA: Snapshot = {
     entities: [
       { id: 'cluster:alias-a', kind: 'cluster', name: 'alias-a', status: 'up', attributes: { 'API server': url } },
-      { id: 'workload:dep-expire-a', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'workload:dep-expire-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
     ],
-    links: [{ from: 'workload:dep-expire-a', to: 'cluster:alias-a', relation: 'part_of' }],
+    links: [{ from: 'workload:dep-expire-1', to: 'cluster:alias-a', relation: 'part_of' }],
   };
   const snapB: Snapshot = {
     entities: [
       { id: 'cluster:alias-b', kind: 'cluster', name: 'alias-b', status: 'up', attributes: { 'API server': altUrl } },
-      { id: 'workload:dep-expire-b', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'workload:dep-expire-1', kind: 'workload', name: 'checkout', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
     ],
-    links: [{ from: 'workload:dep-expire-b', to: 'cluster:alias-b', relation: 'part_of' }],
+    links: [{ from: 'workload:dep-expire-1', to: 'cluster:alias-b', relation: 'part_of' }],
   };
 
   let nowMs = Date.parse('2026-12-30T19:00:00.000Z');

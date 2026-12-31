@@ -295,6 +295,73 @@ export function sourceRoutesToPlanTarget(
   return false;
 }
 
+export function snapshotWorkloadUidMatches(
+  store: Store,
+  connectorId: string,
+  namespace: string,
+  name: string,
+  resourceUid: string,
+  sourceEntityId?: string,
+): boolean {
+  const snapshot = store.snapshot(connectorId);
+  if (!snapshot) return true;
+
+  const expectedNamespace = namespace || 'default';
+  const matchingWorkloads = snapshot.entities.filter(
+    (e) =>
+      e.kind === 'workload' &&
+      e.name === name &&
+      (e.group || 'default') === expectedNamespace,
+  );
+  const hasUidKeyedWorkload = matchingWorkloads.some((e) => e.id.startsWith('workload:'));
+  if (!hasUidKeyedWorkload) return true;
+
+  const expectedRawId = `workload:${resourceUid}`;
+  if (!matchingWorkloads.some((e) => e.id === expectedRawId)) {
+    return false;
+  }
+
+  if (sourceEntityId) {
+    const prefix = `${connectorId}:`;
+    const sourceRawId = sourceEntityId.startsWith(prefix)
+      ? sourceEntityId.slice(prefix.length)
+      : sourceEntityId;
+    const sourceEntity = snapshot.entities.find(
+      (e) =>
+        e.id === sourceRawId &&
+        (e.kind === 'service' || e.kind === 'ingress'),
+    );
+    if (sourceEntity) {
+      const entitiesById = new Map(snapshot.entities.map((e) => [e.id, e]));
+      const visited = new Set<string>([sourceEntity.id]);
+      const queue: { id: string; depth: number }[] = [{ id: sourceEntity.id, depth: 0 }];
+      let reachable = false;
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        if (current.depth >= 3) continue;
+        for (const link of snapshot.links) {
+          if (link.relation !== 'routes_to') continue;
+          if (link.from !== current.id || typeof link.to !== 'string') continue;
+          if (link.to === expectedRawId) {
+            reachable = true;
+            break;
+          }
+          if (visited.has(link.to)) continue;
+          visited.add(link.to);
+          const next = entitiesById.get(link.to);
+          if (next && next.kind !== 'workload') {
+            queue.push({ id: next.id, depth: current.depth + 1 });
+          }
+        }
+        if (reachable) break;
+      }
+      if (!reachable) return false;
+    }
+  }
+
+  return true;
+}
+
 function findRawUnsupportedWorkloadKind(entity: Entity, topology: Topology): string | undefined {
   if (entity.kind === 'workload') {
     const raw = entity.attributes.Type;
@@ -1027,6 +1094,7 @@ function planRemediations(
   nowDate: Date,
   topology: Topology,
   connectors: StoredConnector[],
+  store: Store,
   authPolicyError?: string,
 ): {
   planned: PlannedRemediation[];
@@ -1099,6 +1167,23 @@ function planRemediations(
         decisionSummary: state.workloadInspectionError
           ? `Skipped remediation because live Kubernetes workload inspection failed (${state.workloadInspectionError}).`
           : 'Skipped remediation because no fresh live Kubernetes workload inspection was completed.',
+      };
+    }
+
+    if (
+      workload.uid &&
+      !snapshotWorkloadUidMatches(
+        store,
+        connector.id,
+        state.k8sTarget.namespace,
+        state.k8sTarget.name,
+        workload.uid,
+        state.k8sTarget.routedFrom?.id,
+      )
+    ) {
+      return {
+        planned: [],
+        decisionSummary: `Skipped remediation for ${state.k8sTarget.namespace}/${state.k8sTarget.name} because stored connector snapshot UID does not match live Kubernetes workload UID (${workload.uid}); refusing to mutate a replacement workload until topology refreshes.`,
       };
     }
 
@@ -2897,6 +2982,14 @@ async function revalidateExecutionPlan(
   }
 
   const liveWorkload = await k8s.inspectWorkload(plan.namespace, plan.resourceName, plan.resourceKind, deps.signal);
+  const snapshotUidDrifted = !snapshotWorkloadUidMatches(
+    deps.store,
+    plan.connectorId,
+    plan.namespace,
+    plan.resourceName,
+    plan.resourceUid,
+    plan.sourceEntityId ?? incident.entityId,
+  );
   const clusterUidDrifted = Boolean(plan.clusterUid && liveWorkload.clusterUid !== plan.clusterUid);
   const uidDrifted = Boolean(liveWorkload.uid && liveWorkload.uid !== plan.resourceUid);
   const genDrifted =
@@ -2930,8 +3023,9 @@ async function revalidateExecutionPlan(
     }
   }
 
-  if (clusterUidDrifted || uidDrifted || genDrifted || revDrifted || replicasDrifted || targetRsDrifted) {
+  if (snapshotUidDrifted || clusterUidDrifted || uidDrifted || genDrifted || revDrifted || replicasDrifted || targetRsDrifted) {
     const reasons: string[] = [];
+    if (snapshotUidDrifted) reasons.push('snapshot UID mismatch');
     if (clusterUidDrifted) reasons.push('cluster UID mismatch');
     if (uidDrifted) reasons.push('UID mismatch');
     if (genDrifted) reasons.push('generation mismatch');
@@ -3160,6 +3254,23 @@ function assertDispatchAuthorized(
     }
   }
 
+  if (
+    plan.resourceKind !== 'Node' &&
+    plan.namespace &&
+    !snapshotWorkloadUidMatches(
+      deps.store,
+      plan.connectorId,
+      plan.namespace,
+      plan.resourceName,
+      plan.resourceUid,
+      plan.sourceEntityId ?? incident.entityId,
+    )
+  ) {
+    throw new MonitoringConflictError(
+      `Connector snapshot workload UID for ${plan.namespace}/${plan.resourceName} no longer matches planned UID ${plan.resourceUid}; dispatch blocked before PATCH.`,
+    );
+  }
+
   const primaryScopeKey = expectedClusterUid
     ? `k8s-cluster:${expectedClusterUid}`
     : plan.clusterUid
@@ -3326,6 +3437,7 @@ function getExecutedPlanContradiction(
   incident: Incident,
   executedPlan: ExecutionPlan | undefined,
   liveTopology: Topology,
+  liveConnectors: readonly StoredConnector[],
   liveEntity: Entity | undefined,
   latestObsMs: number,
   baselineObsMs: number,
@@ -3339,6 +3451,20 @@ function getExecutedPlanContradiction(
     latestObsMs > baselineObsMs
   ) {
     return `Newer connector observation reported ${incident.entityName} as ${liveEntity.status} after verification completed.`;
+  }
+  if (executedPlan?.targetEntityId && executedPlan.targetEntityId !== incident.entityId) {
+    const targetEntity = liveTopology.entities.find((e) => e.id === executedPlan.targetEntityId);
+    if (!targetEntity) {
+      return `Executed target entity ${executedPlan.targetEntityId} is no longer present in live topology after verification.`;
+    }
+    const targetObsMs = latestEntityObservationMs(targetEntity, liveConnectors);
+    if (
+      (targetEntity.status === 'down' || targetEntity.status === 'unknown') &&
+      Number.isFinite(targetObsMs) &&
+      targetObsMs > baselineObsMs
+    ) {
+      return `Newer connector observation reported remediated target ${targetEntity.name} as ${targetEntity.status} after verification completed.`;
+    }
   }
   if (executedPlan) {
     if (executedPlan.sourceEntityId) {
@@ -3406,6 +3532,37 @@ async function maybeAttachRca(
   });
 }
 
+async function verifyPostRemediationClusterIdentity(
+  k8s: KubernetesOperations,
+  expectedDispatchClusterUid: string | undefined,
+  planClusterUid: string | undefined,
+  targetDescription: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  if (!expectedDispatchClusterUid && !planClusterUid) {
+    return `Post-remediation cluster identity unverifiable for ${targetDescription}: dispatch cluster UID was missing.`;
+  }
+  if (!k8s.getClusterIdentity) {
+    return `Post-remediation cluster identity unverifiable for ${targetDescription}: Kubernetes client does not support getClusterIdentity.`;
+  }
+  try {
+    const freshIdentity = await k8s.getClusterIdentity(signal, { forceFresh: true });
+    const freshClusterUid = freshIdentity?.clusterUid?.trim();
+    if (!freshClusterUid) {
+      return `Post-remediation cluster identity unverifiable for ${targetDescription}: kube-system UID could not be read after verification.`;
+    }
+    if (expectedDispatchClusterUid && freshClusterUid !== expectedDispatchClusterUid) {
+      return `Post-remediation cluster identity drifted for ${targetDescription}: expected dispatch cluster UID ${expectedDispatchClusterUid}, found ${freshClusterUid}.`;
+    }
+    if (planClusterUid && freshClusterUid !== planClusterUid) {
+      return `Post-remediation cluster identity drifted for ${targetDescription}: expected plan cluster UID ${planClusterUid}, found ${freshClusterUid}.`;
+    }
+    return undefined;
+  } catch (error) {
+    return `Post-remediation cluster identity unverifiable for ${targetDescription}: ${messageOf(error)}.`;
+  }
+}
+
 async function executeRemediationsAndConclude(
   incident: Incident,
   playbook: Playbook,
@@ -3420,8 +3577,10 @@ async function executeRemediationsAndConclude(
   let anyFailed = false;
   let anyUncertain = false;
   let executedWorkloadPlan: ExecutionPlan | undefined;
+  let executedWorkloadClusterUid: string | undefined;
   let lastPatchedGeneration: number | undefined;
   let executedNodePlan: ExecutionPlan | undefined;
+  let executedNodeClusterUid: string | undefined;
   let executedNodeAction: 'k8s_cordon_node' | 'k8s_uncordon_node' | undefined;
 
   if (approvedRemediations.length > 0) {
@@ -3880,11 +4039,13 @@ async function executeRemediationsAndConclude(
           anyExecuted = true;
           if (plan.resourceKind !== 'Node') {
             executedWorkloadPlan = plan;
+            executedWorkloadClusterUid = expectedClusterUid;
             if (result.patchedGeneration !== undefined) {
               lastPatchedGeneration = result.patchedGeneration;
             }
           } else {
             executedNodePlan = plan;
+            executedNodeClusterUid = expectedClusterUid;
             if (remediation.action === 'k8s_cordon_node' || remediation.action === 'k8s_uncordon_node') {
               executedNodeAction = remediation.action;
             }
@@ -4163,14 +4324,22 @@ async function executeRemediationsAndConclude(
   let verifiedRestored = false;
   let verifiedRecoveredAt: string | undefined;
   let nodeIdentityMismatchDetail: string | undefined;
+  let postVerifyClusterIdentityError: string | undefined;
   let verificationCompletedAtMs = deps.now().getTime();
   let obsAtVerificationMs = Number.NaN;
+  let targetObsAtVerificationMs = Number.NaN;
   const captureVerificationBaseline = (): void => {
     verificationCompletedAtMs = deps.now().getTime();
     const snapTopology = deps.topology();
     const snapConnectors = deps.connectors();
     const snapEntity = snapTopology.entities.find((e) => e.id === incident.entityId);
     obsAtVerificationMs = latestEntityObservationMs(snapEntity, snapConnectors);
+    const executedPlan = executedWorkloadPlan ?? executedNodePlan;
+    const snapTargetEntity =
+      executedPlan?.targetEntityId && executedPlan.targetEntityId !== incident.entityId
+        ? snapTopology.entities.find((e) => e.id === executedPlan.targetEntityId)
+        : undefined;
+    targetObsAtVerificationMs = latestEntityObservationMs(snapTargetEntity, snapConnectors);
   };
   const verifyStep = playbook.steps.find((s) => s.action === 'k8s_verify_health');
   if (anyExecuted && executedWorkloadPlan && executedWorkloadPlan.resourceKind !== 'Node' && executedWorkloadPlan.namespace) {
@@ -4218,12 +4387,6 @@ async function executeRemediationsAndConclude(
         }
         incident.restored = false;
         incident.recoveredAt = undefined;
-        if (workloadVerifiedHealthy) {
-          verifiedRestored = true;
-          verifiedRecoveredAt = deps.now().toISOString();
-        } else {
-          verifiedUnhealthy = true;
-        }
         appendTimeline(incident, deps.now().toISOString(), {
           ...(verifyStep ? { stepId: verifyStep.id, action: verifyStep.action } : {}),
           phase: 'verification',
@@ -4232,6 +4395,33 @@ async function executeRemediationsAndConclude(
           detail: verificationDetail,
           data: { verification },
         });
+        if (workloadVerifiedHealthy) {
+          const clusterIdentityError = await verifyPostRemediationClusterIdentity(
+            k8s,
+            executedWorkloadClusterUid,
+            executedWorkloadPlan.clusterUid,
+            `${executedWorkloadPlan.resourceKind} ${executedWorkloadPlan.namespace}/${executedWorkloadPlan.resourceName}`,
+            deps.signal,
+          );
+          if (clusterIdentityError) {
+            postVerifyClusterIdentityError = clusterIdentityError;
+            verifiedUnhealthy = true;
+            verifiedRestored = false;
+            verifiedRecoveredAt = undefined;
+            appendTimeline(incident, deps.now().toISOString(), {
+              ...(verifyStep ? { stepId: verifyStep.id, action: verifyStep.action } : {}),
+              phase: 'verification',
+              status: 'warning',
+              title: 'Post-remediation cluster identity unverifiable or drifted',
+              detail: clusterIdentityError,
+            });
+          } else {
+            verifiedRestored = true;
+            verifiedRecoveredAt = deps.now().toISOString();
+          }
+        } else {
+          verifiedUnhealthy = true;
+        }
       } catch (error) {
         verifiedUnhealthy = true;
         verifiedRestored = false;
@@ -4274,6 +4464,19 @@ async function executeRemediationsAndConclude(
             executedNodeAction === 'k8s_uncordon_node'
               ? liveNode.ready === true && liveNode.unschedulable === false
               : liveNode.ready === true;
+          if (nodeVerifiedRestored) {
+            const clusterIdentityError = await verifyPostRemediationClusterIdentity(
+              readK8s,
+              executedNodeClusterUid,
+              executedNodePlan.clusterUid,
+              `Node ${executedNodePlan.resourceName}`,
+              deps.signal,
+            );
+            if (clusterIdentityError) {
+              nodeVerifiedRestored = false;
+              postVerifyClusterIdentityError = clusterIdentityError;
+            }
+          }
         }
       } catch {
         nodeVerifiedRestored = false;
@@ -4286,7 +4489,14 @@ async function executeRemediationsAndConclude(
       verifiedRecoveredAt = deps.now().toISOString();
     } else {
       verifiedUnhealthy = true;
-      if (nodeIdentityMismatchDetail) {
+      if (postVerifyClusterIdentityError) {
+        appendTimeline(incident, deps.now().toISOString(), {
+          phase: 'verification',
+          status: 'warning',
+          title: 'Post-remediation cluster identity unverifiable or drifted',
+          detail: postVerifyClusterIdentityError,
+        });
+      } else if (nodeIdentityMismatchDetail) {
         appendTimeline(incident, deps.now().toISOString(), {
           phase: 'verification',
           status: 'warning',
@@ -4316,13 +4526,15 @@ async function executeRemediationsAndConclude(
       title: anyUncertain ? 'Remediation outcome uncertain' : 'Remediation executed but health unverified',
       detail: anyUncertain
         ? `Cluster mutation for ${incident.entityName} had an ambiguous network/server response; operator verification required before any retry.`
-        : nodeIdentityMismatchDetail
-          ? nodeIdentityMismatchDetail
-          : executedNodeAction === 'k8s_cordon_node'
-            ? `Node ${incident.entityName} was cordoned to prevent new pods from scheduling, but the node is still NotReady; operator verification or repair is required.`
-            : executedNodeAction === 'k8s_uncordon_node'
-              ? `Node ${incident.entityName} was uncordoned, but post-uncordon verification did not confirm Ready=True and unschedulable=false; operator verification is required.`
-              : `${incident.entityName} did not reach healthy rollout completion; operator verification required.`,
+        : postVerifyClusterIdentityError
+          ? postVerifyClusterIdentityError
+          : nodeIdentityMismatchDetail
+            ? nodeIdentityMismatchDetail
+            : executedNodeAction === 'k8s_cordon_node'
+              ? `Node ${incident.entityName} was cordoned to prevent new pods from scheduling, but the node is still NotReady; operator verification or repair is required.`
+              : executedNodeAction === 'k8s_uncordon_node'
+                ? `Node ${incident.entityName} was uncordoned, but post-uncordon verification did not confirm Ready=True and unschedulable=false; operator verification is required.`
+                : `${incident.entityName} did not reach healthy rollout completion; operator verification required.`,
     });
     await maybeAttachRca(incident, playbook, state, deps);
     persistIncident(incident, deps);
@@ -4351,7 +4563,8 @@ async function executeRemediationsAndConclude(
     const latestObsMs = latestEntityObservationMs(liveEntity, liveConnectors);
     const baselineObsMs = Math.max(
       verificationCompletedAtMs,
-      Number.isFinite(obsAtVerificationMs) ? obsAtVerificationMs : 0,
+      Number.isFinite(obsAtVerificationMs) ? obsAtVerificationMs : -Infinity,
+      Number.isFinite(targetObsAtVerificationMs) ? targetObsAtVerificationMs : -Infinity,
     );
 
     if (anyExecuted) {
@@ -4360,6 +4573,7 @@ async function executeRemediationsAndConclude(
         incident,
         executedPlan,
         liveTopology,
+        liveConnectors,
         liveEntity,
         latestObsMs,
         baselineObsMs,
@@ -4506,6 +4720,7 @@ export async function runPlaybookAgent(
     nowDate,
     deps.topology(),
     deps.connectors(),
+    deps.store,
     getRemediationAuthPolicyError(deps),
   );
   incident.plannedRemediations = planned;
