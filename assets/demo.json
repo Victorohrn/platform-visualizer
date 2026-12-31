@@ -11,6 +11,7 @@
     { "click": ".inspector .switch button:nth-of-type(1)", "hold": 1.4 },
     { "click": "[data-theme-option=dark]", "hold": 0 },
     { "eval": "location.hash = '#access/identity/' + encodeURIComponent(window.source + ':anna')", "wait": 900, "hold": 2.2 },
+    { "eval": "location.hash = '#monitor'", "wait": 900, "hold": 2.0 },
     { "eval": "location.hash = '#connectors'; setTimeout(() => [...document.querySelectorAll('h2, h3')].find(h => h.textContent.startsWith('Servers and')).scrollIntoView(), 500)", "wait": 1200, "hold": 1.8 }
   ]
 }
