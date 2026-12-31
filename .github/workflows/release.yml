@@ -203,13 +203,17 @@ jobs:
           manifest_digest="$(node -e '
             const fs = require("node:fs");
             const meta = JSON.parse(fs.readFileSync("/tmp/manifest-meta.json", "utf8"));
-            const d = meta["containerimage.digest"];
-            if (!d || !/^sha256:[0-9a-f]{64}$/.test(d)) process.exit(1);
+            const d = meta["containerimage.digest"] ?? meta["containerimage.descriptor"]?.digest;
+            if (!d || !/^sha256:[0-9a-f]{64}$/.test(d)) {
+              console.error("Unexpected imagetools metadata:", JSON.stringify(meta));
+              process.exit(1);
+            }
             process.stdout.write(d);
           ')"
           inspected="$(docker buildx imagetools inspect --raw "ghcr.io/${repo}@${manifest_digest}")"
           printf '%s' "${inspected}" | grep -q "${amd64_digest}"
           printf '%s' "${inspected}" | grep -q "${arm64_digest}"
+          echo "Verified manifest digest: ${manifest_digest}"
           echo "digest=${manifest_digest}" >> "${GITHUB_OUTPUT}"
           echo "repo=${repo}" >> "${GITHUB_OUTPUT}"
       - name: Install Cosign
