@@ -36,7 +36,7 @@ import { request } from '../src/server/io.ts';
 import { Platform } from '../src/server/platform.ts';
 import { resolveSources } from '../src/server/resolve.ts';
 import { Store } from '../src/server/store.ts';
-import { BUILTIN_PLAYBOOKS, isNamespaceAllowed } from '../src/shared/monitoring.ts';
+import { BUILTIN_PLAYBOOKS, diffTopologyStates, isNamespaceAllowed } from '../src/shared/monitoring.ts';
 import { wildcardMatches } from '../src/shared/wildcard.ts';
 import { loadMonitoringSupportingData } from '../src/web/api.ts';
 
@@ -1951,7 +1951,27 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
       assert.equal(store.list().length, 0, 'rejected connector create must commit zero rows');
     });
 
-    // 2. Valid connector + advisor config must remain intact after rejected update()/saveAdvisorConfigWithDiff()
+    // 2. Non-secret text field containing enc:v1: literal must not break store.list/get/delete/reconcile (Astra R6-02 + Carbon R6 P2-01)
+    await withEnv({ PV_REQUIRE_MANAGED_SECRETS: undefined, PV_ENCRYPTION_KEY: KEY_1_HEX }, () => {
+      const storeText = new Store(mkdtempSync(join(rootTmp, 'r6-nonsecret-enc-')));
+      const platText = new Platform(storeText, new Map([[dummyConnector.type, dummyConnector]]));
+      const created = platText.create({
+        type: 'dummy',
+        name: 'LiteralEncTextField',
+        enabled: false,
+        intervalMinutes: 15,
+        config: { url: 'enc:v1:not-an-envelope-just-text', apiToken: 'real-secret' },
+      });
+      assert.equal(storeText.list().length, 1);
+      assert.equal(storeText.get(created.id)?.config.url, 'enc:v1:not-an-envelope-just-text');
+      assert.equal(storeText.get(created.id)?.config.apiToken, 'real-secret');
+      assert.doesNotThrow(() => platText.reconcileSecretsForPolicy());
+      assert.equal(platText.delete(created.id), true);
+      void platText.stop();
+      storeText.close();
+    });
+
+    // 3. Valid connector + advisor config must remain intact after rejected update()/saveAdvisorConfigWithDiff()
     await withEnv({ PV_REQUIRE_MANAGED_SECRETS: undefined, PV_ENCRYPTION_KEY: KEY_1_HEX }, () => {
       const storeEnc = new Store(mkdtempSync(join(rootTmp, 'r5-envelope-upd-')));
       const platEnc = new Platform(storeEnc, new Map([[dummyConnector.type, dummyConnector]]));
@@ -2080,6 +2100,47 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
     assert.equal(s4Re.auditIntegrityStatus().denialsValid, false, 'row-cap eviction must NOT evict tampered denial row');
     assert.equal(s4Re.listAuditEvents(10, { outcome: 'denied' }).length, 3, 'tampered denial cd1 must remain preserved');
     s4Re.close();
+
+    // Path 5 (Astra R6-01a): Mixed-table retention (valid expired audit_log + tampered expired audit_denials) must delete NEITHER table
+    const d5 = mkdtempSync(join(rootTmp, 'r6-mixed-prune-'));
+    const s5 = new Store(d5, { auditHmacKey: hmacKey });
+    s5.appendAuditEvent({ id: 'm1', timestamp: '2026-01-01T00:00:00.000Z', actor: 'a', role: 'admin', action: 'x', targetType: 't', targetId: '1', outcome: 'succeeded', detail: 'ok1' });
+    s5.appendAuditEvent({ id: 'm2', timestamp: '2026-12-25T00:00:00.000Z', actor: 'a', role: 'admin', action: 'x', targetType: 't', targetId: '2', outcome: 'succeeded', detail: 'ok2' });
+    s5.appendAuditEvent({ id: 'md1', timestamp: '2026-01-01T00:00:00.000Z', actor: 'm', role: 'viewer', action: 'x', targetType: 't', targetId: '1', outcome: 'denied', detail: 'no1' }, 100, { denialCoalesceWindowMs: 0 });
+    const anchorBefore5 = s5.auditIntegrityStatus().anchor;
+    s5.close();
+    const raw5 = new DatabaseSync(join(d5, 'platform-visualizer.db'));
+    try {
+      raw5.exec("UPDATE audit_denials SET detail = 'tampered-denial' WHERE id = 'md1'");
+    } finally {
+      raw5.close();
+    }
+    const s5Re = new Store(d5, { auditHmacKey: hmacKey });
+    const pr5 = s5Re.pruneRetention({ auditDays: 90, now: new Date('2026-12-30T00:00:00.000Z') });
+    assert.equal(pr5.auditDeleted, 0, 'mixed-table retention must NOT delete valid audit_log rows when denial verification fails');
+    assert.equal(s5Re.auditIntegrityStatus().anchor, anchorBefore5, 'chain_anchor must NOT advance when denial verification fails');
+    assert.equal(s5Re.auditIntegrityStatus().denialsValid, false);
+    s5Re.close();
+
+    // Path 6 (Astra R6-01b): Surviving row with NULL prev_hash in keyed mode must block retention pruning
+    const d6 = mkdtempSync(join(rootTmp, 'r6-null-prev-'));
+    const s6 = new Store(d6, { auditHmacKey: hmacKey });
+    s6.appendAuditEvent({ id: 'n1', timestamp: '2026-01-01T00:00:00.000Z', actor: 'a', role: 'admin', action: 'x', targetType: 't', targetId: '1', outcome: 'succeeded', detail: 'ok1' });
+    s6.appendAuditEvent({ id: 'n2', timestamp: '2026-12-25T00:00:00.000Z', actor: 'a', role: 'admin', action: 'x', targetType: 't', targetId: '2', outcome: 'succeeded', detail: 'ok2' });
+    const anchorBefore6 = s6.auditIntegrityStatus().anchor;
+    s6.close();
+    const raw6 = new DatabaseSync(join(d6, 'platform-visualizer.db'));
+    try {
+      raw6.exec("UPDATE audit_log SET prev_hash = NULL WHERE id = 'n2'");
+    } finally {
+      raw6.close();
+    }
+    const s6Re = new Store(d6, { auditHmacKey: hmacKey });
+    const pr6 = s6Re.pruneRetention({ auditDays: 90, now: new Date('2026-12-30T00:00:00.000Z') });
+    assert.equal(pr6.auditDeleted, 0, 'surviving row with NULL prev_hash must block retention pruning in keyed mode');
+    assert.equal(s6Re.auditIntegrityStatus().anchor, anchorBefore6);
+    assert.equal(s6Re.auditIntegrityStatus().valid, false);
+    s6Re.close();
   });
 
   test('advisor.getConfig() readiness enforces enterprise PV_ALLOWED_ENV_REFS policy (Astra R5-05)', async () => {
@@ -2152,8 +2213,8 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
     );
   });
 
-  test('GDPR erasure rekeys matching entity/scope IDs, keys, addresses, listens, links, entity_states, failure_streaks, entity_changes, and terminal incidents (Astra R5-03 + Fable R5-01)', () => {
-    const dir = mkdtempSync(join(rootTmp, 'r5-erasure-complete-'));
+  test('GDPR erasure preserves resolver-qualified monitoring continuity and clears keys, addresses, link.redundant, attribute keys, and remediation_ledger (Astra R6-03 + Fable R6 P2-1)', () => {
+    const dir = mkdtempSync(join(rootTmp, 'r6-erasure-resolver-'));
     const store = new Store(dir);
     const connId = store.create({ type: 'inventory', name: 'Inventory', enabled: true, intervalMinutes: 15, config: {} });
     store.recordSuccess(
@@ -2168,13 +2229,14 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
             addresses: ['dana@corp.example'],
             addressScope: 'scope:dana@corp.example',
             listens: [{ port: 443, address: 'dana@corp.example', on: 'scope:dana@corp.example' }],
+            attributes: { owner: 'dana@corp.example', 'tag:dana@corp.example': 'true' },
             status: 'up',
           },
           { id: 'svc:api', kind: 'service', name: 'api', status: 'up' },
         ],
         links: [
-          { from: 'vm:dana@corp.example', to: 'svc:api', relation: 'connects_to' },
-          { from: 'svc:api', to: { address: 'dana@corp.example', port: 443 }, relation: 'connects_to' },
+          { from: 'vm:dana@corp.example', to: 'svc:api', relation: 'connects_to', redundant: 'pool:dana@corp.example' },
+          { from: 'svc:api', to: { address: 'dana@corp.example', port: 443 }, relation: 'connects_to', redundant: 'pool:dana@corp.example' },
         ],
         access: {
           identities: [{ id: 'user:dana@corp.example', kind: 'user', name: 'Dana', email: 'dana@corp.example' }],
@@ -2184,36 +2246,36 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
       },
       [],
     );
-    store.saveEntityStates({
-      'vm:dana@corp.example': {
-        id: 'vm:dana@corp.example',
-        kind: 'vm',
-        name: 'workstation (dana@corp.example)',
-        status: 'up',
-        connectorTypes: ['inventory'],
-        attributes: { owner: 'dana@corp.example' },
-        lastSeenAt: '2026-12-30T00:00:00.000Z',
-      },
-    });
-    store.saveFailureStreaks({ 'vm:dana@corp.example': 2 });
+
+    // Seed monitoring tables using REAL resolver-qualified IDs produced by resolveSources()
+    const preResolved = resolveSources(store.snapshots());
+    const preVm = preResolved.topology.entities.find((e) => e.kind === 'vm')!;
+    const resolvedId = preVm.id; // `${connId}:vm:dana@corp.example`
+    assert.equal(resolvedId, `${connId}:vm:dana@corp.example`);
+    const connTypes = new Map([[connId, 'inventory']]);
+    const initialDiff = diffTopologyStates(undefined, preResolved.topology, connTypes, '2026-12-30T00:00:00.000Z');
+    store.saveEntityStates(initialDiff.next);
+    store.saveFailureStreaks({ [resolvedId]: 2 });
     store.recordEntityChanges([
       {
         id: 'chg-dana-1',
         timestamp: '2026-12-30T00:00:00.000Z',
-        entityId: 'vm:dana@corp.example',
+        entityId: resolvedId,
         entityKind: 'vm',
         entityName: 'workstation (dana@corp.example)',
         connectorTypes: ['inventory'],
         changeType: 'status_changed',
         summary: 'dana@corp.example transitioned',
+        before: { 'owner:dana@corp.example': 'dana@corp.example' },
       },
     ]);
     store.createIncident({
       id: 'inc-dana-resolved',
-      entityId: 'vm:dana@corp.example',
+      entityId: resolvedId,
+      canonicalTargetKey: `entity:${resolvedId}`,
       entityKind: 'vm',
       entityName: 'workstation (dana@corp.example)',
-      correlatedEntityIds: [],
+      correlatedEntityIds: [resolvedId],
       playbookId: 'pb-1',
       playbookName: 'Restart',
       mode: 'approval_required',
@@ -2230,6 +2292,16 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
       timeline: [],
       plannedRemediations: [],
       version: 1,
+    });
+    store.recordRemediationAttempt({
+      id: 'rl-dana-1',
+      timestamp: '2026-12-30T00:05:00.000Z',
+      canonicalTargetKey: `entity:${resolvedId}`,
+      entityId: resolvedId,
+      incidentId: 'inc-dana-resolved',
+      operationId: 'op-1',
+      action: 'k8s_restart_workload',
+      outcome: 'executed',
     });
 
     const result = store.eraseIdentityData('dana@corp.example');
@@ -2249,26 +2321,52 @@ describe('Rate limiting, RBAC read boundaries, SoD, audit chain anchoring, AI go
     assert.match(vm.addresses![0]!, /^erased-addr:[0-9a-f]{12}$/);
     assert.equal(vm.listens![0]!.address, vm.addresses![0]);
     assert.equal((snap.links[1]!.to as { address: string }).address, vm.addresses![0]);
+    assert.match(String(snap.links[0]!.redundant), /^erased-redundancy:[0-9a-f]{12}$/);
+    assert.equal(snap.links[0]!.redundant, snap.links[1]!.redundant, 'matching link.redundant labels must remain grouped');
     assert.equal(snap.links[0]!.from, vm.id, 'link endpoint must stay wired to rekeyed entity ID');
     assert.equal(vm.addressScope, scope.id);
     assert.equal(vm.listens![0]!.on, scope.id);
     assert.deepEqual(scope.contains, [vm.id]);
     assert.deepEqual(snap.access!.grants[0]!.on, [scope.id, vm.id]);
 
-    // Verify zero residual occurrences across entity_states, failure_streaks, entity_changes, and terminal incidents
+    // Verify post-erasure resolver ID matches monitoring tables and diffTopologyStates emits ZERO appeared/disappeared
+    const postResolved = resolveSources(store.snapshots());
+    const postVm = postResolved.topology.entities.find((e) => e.kind === 'vm')!;
+    const postResolvedId = postVm.id;
+    assert.equal(postResolvedId, `${connId}:${vm.id}`);
+
     const states = store.getEntityStates()!;
     assert.doesNotMatch(JSON.stringify(states), /dana@corp\.example/i);
-    assert.ok(states[vm.id], 'entity_states must rekey to the same opaque entity ID');
+    assert.ok(states[postResolvedId], 'entity_states must rekey to exact resolver-qualified ID');
+    const postDiff = diffTopologyStates(states, postResolved.topology, connTypes, '2026-12-30T00:15:00.000Z');
+    const appearDisappear = postDiff.changes.filter((c) => c.changeType === 'appeared' || c.changeType === 'disappeared');
+    assert.equal(appearDisappear.length, 0, 'post-erasure diffTopologyStates must produce ZERO appeared/disappeared churn');
+
     const streaks = store.getFailureStreaks();
     assert.doesNotMatch(JSON.stringify(streaks), /dana@corp\.example/i);
-    assert.equal(streaks[vm.id], 2, 'failure_streaks must rekey to the same opaque entity ID');
+    assert.equal(streaks[postResolvedId], 2, 'failure_streaks must rekey to exact resolver-qualified ID');
+
     const changes = store.listEntityChanges({ limit: 10 });
     assert.doesNotMatch(JSON.stringify(changes), /dana@corp\.example/i);
-    assert.equal(changes[0]!.entityId, vm.id);
+    assert.equal(changes[0]!.entityId, postResolvedId);
+
     const inc = store.getIncident('inc-dana-resolved')!;
     assert.doesNotMatch(JSON.stringify(inc), /dana@corp\.example/i);
-    assert.equal(inc.entityId, vm.id);
+    assert.equal(inc.entityId, postResolvedId);
+    assert.equal(inc.canonicalTargetKey, `entity:${postResolvedId}`);
     assert.equal(inc.triggeredBy, 'ops-user', 'SoD attribution must remain intact');
+
+    // Verify remediation_ledger has zero residuals and matches rekeyed IDs
+    const rawCheck = new DatabaseSync(join(dir, 'platform-visualizer.db'));
+    try {
+      const ledgerRows = rawCheck.prepare('SELECT entity_id, canonical_target_key FROM remediation_ledger').all() as { entity_id: string; canonical_target_key: string }[];
+      assert.equal(ledgerRows.length, 1);
+      assert.doesNotMatch(JSON.stringify(ledgerRows), /dana@corp\.example/i);
+      assert.equal(ledgerRows[0]!.entity_id, postResolvedId);
+      assert.equal(ledgerRows[0]!.canonical_target_key, `entity:${postResolvedId}`);
+    } finally {
+      rawCheck.close();
+    }
 
     store.close();
   });

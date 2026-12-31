@@ -94,7 +94,7 @@ Configure the identity provider with these variables:
 - **GitHub:** set `OAUTH2_PROXY_PROVIDER=github`, `OAUTH2_PROXY_GITHUB_ORG` (optional organization restriction), `OAUTH2_PROXY_CLIENT_ID`, `OAUTH2_PROXY_CLIENT_SECRET`, `OAUTH2_PROXY_COOKIE_SECRET`, `OAUTH2_PROXY_REDIRECT_URL`, and `OAUTH2_PROXY_EMAIL_DOMAINS`.
 - **Google:** set `OAUTH2_PROXY_PROVIDER=google`, `OAUTH2_PROXY_CLIENT_ID`, `OAUTH2_PROXY_CLIENT_SECRET`, `OAUTH2_PROXY_COOKIE_SECRET`, `OAUTH2_PROXY_REDIRECT_URL`, and `OAUTH2_PROXY_EMAIL_DOMAINS` (set this to your company domain, not `*`).
 
-Put your TLS-terminating reverse proxy in front of `127.0.0.1:4180`. For local HTTP testing without TLS, set `OAUTH2_PROXY_COOKIE_SECURE=false`.
+Put your TLS-terminating reverse proxy in front of `127.0.0.1:4180`. Because `compose.auth-proxy.yaml` pins the `pv-internal` bridge subnet (`172.30.240.0/24`, gateway `172.30.240.1`), traffic forwarded from a host-side TLS proxy to `127.0.0.1:4180` arrives at nginx from `172.30.240.1`; set `AUTH_PROXY_TRUSTED_CIDR=172.30.240.1/32` when running a host-side TLS proxy that strips and sets `X-Forwarded-For` so per-client push rate limiting isolates individual clients. For local HTTP testing without TLS, set `OAUTH2_PROXY_COOKIE_SECURE=false`.
 
 `compose.auth-proxy.yaml` sets `OAUTH2_PROXY_SKIP_AUTH_ROUTES="PUT=^/api/push/[A-Za-z0-9_-]+$"` so push connectors can authenticate directly with their `Authorization: Bearer` token, sets `OAUTH2_PROXY_COOKIE_EXPIRE="15m"` with `OAUTH2_PROXY_COOKIE_REFRESH="0"` for mandatory 15-minute reauthentication, and defaults `OAUTH2_PROXY_SCOPE` to `openid email profile` (add `groups` only for IdPs that require and support it, since Entra ID and Google reject an unknown `groups` scope).
 
@@ -102,14 +102,26 @@ Put your TLS-terminating reverse proxy in front of `127.0.0.1:4180`. For local H
 
 The base manifests in `deploy/k8s/base/` deploy into the `platform-visualizer` namespace (configured in `deploy/k8s/base/kustomization.yaml`) with a ServiceAccount, PersistentVolumeClaim, single-replica Deployment, ClusterIP Service, dedicated in-namespace reverse auth proxy (`deploy/k8s/base/auth-proxy.yaml`), and NetworkPolicy (`deploy/k8s/base/networkpolicy.yaml`).
 
-1. Verify the signed release image digest, keyless Sigstore Cosign signature, SLSA build provenance, and per-architecture SPDX SBOM attestations before deploying:
+1. Retrieve the signed multi-arch index digest and per-architecture child digests (from the GitHub Actions Release job summary or `docker manifest inspect ghcr.io/victorohrn/platform-visualizer:<tag>`), then verify the keyless Sigstore Cosign signature, SLSA v1 build provenance, and both per-architecture SPDX v2.3 SBOM attestations before deploying:
    ```sh
-   DIGEST="sha256:<verified-release-digest>"
+   DIGEST="sha256:<verified-multiarch-index-digest>"
+   AMD64_DIGEST="sha256:<verified-linux-amd64-digest>"
+   ARM64_DIGEST="sha256:<verified-linux-arm64-digest>"
    cosign verify \
      --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
      --certificate-identity-regexp="^https://github\.com/Victorohrn/platform-visualizer/\.github/workflows/release\.yml@refs/tags/v" \
      "ghcr.io/victorohrn/platform-visualizer@${DIGEST}"
-   gh attestation verify "oci://ghcr.io/victorohrn/platform-visualizer@${DIGEST}" --owner Victorohrn
+   gh attestation verify "oci://ghcr.io/victorohrn/platform-visualizer@${DIGEST}" \
+     --repo Victorohrn/platform-visualizer \
+     --signer-workflow Victorohrn/platform-visualizer/.github/workflows/release.yml
+   gh attestation verify "oci://ghcr.io/victorohrn/platform-visualizer@${AMD64_DIGEST}" \
+     --repo Victorohrn/platform-visualizer \
+     --signer-workflow Victorohrn/platform-visualizer/.github/workflows/release.yml \
+     --predicate-type https://spdx.dev/Document/v2.3
+   gh attestation verify "oci://ghcr.io/victorohrn/platform-visualizer@${ARM64_DIGEST}" \
+     --repo Victorohrn/platform-visualizer \
+     --signer-workflow Victorohrn/platform-visualizer/.github/workflows/release.yml \
+     --predicate-type https://spdx.dev/Document/v2.3
    ```
 2. Copy or customize one of the production Kustomize overlays:
    - `deploy/k8s/overlays/production/` (when your cluster enforces east-west service-mesh mTLS via Istio, Linkerd, or Cilium), or

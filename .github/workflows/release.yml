@@ -252,6 +252,8 @@ jobs:
           META_TAGS: ${{ steps.meta.outputs.tags }}
           RELEASE_REPO: ${{ steps.promote.outputs.repo }}
           RELEASE_DIGEST: ${{ steps.promote.outputs.digest }}
+          AMD64_DIGEST: ${{ steps.promote.outputs.amd64_digest }}
+          ARM64_DIGEST: ${{ steps.promote.outputs.arm64_digest }}
         run: |
           set -euo pipefail
           tag_args=()
@@ -259,3 +261,14 @@ jobs:
             [ -n "${tag}" ] && tag_args+=("--tag" "${tag}")
           done <<< "${META_TAGS}"
           docker buildx imagetools create "${tag_args[@]}" "ghcr.io/${RELEASE_REPO}@${RELEASE_DIGEST}"
+          {
+            echo "## Verified Signed Release"
+            echo ""
+            echo "- **Multi-arch manifest digest:** \`${RELEASE_DIGEST}\`"
+            echo "- **linux/amd64 digest:** \`${AMD64_DIGEST}\`"
+            echo "- **linux/arm64 digest:** \`${ARM64_DIGEST}\`"
+            echo "- **Tags:**"
+            while IFS= read -r tag; do
+              [ -n "${tag}" ] && echo "  - \`${tag}\`"
+            done <<< "${META_TAGS}"
+          } >> "${GITHUB_STEP_SUMMARY}"

@@ -109,6 +109,12 @@ services:
 
 networks:
   pv-internal:
+    ipam:
+      config:
+        # Pinned bridge subnet so host-side TLS proxies reaching 127.0.0.1:4180 appear
+        # to nginx from the predictable gateway IP 172.30.240.1/32 (set AUTH_PROXY_TRUSTED_CIDR=172.30.240.1/32).
+        - subnet: 172.30.240.0/24
+          gateway: 172.30.240.1
 
 volumes:
   pv-data:

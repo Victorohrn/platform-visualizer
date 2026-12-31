@@ -595,10 +595,10 @@ export class Store {
     return out;
   }
 
-  private unprotectConnectorConfig(id: string, config: Config): Config {
+  private unprotectConnectorConfig(id: string, type: string, config: Config): Config {
     const out: Config = {};
     for (const [key, value] of Object.entries(config)) {
-      if (typeof value === 'string' && isEncryptedSecret(value)) {
+      if (typeof value === 'string' && this.isConnectorSecretField(type, key) && isEncryptedSecret(value)) {
         out[key] = decryptSecret(value, this.encryptionKeys, `connectors:${id}:${key}`).plaintext;
       } else {
         out[key] = value;
@@ -988,7 +988,7 @@ export class Store {
     const base = fromRow(row);
     return {
       ...base,
-      config: this.unprotectConnectorConfig(base.id, base.config),
+      config: this.unprotectConnectorConfig(base.id, base.type, base.config),
     };
   }
 
@@ -1757,10 +1757,18 @@ export class Store {
       .prepare('SELECT prev_hash, entry_hash FROM audit_log WHERE seq > ? ORDER BY seq ASC LIMIT 1')
       .get(maxSeqToDelete) as Row | undefined;
     if (nextRow) {
-      if (this.auditHmacKeys && (nextRow.entry_hash === null || nextRow.entry_hash === undefined || String(nextRow.entry_hash).length === 0)) {
-        return { valid: false };
-      }
-      if (nextRow.prev_hash !== null && nextRow.prev_hash !== undefined && String(nextRow.prev_hash) !== expectedPrevHash) {
+      if (this.auditHmacKeys) {
+        if (
+          nextRow.entry_hash === null ||
+          nextRow.entry_hash === undefined ||
+          String(nextRow.entry_hash).length === 0 ||
+          nextRow.prev_hash === null ||
+          nextRow.prev_hash === undefined ||
+          String(nextRow.prev_hash) !== expectedPrevHash
+        ) {
+          return { valid: false };
+        }
+      } else if (nextRow.prev_hash !== null && nextRow.prev_hash !== undefined && String(nextRow.prev_hash) !== expectedPrevHash) {
         return { valid: false };
       }
     }
@@ -2348,9 +2356,10 @@ export class Store {
           .run(incidentCutoff).changes,
       );
 
-      // Prune strictly the contiguous expired prefix in seq order, authenticating every candidate
-      // row and chain continuity before deleting or advancing the anchor so retention can never
-      // erase evidence of a tampered audit record.
+      // Prune strictly the contiguous expired prefix in seq order, authenticating BOTH
+      // operational rows (plus surviving chain continuity) AND candidate denial rows BEFORE
+      // deleting from either table so tampering in either table aborts all audit deletions
+      // and preserves evidence across the entire transaction.
       const auditOrderRows = this.db
         .prepare('SELECT seq, timestamp FROM audit_log ORDER BY seq ASC')
         .all() as Row[];
@@ -2362,53 +2371,51 @@ export class Store {
           break;
         }
       }
-      if (lastContiguousExpiredSeq !== undefined) {
-        const prefixCheck = checkpointIntactBeforeWrite
-          ? this.verifyOperationalPrefixForRemoval(lastContiguousExpiredSeq)
-          : { valid: false };
-        if (!prefixCheck.valid) {
-          checkpointIntactBeforeWrite = false;
-          tamperDetectedDuringPrune = true;
-          console.error(
-            JSON.stringify({
-              type: 'security_alert',
-              alert: 'audit_tamper_detected_during_prune',
-              table: 'audit_log',
-              reason: 'retention',
-            }),
-          );
-        } else {
-          auditDeleted = Number(
-            this.db.prepare('DELETE FROM audit_log WHERE seq <= ?').run(lastContiguousExpiredSeq).changes,
-          );
-          if (prefixCheck.newAnchor && prefixCheck.newAnchor.length > 0) {
-            this.setAuditChainAnchor(prefixCheck.newAnchor);
-          }
-        }
-      }
-
       const candidateDenials = this.db
         .prepare(
           'SELECT seq, id, timestamp, first_timestamp, actor, role, auth_mode, client_ip, request_id, user_agent, action, target_type, target_id, detail, count, metadata, entry_hash FROM audit_denials WHERE timestamp < ? ORDER BY seq ASC',
         )
         .all(auditCutoff) as Row[];
+
+      const hasAuditCandidates = lastContiguousExpiredSeq !== undefined;
+      const hasDenialCandidates = candidateDenials.length > 0;
       let denialsDeleted = 0;
-      if (candidateDenials.length > 0) {
-        if (!checkpointIntactBeforeWrite || !this.verifyDenialsForRemoval(candidateDenials)) {
+
+      if (hasAuditCandidates || hasDenialCandidates) {
+        const prefixCheck = hasAuditCandidates
+          ? (checkpointIntactBeforeWrite
+              ? this.verifyOperationalPrefixForRemoval(lastContiguousExpiredSeq!)
+              : { valid: false })
+          : { valid: true };
+        const denialsCheckValid = hasDenialCandidates
+          ? (checkpointIntactBeforeWrite && this.verifyDenialsForRemoval(candidateDenials))
+          : true;
+
+        if (!checkpointIntactBeforeWrite || !prefixCheck.valid || !denialsCheckValid) {
           checkpointIntactBeforeWrite = false;
           tamperDetectedDuringPrune = true;
           console.error(
             JSON.stringify({
               type: 'security_alert',
               alert: 'audit_tamper_detected_during_prune',
-              table: 'audit_denials',
+              table: !prefixCheck.valid && !denialsCheckValid ? 'both' : !prefixCheck.valid ? 'audit_log' : 'audit_denials',
               reason: 'retention',
             }),
           );
         } else {
-          const delDenial = this.db.prepare('DELETE FROM audit_denials WHERE seq = ?');
-          for (const dRow of candidateDenials) {
-            denialsDeleted += Number(delDenial.run(Number(dRow.seq)).changes);
+          if (hasAuditCandidates) {
+            auditDeleted = Number(
+              this.db.prepare('DELETE FROM audit_log WHERE seq <= ?').run(lastContiguousExpiredSeq!).changes,
+            );
+            if (prefixCheck.newAnchor && prefixCheck.newAnchor.length > 0) {
+              this.setAuditChainAnchor(prefixCheck.newAnchor);
+            }
+          }
+          if (hasDenialCandidates) {
+            const delDenial = this.db.prepare('DELETE FROM audit_denials WHERE seq = ?');
+            for (const dRow of candidateDenials) {
+              denialsDeleted += Number(delDenial.run(Number(dRow.seq)).changes);
+            }
           }
         }
       }
@@ -2457,9 +2464,16 @@ export class Store {
         let changed = false;
         const out: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(value)) {
+          let nextKey = scrubText(k);
+          if (nextKey !== k) {
+            changed = true;
+            if (Object.prototype.hasOwnProperty.call(out, nextKey)) {
+              nextKey = `${nextKey}:${createHash('sha256').update(k).digest('hex').slice(0, 8)}`;
+            }
+          }
           const res = scrubUnknownStrings(v);
           if (res.changed) changed = true;
-          out[k] = res.next;
+          out[nextKey] = res.next;
         }
         return { next: changed ? out : value, changed };
       }
@@ -2475,10 +2489,28 @@ export class Store {
     let skippedActiveIncidents = 0;
 
     const globalEntityIdMap = new Map<string, string>();
+    const knownConnectorIds = new Set<string>();
     const rekeyGlobalEntityId = (origId: string): string => {
       const mapped = globalEntityIdMap.get(origId);
       if (mapped) return mapped;
+      if (origId.startsWith('entity:')) {
+        const inner = origId.slice('entity:'.length);
+        const nextInner = rekeyGlobalEntityId(inner);
+        if (nextInner !== inner) return `entity:${nextInner}`;
+      }
       if (scrubText(origId) === origId) return origId;
+      for (const connId of knownConnectorIds) {
+        const prefix = `${connId}:`;
+        if (origId.startsWith(prefix)) {
+          const rest = origId.slice(prefix.length);
+          const mappedRest =
+            globalEntityIdMap.get(rest) ??
+            `erased-ref:${createHash('sha256').update(`${connId}:${rest}`).digest('hex').slice(0, 12)}`;
+          const qualified = `${prefix}${mappedRest}`;
+          globalEntityIdMap.set(origId, qualified);
+          return qualified;
+        }
+      }
       const opaque = `erased-ref:${createHash('sha256').update(`entity:${origId}`).digest('hex').slice(0, 12)}`;
       globalEntityIdMap.set(origId, opaque);
       return opaque;
@@ -2489,6 +2521,7 @@ export class Store {
       const connRows = this.db
         .prepare('SELECT id, snapshot, last_error, warnings FROM connectors')
         .all() as Row[];
+      for (const row of connRows) knownConnectorIds.add(String(row.id));
       const updConnSnap = this.db.prepare('UPDATE connectors SET snapshot = ? WHERE id = ?');
       const updConnMeta = this.db.prepare('UPDATE connectors SET last_error = ?, warnings = ? WHERE id = ?');
       for (const row of connRows) {
@@ -2499,10 +2532,14 @@ export class Store {
           const placeIdMap = new Map<string, string>();
           const keyMap = new Map<string, string>();
           const addrMap = new Map<string, string>();
+          const redundantMap = new Map<string, string>();
           const existingPlaceIds = new Set<string>([
             ...snapshot.entities.map((e) => e.id),
             ...(snapshot.access?.scopes.map((s) => s.id) ?? []),
           ]);
+          const existingRedundant = new Set<string>(
+            snapshot.links.map((l) => l.redundant).filter((r): r is string => typeof r === 'string'),
+          );
           const allocOpaque = (
             map: Map<string, string>,
             existingSet: Set<string>,
@@ -2533,6 +2570,7 @@ export class Store {
             if (scrubText(entity.id) !== entity.id) {
               const opaque = allocOpaque(placeIdMap, existingPlaceIds, 'erased-ref', entity.id);
               if (!globalEntityIdMap.has(entity.id)) globalEntityIdMap.set(entity.id, opaque);
+              globalEntityIdMap.set(`${id}:${entity.id}`, `${id}:${opaque}`);
             }
             for (const key of entity.keys ?? []) {
               if (scrubText(key) !== key) allocOpaque(keyMap, existingKeys, 'erased-key', key);
@@ -2590,12 +2628,19 @@ export class Store {
             if (entity.attributes) {
               const out: Record<string, string | number | boolean> = {};
               for (const [k, v] of Object.entries(entity.attributes)) {
+                let nextKey = scrubText(k);
+                if (nextKey !== k) {
+                  attrsChanged = true;
+                  if (Object.prototype.hasOwnProperty.call(out, nextKey)) {
+                    nextKey = `${nextKey}:${createHash('sha256').update(k).digest('hex').slice(0, 8)}`;
+                  }
+                }
                 if (typeof v === 'string') {
                   const scrubbed = scrubText(v);
                   if (scrubbed !== v) attrsChanged = true;
-                  out[k] = scrubbed;
+                  out[nextKey] = scrubbed;
                 } else {
-                  out[k] = v;
+                  out[nextKey] = v;
                 }
               }
               if (attrsChanged) nextAttrs = out;
@@ -2629,9 +2674,26 @@ export class Store {
             const nextFrom = remapTarget(link.from);
             const nextTo = remapTarget(link.to);
             const detail = scrubOptText(link.detail);
-            if (nextFrom === link.from && nextTo === link.to && detail === link.detail) return link;
+            const nextRedundant =
+              typeof link.redundant === 'string' && scrubText(link.redundant) !== link.redundant
+                ? allocOpaque(redundantMap, existingRedundant, 'erased-redundancy', link.redundant)
+                : link.redundant;
+            if (
+              nextFrom === link.from &&
+              nextTo === link.to &&
+              detail === link.detail &&
+              nextRedundant === link.redundant
+            ) {
+              return link;
+            }
             snapChanged = true;
-            return { ...link, from: nextFrom, to: nextTo, ...(detail !== undefined ? { detail } : {}) };
+            return {
+              ...link,
+              from: nextFrom,
+              to: nextTo,
+              ...(detail !== undefined ? { detail } : {}),
+              ...(nextRedundant !== undefined ? { redundant: nextRedundant } : {}),
+            };
           });
           let access = snapshot.access;
           if (access) {
@@ -2943,12 +3005,19 @@ export class Store {
           let attrsChanged = false;
           const nextAttrs: Record<string, string | number | boolean> = {};
           for (const [ak, av] of Object.entries(state.attributes)) {
+            let nextAk = scrubText(ak);
+            if (nextAk !== ak) {
+              attrsChanged = true;
+              if (Object.prototype.hasOwnProperty.call(nextAttrs, nextAk)) {
+                nextAk = `${nextAk}:${createHash('sha256').update(ak).digest('hex').slice(0, 8)}`;
+              }
+            }
             if (typeof av === 'string') {
               const scrubbed = scrubText(av);
               if (scrubbed !== av) attrsChanged = true;
-              nextAttrs[ak] = scrubbed;
+              nextAttrs[nextAk] = scrubbed;
             } else {
-              nextAttrs[ak] = av;
+              nextAttrs[nextAk] = av;
             }
           }
           if (nextKey !== key || nextStateId !== state.id || name !== state.name || group !== state.group || attrsChanged) {
@@ -2988,6 +3057,23 @@ export class Store {
           this.db
             .prepare('UPDATE failure_streaks SET streaks = ?, updated_at = ? WHERE id = 1')
             .run(JSON.stringify(validated), new Date().toISOString());
+          entityStatesUpdated = 1;
+        }
+      }
+
+      const ledgerRows = this.db
+        .prepare('SELECT seq, entity_id, canonical_target_key FROM remediation_ledger')
+        .all() as Row[];
+      const updLedger = this.db.prepare(
+        'UPDATE remediation_ledger SET entity_id = ?, canonical_target_key = ? WHERE seq = ?',
+      );
+      for (const row of ledgerRows) {
+        const rawEntityId = String(row.entity_id);
+        const rawCanonical = String(row.canonical_target_key);
+        const nextEntityId = rekeyGlobalEntityId(rawEntityId);
+        const nextCanonical = rekeyGlobalEntityId(rawCanonical);
+        if (nextEntityId !== rawEntityId || nextCanonical !== rawCanonical) {
+          updLedger.run(nextEntityId, nextCanonical, Number(row.seq));
           entityStatesUpdated = 1;
         }
       }
