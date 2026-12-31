@@ -16,6 +16,10 @@ spec:
               value: /etc/pv-tls/ca.crt
             - name: TLS_REQUIRE_CLIENT_CERT
               value: "true"
+            - name: TLS_HEALTHCHECK_CERT_FILE
+              value: /etc/pv-healthcheck-tls/tls.crt
+            - name: TLS_HEALTHCHECK_KEY_FILE
+              value: /etc/pv-healthcheck-tls/tls.key
             - name: TLS_HEALTHCHECK_SERVERNAME
               value: platform-visualizer
           livenessProbe:
@@ -36,8 +40,15 @@ spec:
             - name: pv-tls
               mountPath: /etc/pv-tls
               readOnly: true
+            - name: pv-healthcheck-tls
+              mountPath: /etc/pv-healthcheck-tls
+              readOnly: true
       volumes:
         - name: pv-tls
           secret:
             secretName: platform-visualizer-tls
+            defaultMode: 0440
+        - name: pv-healthcheck-tls
+          secret:
+            secretName: platform-visualizer-healthcheck-client-tls
             defaultMode: 0440

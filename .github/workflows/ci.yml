@@ -45,6 +45,16 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
+      - name: Validate Kubernetes Kustomize base and production overlays
+        run: |
+          set -euo pipefail
+          kubectl kustomize deploy/k8s/base >/dev/null
+          prod_yaml="$(kubectl kustomize deploy/k8s/overlays/production)"
+          printf '%s' "$prod_yaml" | grep -q 'storageClassName: encrypted-gp3'
+          mtls_yaml="$(kubectl kustomize deploy/k8s/overlays/production-mtls)"
+          printf '%s' "$mtls_yaml" | grep -q 'fsGroup: 101'
+          printf '%s' "$mtls_yaml" | grep -q 'TLS_HEALTHCHECK_CERT_FILE'
+          printf '%s' "$mtls_yaml" | grep -q 'proxy_ssl_verify on'
 
   container:
     runs-on: ubuntu-latest

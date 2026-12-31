@@ -41,6 +41,12 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
+      - name: Validate Kubernetes Kustomize overlays
+        run: |
+          set -euo pipefail
+          kubectl kustomize deploy/k8s/base >/dev/null
+          kubectl kustomize deploy/k8s/overlays/production >/dev/null
+          kubectl kustomize deploy/k8s/overlays/production-mtls >/dev/null
 
   codeql:
     runs-on: ubuntu-latest
@@ -65,6 +71,9 @@ jobs:
     needs: [verify, codeql]
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: true
       matrix:
@@ -79,7 +88,11 @@ jobs:
           persist-credentials: false
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Build single-architecture image archive for pre-publish gate
+      - id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+      - name: Build single-architecture image once into local archive
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -87,7 +100,8 @@ jobs:
           push: false
           outputs: type=docker,dest=/tmp/platform-visualizer-${{ matrix.arch }}.tar
           tags: platform-visualizer:release-${{ matrix.arch }}
-      - name: Scan ${{ matrix.platform }} image with Trivy before publishing
+          labels: ${{ steps.meta.outputs.labels }}
+      - name: Scan exact ${{ matrix.platform }} archive with Trivy before pushing
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
           input: /tmp/platform-visualizer-${{ matrix.arch }}.tar
@@ -96,9 +110,9 @@ jobs:
           ignore-unfixed: true
           vuln-type: os,library
           severity: CRITICAL,HIGH
-      - name: Load ${{ matrix.platform }} archive for SPDX SBOM generation
+      - name: Load verified ${{ matrix.platform }} archive
         run: docker load -i /tmp/platform-visualizer-${{ matrix.arch }}.tar
-      - name: Generate per-architecture SPDX SBOM
+      - name: Generate per-architecture SPDX SBOM from verified image
         uses: anchore/sbom-action@9f7302141466aa6482940f15371237e9d9f4c34a # v0.19.0
         with:
           image: platform-visualizer:release-${{ matrix.arch }}
@@ -110,11 +124,33 @@ jobs:
           name: release-sbom-${{ matrix.arch }}-spdx
           path: release-sbom-${{ matrix.arch }}.spdx.json
           retention-days: 90
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push verified ${{ matrix.platform }} image and record immutable digest
+        run: |
+          set -euo pipefail
+          repo="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          staging_ref="ghcr.io/${repo}:staging-${GITHUB_RUN_ID}-${{ matrix.arch }}"
+          docker tag "platform-visualizer:release-${{ matrix.arch }}" "${staging_ref}"
+          docker push "${staging_ref}"
+          digest="$(docker inspect --format='{{index .RepoDigests 0}}' "${staging_ref}" | cut -d'@' -f2)"
+          test -n "${digest}"
+          mkdir -p /tmp/digests
+          printf '%s\n' "${digest}" > "/tmp/digests/${{ matrix.arch }}.digest"
+      - name: Upload verified architecture digest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-digest-${{ matrix.arch }}
+          path: /tmp/digests/${{ matrix.arch }}.digest
+          retention-days: 7
 
   publish:
     needs: [verify, codeql, scan-platforms]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
@@ -124,13 +160,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: verified-digest-*
+          path: /tmp/digests
+          merge-multiple: true
       - id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
@@ -138,24 +178,33 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-      - id: build
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          sbom: true
-          provenance: mode=max
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+      - id: promote
+        name: Assemble multi-arch manifest directly from verified scanned digests (no rebuild)
+        run: |
+          set -euo pipefail
+          repo="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          amd64_digest="$(tr -d '[:space:]' < /tmp/digests/amd64.digest)"
+          arm64_digest="$(tr -d '[:space:]' < /tmp/digests/arm64.digest)"
+          tag_args=()
+          while IFS= read -r tag; do
+            [ -n "${tag}" ] && tag_args+=("--tag" "${tag}")
+          done <<< "${{ steps.meta.outputs.tags }}"
+          docker buildx imagetools create "${tag_args[@]}" \
+            "ghcr.io/${repo}@${amd64_digest}" \
+            "ghcr.io/${repo}@${arm64_digest}"
+          first_tag="${tag_args[1]}"
+          manifest_digest="$(docker buildx imagetools inspect "${first_tag}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          test -n "${manifest_digest}"
+          echo "digest=${manifest_digest}" >> "${GITHUB_OUTPUT}"
+          echo "repo=${repo}" >> "${GITHUB_OUTPUT}"
       - name: Install Cosign
         uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
       - name: Sign verified multi-arch manifest digest with Sigstore Cosign (keyless)
         run: |
-          cosign sign --yes "ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}"
+          cosign sign --yes "ghcr.io/${{ steps.promote.outputs.repo }}@${{ steps.promote.outputs.digest }}"
       - name: Attest SLSA build provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
-          subject-name: ghcr.io/${{ github.repository }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-name: ghcr.io/${{ steps.promote.outputs.repo }}
+          subject-digest: ${{ steps.promote.outputs.digest }}
           push-to-registry: true
