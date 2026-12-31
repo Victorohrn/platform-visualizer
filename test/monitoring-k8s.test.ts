@@ -2654,9 +2654,30 @@ test('Unit 5 / Astra P0-C: beforeDispatch synchronously blocks HTTP PATCH if eme
   const afterBlock = store.getIncident(paused.id)!;
   assert.equal(afterBlock.status, 'failed');
   assert.equal(afterBlock.plannedRemediations[0]!.status, 'skipped');
-  const ledger = store.listRemediationAttempts(afterBlock.reconciledBudgetKey ?? afterBlock.canonicalTargetKey!, 10);
+  const budgetKey = afterBlock.reconciledBudgetKey ?? afterBlock.canonicalTargetKey!;
+  const ledger = store.listRemediationAttempts(budgetKey, 10);
   assert.equal(ledger.length, 1);
-  assert.equal(ledger[0]!.outcome, 'failed', 'ledger must record failed when blocked before PATCH');
+  assert.equal(ledger[0]!.outcome, 'skipped', 'ledger must mark skipped so pre-PATCH block releases budget');
+  assert.equal(
+    store.countRecentRemediations(new Date(0).toISOString(), budgetKey),
+    0,
+    'pre-PATCH block must NOT consume entity hourly remediation budget',
+  );
+  const blockAudits = store.listAuditEvents(50);
+  const blockOpId = afterBlock.plannedRemediations[0]!.executionPlan!.operationId;
+  const blockIntent = blockAudits.find(
+    (e) => e.action === 'monitoring.remediation.intent' && e.metadata?.operationId === blockOpId,
+  );
+  const blockOutcome = blockAudits.find(
+    (e) => e.action === 'monitoring.remediation.outcome' && e.metadata?.operationId === blockOpId,
+  );
+  assert.ok(blockIntent, 'pre-PATCH block must emit monitoring.remediation.intent');
+  assert.equal(blockIntent.outcome, 'allowed');
+  assert.ok(blockOutcome, 'pre-PATCH block must emit matching monitoring.remediation.outcome');
+  assert.equal(blockOutcome.outcome, 'failed');
+  assert.equal(blockOutcome.metadata?.remediationStatus, 'skipped');
+  assert.equal(blockOutcome.metadata?.patchDispatched, false);
+  assert.equal(store.verifyAuditLogChain().valid, true);
   await platform.stop();
 });
 
@@ -2724,6 +2745,23 @@ test('Unit 5 / Astra P0-H & Fable P1: mid-PATCH cancellation marks remediation &
   const ledger = store.listRemediationAttempts(inc.reconciledBudgetKey ?? inc.canonicalTargetKey!, 10);
   assert.equal(ledger.length, 1);
   assert.equal(ledger[0]!.outcome, 'uncertain', 'ledger outcome must be uncertain on mid-PATCH cancellation');
+
+  const cancelOpId = inc.plannedRemediations[0]!.executionPlan!.operationId;
+  const cancelAudits = store.listAuditEvents(50);
+  const cancelIntent = cancelAudits.find(
+    (e) => e.action === 'monitoring.remediation.intent' && e.metadata?.operationId === cancelOpId,
+  );
+  const cancelOutcome = cancelAudits.find(
+    (e) => e.action === 'monitoring.remediation.outcome' && e.metadata?.operationId === cancelOpId,
+  );
+  assert.ok(cancelIntent, 'mid-PATCH cancellation must have matching intent audit event');
+  assert.equal(cancelIntent.metadata?.mode, 'autonomous');
+  assert.ok(cancelOutcome, 'mid-PATCH cancellation must emit uncertain outcome audit event');
+  assert.equal(cancelOutcome.outcome, 'failed');
+  assert.equal(cancelOutcome.metadata?.remediationStatus, 'uncertain');
+  assert.equal(cancelOutcome.metadata?.uncertain, true);
+  assert.equal(cancelOutcome.metadata?.patchDispatched, true);
+  assert.equal(store.verifyAuditLogChain().valid, true);
 });
 
 test('Unit 6 / Astra P0-E: two K8s connectors with different API server URL aliases targeting the same kube-system UID share ONE transactional SQLite budget', async () => {
@@ -3286,4 +3324,72 @@ test('Round 5 / Astra P1-7: DaemonSet verification matches controller-revision-h
   });
   assert.equal(healthyVerify.healthy, true);
   assert.equal(healthyVerify.timedOut, false);
+});
+
+test('Round 5 / Fable P2: pre-PATCH block releases hourly budget so a subsequent remediation succeeds with maxAttemptsPerEntity=1', async () => {
+  const state = createBadImageRolloutState();
+  let rsGetCount = 0;
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig-budget-release.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+
+  const snapshot: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-1',
+        kind: 'workload',
+        name: 'checkout',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+
+  const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot);
+  store.saveMonitoringConfig({
+    ...store.getMonitoringConfig(),
+    maxAttemptsPerEntity: 1,
+    maxMutationsPerHour: 1,
+  });
+  const entityId = platform.topology().entities[0]!.id;
+
+  const paused1 = await platform.triggerTroubleshooting({ entityId, mode: 'approval_required' });
+  assert.equal(paused1.status, 'awaiting_approval');
+
+  state.onGet = (path) => {
+    if (path.endsWith('/replicasets')) {
+      rsGetCount += 1;
+      if (rsGetCount === 2) {
+        const cfg = store.getMonitoringConfig();
+        store.saveMonitoringConfig({ ...cfg, emergencyStop: true });
+      }
+    }
+  };
+
+  await assert.rejects(
+    () => platform.approveRemediation(paused1.id, { decision: 'approve' }),
+    /Emergency stop is active/i,
+  );
+  assert.equal(state.patches.length, 0);
+
+  // Clear emergencyStop & hook: budget must still be 0/1 so the retry executes and resolves!
+  state.onGet = undefined;
+  const cfg = store.getMonitoringConfig();
+  store.saveMonitoringConfig({ ...cfg, emergencyStop: false });
+
+  const paused2 = await platform.triggerTroubleshooting({ entityId, mode: 'approval_required' });
+  assert.equal(paused2.status, 'awaiting_approval');
+  const resolved = await platform.approveRemediation(paused2.id, { decision: 'approve' });
+  assert.equal(resolved.status, 'resolved');
+  assert.equal(resolved.plannedRemediations[0]!.status, 'executed');
+  assert.equal(state.patches.length, 1);
+
+  const budgetKey = resolved.reconciledBudgetKey ?? resolved.canonicalTargetKey!;
+  assert.equal(store.countRecentRemediations(new Date(0).toISOString(), budgetKey), 1);
+  assert.equal(store.verifyAuditLogChain().valid, true);
+  await platform.stop();
 });

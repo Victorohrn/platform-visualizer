@@ -259,6 +259,37 @@ function entityPriority(entity: Entity): number {
   return KIND_PRIORITY[entity.kind] ?? 6;
 }
 
+function parseLegacySourceStamps(stamp: string | undefined): Record<string, string> {
+  if (!stamp || stamp === 'unobserved') return {};
+  const parsed: Record<string, string> = {};
+  for (const part of stamp.split('|')) {
+    const eq = part.indexOf('=');
+    if (eq > 0 && eq < part.length - 1) {
+      parsed[part.slice(0, eq)] = part.slice(eq + 1);
+    }
+  }
+  return parsed;
+}
+
+function isStrictlyNewerTimestamp(candidate: string, baseline: string): boolean {
+  const candidateMs = Date.parse(candidate);
+  const baselineMs = Date.parse(baseline);
+  if (Number.isFinite(candidateMs) && Number.isFinite(baselineMs)) {
+    return candidateMs > baselineMs;
+  }
+  return candidate > baseline;
+}
+
+function latestTimestampOf(stamps: Readonly<Record<string, string>>): string | undefined {
+  let latest: string | undefined;
+  for (const ts of Object.values(stamps)) {
+    if (!latest || isStrictlyNewerTimestamp(ts, latest)) {
+      latest = ts;
+    }
+  }
+  return latest;
+}
+
 export class MonitorEngine {
   private readonly store: Store;
   private readonly host: MonitorEngineHost;
@@ -382,6 +413,7 @@ export class MonitorEngine {
         affectedRemediations.length > 0 &&
         canTransitionIncident(incident.status, 'remediated_unverified')
       ) {
+        const interruptedRemediations = [];
         for (const rem of incident.plannedRemediations) {
           if (rem.status === 'executing') {
             rem.status = 'uncertain';
@@ -390,6 +422,7 @@ export class MonitorEngine {
             if (rem.executionPlan?.operationId) {
               this.store.updateRemediationLedgerOutcome(rem.executionPlan.operationId, 'uncertain');
             }
+            interruptedRemediations.push(rem);
           }
         }
         const opIds = affectedRemediations
@@ -411,6 +444,33 @@ export class MonitorEngine {
               : 'Server restarted while remediation or verification was in progress. Marked remediated_unverified so cluster state is verified before any retry.',
         });
         this.store.saveIncident(incident, incident.version);
+        for (const rem of interruptedRemediations) {
+          const plan = rem.executionPlan;
+          const targetType = plan ? plan.resourceKind.toLowerCase() : incident.entityKind;
+          const targetId = plan
+            ? (plan.namespace ? `${plan.namespace}/${plan.resourceName}` : plan.resourceName)
+            : rem.target;
+          this.recordAudit(
+            SYSTEM_ACTOR,
+            'monitoring.remediation.outcome',
+            targetType,
+            targetId,
+            'failed',
+            rem.result ?? 'Interrupted by server restart while PATCH was executing.',
+            {
+              remediationStatus: 'uncertain',
+              uncertain: true,
+              operationId: plan?.operationId ?? null,
+              incidentId: incident.id,
+              action: rem.action,
+              mode: incident.mode,
+              clusterUid: plan?.clusterUid ?? null,
+              resourceUid: plan?.resourceUid ?? null,
+              reason: 'server_restart',
+              detail: rem.result ?? 'Interrupted by server restart while PATCH was executing.',
+            },
+          );
+        }
         changed = true;
         continue;
       }
@@ -696,7 +756,9 @@ export class MonitorEngine {
     );
     const topology = this.host.topology();
 
-    const entityObservation = (entity: Entity): { stamp: string; latestAt?: string } => {
+    const entityObservation = (
+      entity: Entity,
+    ): { stamp: string; latestAt?: string; failingSourceStamps: Record<string, string> } => {
       let sourceIds = entity.sources;
       if (entity.status === 'down' || entity.status === 'unknown') {
         const failing = findFailingSourceIds(entity, snapshotByConnectorId);
@@ -710,13 +772,17 @@ export class MonitorEngine {
           return ts ? { id, ts } : undefined;
         })
         .filter((item): item is { id: string; ts: string } => Boolean(item));
-      if (pairs.length === 0) return { stamp: 'unobserved' };
+      if (pairs.length === 0) return { stamp: 'unobserved', failingSourceStamps: {} };
+      const failingSourceStamps: Record<string, string> = {};
+      for (const item of pairs) {
+        failingSourceStamps[item.id] = item.ts;
+      }
       const stamp = pairs
         .map((item) => `${item.id}=${item.ts}`)
         .sort()
         .join('|');
       const timestamps = pairs.map((item) => item.ts).sort();
-      return { stamp, latestAt: timestamps[timestamps.length - 1] };
+      return { stamp, latestAt: timestamps[timestamps.length - 1], failingSourceStamps };
     };
 
     const previous = this.store.getEntityStates();
@@ -740,25 +806,61 @@ export class MonitorEngine {
           nextStreaks[entity.id] = {
             count: 1,
             lastObservationAt: obs.stamp,
+            failingSourceStamps: obs.failingSourceStamps,
             incidentOpened: false,
             lastStatus: entity.status,
             firstDownAt: priorDownSince,
           };
-        } else if (obs.stamp !== prior.lastObservationAt) {
-          nextStreaks[entity.id] = {
-            count: prior.count + 1,
-            lastObservationAt: obs.stamp,
-            incidentOpened: prior.incidentOpened,
-            lastStatus: entity.status,
-            firstDownAt: priorDownSince,
-          };
         } else {
-          // Re-scanning the exact same failing connector snapshot NEVER advances the debounce streak!
-          nextStreaks[entity.id] = {
-            ...prior,
-            lastStatus: entity.status,
-            firstDownAt: priorDownSince,
-          };
+          const priorStamps = prior.failingSourceStamps ?? parseLegacySourceStamps(prior.lastObservationAt);
+          const obsEntries = Object.entries(obs.failingSourceStamps);
+          const priorEntriesCount = Object.keys(priorStamps).length;
+
+          let hasFresherObservation = false;
+          if (obsEntries.length === 0 && priorEntriesCount === 0) {
+            hasFresherObservation = obs.stamp !== prior.lastObservationAt;
+          } else {
+            const maxPriorStamp = latestTimestampOf(priorStamps);
+            for (const [sourceId, newStamp] of obsEntries) {
+              const prevStamp = priorStamps[sourceId];
+              if (prevStamp !== undefined) {
+                if (isStrictlyNewerTimestamp(newStamp, prevStamp)) {
+                  hasFresherObservation = true;
+                  break;
+                }
+              } else if (!maxPriorStamp || isStrictlyNewerTimestamp(newStamp, maxPriorStamp)) {
+                hasFresherObservation = true;
+                break;
+              }
+            }
+          }
+
+          const mergedStamps: Record<string, string> = { ...priorStamps };
+          for (const [sourceId, ts] of obsEntries) {
+            const existing = mergedStamps[sourceId];
+            if (!existing || isStrictlyNewerTimestamp(ts, existing)) {
+              mergedStamps[sourceId] = ts;
+            }
+          }
+
+          if (hasFresherObservation) {
+            nextStreaks[entity.id] = {
+              count: prior.count + 1,
+              lastObservationAt: obs.stamp,
+              failingSourceStamps: mergedStamps,
+              incidentOpened: prior.incidentOpened,
+              lastStatus: entity.status,
+              firstDownAt: priorDownSince,
+            };
+          } else {
+            // Re-scanning stale failing snapshots (or losing a recovering source without a fresher failing poll) NEVER advances the debounce streak.
+            nextStreaks[entity.id] = {
+              ...prior,
+              failingSourceStamps: mergedStamps,
+              lastStatus: entity.status,
+              firstDownAt: priorDownSince,
+            };
+          }
         }
       }
       // Entities in 'up' status have their streaks and outage-opened flags cleared.
@@ -1737,6 +1839,8 @@ export class MonitorEngine {
       isMassOutageActive: (scopeKey, fallbackScopeKeys) =>
         this.isMassOutageActive(scopeKey, fallbackScopeKeys),
       withClusterLock: (clusterKey, fn) => this.withClusterLock(clusterKey, fn),
+      recordAudit: (action, targetType, targetId, outcome, detail, metadata) =>
+        this.recordAudit(actor, action, targetType, targetId, outcome, detail, metadata),
       triggerSync: this.host.triggerSync,
       now: this.nowFn,
       signal,

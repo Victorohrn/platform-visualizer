@@ -143,6 +143,26 @@ describe('connectors', () => {
     assert.deepEqual(await missing.json(), { error: '"Address" is required' });
     assert.equal((await call('/api/connectors', 'POST', { type: 'nope', name: 'x', config: {} })).status, 400);
   });
+
+  test('syncing a nonexistent connector returns 404 without recording a succeeded audit event', async () => {
+    const missingSync = await call('/api/connectors/nonexistent-id/sync', 'POST');
+    assert.equal(missingSync.status, 404);
+    const auditsAfterMissing = store.listAuditEvents(50);
+    assert.equal(
+      auditsAfterMissing.filter((e) => e.action === 'connector.sync').length,
+      0,
+      'nonexistent connector sync must NOT record a succeeded audit event',
+    );
+
+    const { id } = await add({ url: 'https://x' });
+    const existingSync = await call(`/api/connectors/${id}/sync`, 'POST');
+    assert.equal(existingSync.status, 202);
+    const syncAudits = store.listAuditEvents(50).filter((e) => e.action === 'connector.sync');
+    assert.equal(syncAudits.length, 1);
+    assert.equal(syncAudits[0]!.targetId, id);
+    assert.equal(syncAudits[0]!.outcome, 'succeeded');
+    assert.equal(store.verifyAuditLogChain().valid, true);
+  });
 });
 
 describe('access', () => {

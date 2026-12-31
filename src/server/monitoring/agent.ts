@@ -7,6 +7,7 @@ import {
   canTransitionIncident,
   isNamespaceAllowed,
   type ApproveRemediationInput,
+  type AuditOutcome,
   type ChangeCorrelation,
   type EntityChange,
   type ExecutionPlan,
@@ -82,6 +83,14 @@ export interface AgentDependencies {
   isCancelled?(incidentId: string): boolean;
   isMassOutageActive?(scopeKey?: string, fallbackScopeKeys?: readonly string[]): boolean;
   withClusterLock?<T>(clusterKey: string, fn: () => Promise<T>): Promise<T>;
+  recordAudit?(
+    action: string,
+    targetType: string,
+    targetId: string,
+    outcome: AuditOutcome,
+    detail: string,
+    metadata?: Record<string, unknown>,
+  ): void;
   triggerSync?(connectorId: string): void;
   now(): Date;
   signal?: AbortSignal;
@@ -3357,9 +3366,32 @@ async function executeRemediationsAndConclude(
     }
 
     for (let idx = 0; idx < validated.length; idx++) {
-      const { remediation, plan, liveResourceVersion, expectedClusterUid, clusterLockKey, readK8s, writeK8s } =
-        validated[idx]!;
+      const {
+        remediation,
+        plan,
+        liveResourceVersion,
+        expectedClusterUid,
+        reconciledTargetKey,
+        clusterLockKey,
+        readK8s,
+        writeK8s,
+      } = validated[idx]!;
       const remainingOpIds = validated.slice(idx).map((item) => item.plan.operationId);
+      const targetType = plan.resourceKind.toLowerCase();
+      const targetLabel = plan.namespace ? `${plan.namespace}/${plan.resourceName}` : plan.resourceName;
+      const auditBaseMetadata: Record<string, unknown> = {
+        operationId: plan.operationId,
+        incidentId: incident.id,
+        action: remediation.action,
+        mode: incident.mode,
+        actor: actorName,
+        clusterUid: expectedClusterUid ?? plan.clusterUid ?? null,
+        resourceKind: plan.resourceKind,
+        namespace: plan.namespace ?? null,
+        resourceName: plan.resourceName,
+        resourceUid: plan.resourceUid,
+        reconciledBudgetKey: reconciledTargetKey,
+      };
 
       if (deps.isCancelled?.(incident.id) || deps.signal?.aborted) {
         for (const opId of remainingOpIds) {
@@ -3383,6 +3415,15 @@ async function executeRemediationsAndConclude(
         }
         throw error;
       }
+
+      deps.recordAudit?.(
+        'monitoring.remediation.intent',
+        targetType,
+        targetLabel,
+        'allowed',
+        `Starting ${remediation.action} on ${plan.resourceKind} ${targetLabel} (operation=${plan.operationId}, mode=${incident.mode})`,
+        auditBaseMetadata,
+      );
 
       let beforeDispatchHookInvoked = false;
       let patchDispatched = false;
@@ -3422,6 +3463,20 @@ async function executeRemediationsAndConclude(
         remediation.status = 'executed';
         remediation.result = result.summary;
         deps.store.updateRemediationLedgerOutcome(plan.operationId, 'executed');
+        deps.recordAudit?.(
+          'monitoring.remediation.outcome',
+          targetType,
+          targetLabel,
+          'succeeded',
+          result.summary,
+          {
+            ...auditBaseMetadata,
+            remediationStatus: 'executed',
+            uncertain: false,
+            patchDispatched: true,
+            detail: redactText(result.summary),
+          },
+        );
         anyExecuted = true;
         if (plan.resourceKind !== 'Node') {
           executedWorkloadPlan = plan;
@@ -3462,7 +3517,21 @@ async function executeRemediationsAndConclude(
           if (!wasPatchDispatched) {
             remediation.status = 'skipped';
             remediation.result = 'Cancelled before Kubernetes PATCH was dispatched.';
-            deps.store.updateRemediationLedgerOutcome(plan.operationId, 'failed');
+            deps.store.updateRemediationLedgerOutcome(plan.operationId, 'skipped');
+            deps.recordAudit?.(
+              'monitoring.remediation.outcome',
+              targetType,
+              targetLabel,
+              'failed',
+              remediation.result,
+              {
+                ...auditBaseMetadata,
+                remediationStatus: 'skipped',
+                uncertain: false,
+                patchDispatched: false,
+                detail: redactText(remediation.result),
+              },
+            );
             appendTimeline(incident, cancelNow, {
               stepId: remediation.stepId,
               action: remediation.action,
@@ -3477,6 +3546,20 @@ async function executeRemediationsAndConclude(
             remediation.result =
               'Cancelled while Kubernetes PATCH was in flight; cluster state is uncertain and must be verified before retrying.';
             deps.store.updateRemediationLedgerOutcome(plan.operationId, 'uncertain');
+            deps.recordAudit?.(
+              'monitoring.remediation.outcome',
+              targetType,
+              targetLabel,
+              'failed',
+              remediation.result,
+              {
+                ...auditBaseMetadata,
+                remediationStatus: 'uncertain',
+                uncertain: true,
+                patchDispatched: true,
+                detail: redactText(remediation.result),
+              },
+            );
             incident.restored = false;
             incident.lastError = remediation.result;
             appendTimeline(incident, cancelNow, {
@@ -3504,7 +3587,21 @@ async function executeRemediationsAndConclude(
           remediation.status = 'skipped';
           remediation.result = errMsg;
           incident.lastError = errMsg;
-          deps.store.updateRemediationLedgerOutcome(plan.operationId, 'failed');
+          deps.store.updateRemediationLedgerOutcome(plan.operationId, 'skipped');
+          deps.recordAudit?.(
+            'monitoring.remediation.outcome',
+            targetType,
+            targetLabel,
+            'failed',
+            errMsg,
+            {
+              ...auditBaseMetadata,
+              remediationStatus: 'skipped',
+              uncertain: false,
+              patchDispatched: false,
+              detail: errMsg,
+            },
+          );
           appendTimeline(incident, blockNow, {
             stepId: remediation.stepId,
             action: remediation.action,
@@ -3529,6 +3626,20 @@ async function executeRemediationsAndConclude(
           remediation.result = errMsg;
           incident.lastError = errMsg;
           deps.store.updateRemediationLedgerOutcome(plan.operationId, 'failed');
+          deps.recordAudit?.(
+            'monitoring.remediation.outcome',
+            targetType,
+            targetLabel,
+            'failed',
+            errMsg,
+            {
+              ...auditBaseMetadata,
+              remediationStatus: 'stale',
+              uncertain: false,
+              patchDispatched: wasPatchDispatched,
+              detail: errMsg,
+            },
+          );
           appendTimeline(incident, conflictNow, {
             stepId: remediation.stepId,
             action: remediation.action,
@@ -3549,6 +3660,20 @@ async function executeRemediationsAndConclude(
           remediation.result = errMsg;
           incident.lastError = errMsg;
           deps.store.updateRemediationLedgerOutcome(plan.operationId, 'failed');
+          deps.recordAudit?.(
+            'monitoring.remediation.outcome',
+            targetType,
+            targetLabel,
+            'failed',
+            errMsg,
+            {
+              ...auditBaseMetadata,
+              remediationStatus: 'failed',
+              uncertain: false,
+              patchDispatched: wasPatchDispatched,
+              detail: errMsg,
+            },
+          );
           anyFailed = true;
           appendTimeline(incident, deps.now().toISOString(), {
             stepId: remediation.stepId,
@@ -3593,6 +3718,20 @@ async function executeRemediationsAndConclude(
           const uncertainDetail = `Ambiguous PATCH outcome (${errMsg}). ${reconcileNote}`;
           remediation.result = uncertainDetail;
           incident.lastError = uncertainDetail;
+          deps.recordAudit?.(
+            'monitoring.remediation.outcome',
+            targetType,
+            targetLabel,
+            'failed',
+            uncertainDetail,
+            {
+              ...auditBaseMetadata,
+              remediationStatus: 'uncertain',
+              uncertain: true,
+              patchDispatched: wasPatchDispatched,
+              detail: redactText(uncertainDetail),
+            },
+          );
           appendTimeline(incident, deps.now().toISOString(), {
             stepId: remediation.stepId,
             action: remediation.action,

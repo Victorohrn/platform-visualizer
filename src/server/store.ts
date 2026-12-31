@@ -34,6 +34,7 @@ export class IncidentConflictError extends Error {
 export const failureStreakEntrySchema = z.object({
   count: z.number().int().nonnegative(),
   lastObservationAt: z.string().optional(),
+  failingSourceStamps: z.record(z.string(), z.string()).optional(),
   incidentOpened: z.boolean().optional(),
   lastStatus: z.string().optional(),
   firstDownAt: z.string().optional(),

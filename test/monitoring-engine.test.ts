@@ -2994,6 +2994,20 @@ test('Unit 6 / Astra P0-H: startup recovery transitions executing planned remedi
   assert.equal(ledger1[0]!.outcome, 'uncertain', 'incident ledger entry must transition from executing to uncertain');
   const ledgerOrphan = store.listRemediationAttempts('k8s:uid-restart:deployment:dep-orphan', 10);
   assert.equal(ledgerOrphan[0]!.outcome, 'uncertain', 'orphaned executing ledger entry must transition to uncertain');
+
+  const recoveryAudits = store.listAuditEvents(50);
+  const restartOutcome = recoveryAudits.find(
+    (e) =>
+      e.action === 'monitoring.remediation.outcome' &&
+      e.metadata?.operationId === 'op-startup-exec',
+  );
+  assert.ok(restartOutcome, 'startup recovery must emit chained monitoring.remediation.outcome');
+  assert.equal(restartOutcome.outcome, 'failed');
+  assert.equal(restartOutcome.metadata?.remediationStatus, 'uncertain');
+  assert.equal(restartOutcome.metadata?.uncertain, true);
+  assert.equal(restartOutcome.metadata?.incidentId, 'inc-restart-exec');
+  assert.equal(restartOutcome.metadata?.reason, 'server_restart');
+  assert.equal(store.verifyAuditLogChain().valid, true);
 });
 
 test('Unit 6 / Fable P1 & Astra P1: manual trigger without playbookId refuses disabled/out-of-scope fallback and resolveIncident cleans up cancelledIncidents', async () => {
@@ -3533,4 +3547,168 @@ test('Round 5 / Fable P2: scale-from-zero approval passes revalidation and execu
   assert.equal(approved.restored, true);
   assert.equal(approved.plannedRemediations[0]!.status, 'executed');
   assert.ok(k8sCalls.includes('scaleWorkload:prod/zero-app:2'));
+});
+
+test('Round 5 / Astra P1-10: autonomous remediation emits chained intent and outcome audit events with operation metadata', async () => {
+  enableRemediation();
+
+  const autoPb = platform.createPlaybook({
+    name: 'Autonomous Rollback',
+    description: 'Autonomously roll back unhealthy deployments',
+    instructions: '',
+    enabled: true,
+    mode: 'autonomous',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['workload'], triggerStatus: ['down'] },
+    steps: [
+      { id: 's1', action: 'k8s_inspect_workload', title: 'Inspect workload', continueOnError: true },
+      { id: 's2', action: 'k8s_rollback_deployment', title: 'Rollback deployment', continueOnError: true },
+      { id: 's3', action: 'k8s_verify_health', title: 'Verify health', continueOnError: true },
+    ],
+  });
+
+  currentSnapshot = {
+    entities: [
+      { id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+    ],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+
+  currentInspection = makeWorkloadInspection({
+    name: 'api',
+    uid: 'dep-uid-auto-audit',
+    clusterUid: 'cluster-uid-test',
+  });
+  k8sOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+
+  const entity = platform.topology().entities.find((e) => e.name === 'api')!;
+  const incident = await platform.triggerTroubleshooting({
+    entityId: entity.id,
+    playbookId: autoPb.id,
+    mode: 'autonomous',
+  });
+  assert.equal(incident.status, 'resolved');
+  assert.equal(incident.plannedRemediations[0]!.status, 'executed');
+
+  const opId = incident.plannedRemediations[0]!.executionPlan!.operationId;
+  const audits = store.listAuditEvents(100);
+  const intent = audits.find(
+    (e) => e.action === 'monitoring.remediation.intent' && e.metadata?.operationId === opId,
+  );
+  const outcome = audits.find(
+    (e) => e.action === 'monitoring.remediation.outcome' && e.metadata?.operationId === opId,
+  );
+
+  assert.ok(intent, 'autonomous remediation must emit monitoring.remediation.intent into audit_log');
+  assert.equal(intent.outcome, 'allowed');
+  assert.equal(intent.targetType, 'deployment');
+  assert.equal(intent.targetId, 'prod/api');
+  assert.equal(intent.metadata?.incidentId, incident.id);
+  assert.equal(intent.metadata?.clusterUid, 'cluster-uid-test');
+  assert.equal(intent.metadata?.resourceUid, 'dep-uid-auto-audit');
+  assert.equal(intent.metadata?.mode, 'autonomous');
+  assert.equal(intent.metadata?.action, 'k8s_rollback_deployment');
+  assert.ok(intent.entryHash, 'intent event must be SHA-256 hash-chained');
+
+  assert.ok(outcome, 'autonomous remediation must emit monitoring.remediation.outcome into audit_log');
+  assert.equal(outcome.outcome, 'succeeded');
+  assert.equal(outcome.targetType, 'deployment');
+  assert.equal(outcome.targetId, 'prod/api');
+  assert.equal(outcome.metadata?.incidentId, incident.id);
+  assert.equal(outcome.metadata?.clusterUid, 'cluster-uid-test');
+  assert.equal(outcome.metadata?.resourceUid, 'dep-uid-auto-audit');
+  assert.equal(outcome.metadata?.mode, 'autonomous');
+  assert.equal(outcome.metadata?.remediationStatus, 'executed');
+  assert.equal(outcome.metadata?.uncertain, false);
+  assert.ok(outcome.entryHash, 'outcome event must be SHA-256 hash-chained');
+
+  const verification = store.verifyAuditLogChain();
+  assert.equal(verification.valid, true, 'SHA-256 audit_log hash chain must remain valid');
+  assert.ok(verification.checked >= 2);
+});
+
+test('Round 5 / Astra P1-11: monotonic per-source debounce does not advance streak when one of two failing sources recovers while the other stays stale', async () => {
+  enableRemediation({ consecutiveFailuresBeforeOpen: 2 });
+
+  const linuxConnectorId = store.create({
+    type: 'linux',
+    name: 'Linux Host Agent',
+    enabled: true,
+    intervalMinutes: 15,
+    config: {},
+  });
+
+  const sourceADownSnap: Snapshot = {
+    entities: [
+      {
+        id: 'node:worker-debounce',
+        kind: 'server',
+        name: 'worker-debounce',
+        status: 'down',
+        keys: ['machine-id:mid-debounce-11'],
+        addresses: ['10.20.0.99'],
+      },
+    ],
+    links: [],
+  };
+  const sourceBDownSnap: Snapshot = {
+    entities: [
+      {
+        id: 'host:worker-debounce',
+        kind: 'server',
+        name: 'worker-debounce',
+        status: 'down',
+        keys: ['machine-id:mid-debounce-11'],
+        addresses: ['10.20.0.99'],
+      },
+    ],
+    links: [],
+  };
+  const sourceBUpSnap: Snapshot = {
+    entities: [
+      {
+        id: 'host:worker-debounce',
+        kind: 'server',
+        name: 'worker-debounce',
+        status: 'up',
+        keys: ['machine-id:mid-debounce-11'],
+        addresses: ['10.20.0.99'],
+      },
+    ],
+    links: [],
+  };
+
+  // Scan 1: Both source A (K8s) and source B (Linux) report down at t1 -> count = 1.
+  store.recordSuccess(connectorId, sourceADownSnap, []);
+  store.recordSuccess(linuxConnectorId, sourceBDownSnap, []);
+
+  const mergedNode = platform.topology().entities.find((e) => e.name === 'worker-debounce')!;
+  assert.equal(mergedNode.status, 'down');
+  assert.equal(mergedNode.sources.length, 2);
+
+  const scan1 = (await (await api('scan', 'POST')).json()) as ScanResponse;
+  assert.equal(scan1.incidentsOpened, 0);
+  const streak1 = store.getFailureStreakEntries()[mergedNode.id];
+  assert.equal(streak1?.count, 1);
+  assert.ok(streak1?.failingSourceStamps?.[connectorId]);
+  assert.ok(streak1?.failingSourceStamps?.[linuxConnectorId]);
+
+  // Scan 2: Source B recovers (up) at t2 > t1 while Source A remains stale at t1 -> streak MUST stay 1!
+  await new Promise((r) => setTimeout(r, 10));
+  store.recordSuccess(linuxConnectorId, sourceBUpSnap, []);
+  const scan2 = (await (await api('scan', 'POST')).json()) as ScanResponse;
+  assert.equal(scan2.incidentsOpened, 0, 'recovering source B must NOT falsely advance debounce streak');
+  assert.equal(
+    store.getFailureStreakEntries()[mergedNode.id]?.count,
+    1,
+    'streak must remain 1 when remaining failing source A has not synced since t1',
+  );
+
+  // Scan 3: Source A syncs fresh down observation at t3 > t1 -> streak advances to 2 and opens incident!
+  await new Promise((r) => setTimeout(r, 10));
+  store.recordSuccess(connectorId, sourceADownSnap, []);
+  const scan3 = (await (await api('scan', 'POST')).json()) as ScanResponse;
+  await platform.waitForMonitoringIdle();
+  assert.equal(scan3.incidentsOpened, 1, 'fresh down sync from source A at t3 > t1 must open incident');
+  assert.equal(store.getFailureStreakEntries()[mergedNode.id]?.count, 2);
 });

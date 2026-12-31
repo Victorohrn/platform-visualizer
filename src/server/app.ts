@@ -369,6 +369,8 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
   app.post('/api/connectors/:id/sync', (c) => {
     const id = c.req.param('id');
     const actor = requireRole(c, 'operator', 'connector.sync', 'connector', id);
+    const connector = platform.connectors().find((item) => item.id === id);
+    if (!connector) return c.json({ error: 'That connector no longer exists' }, 404);
     void platform.sync(id);
     platform.auditExternalAction(
       actor,
@@ -376,7 +378,7 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
       'connector',
       id,
       'succeeded',
-      `Triggered sync for connector ${id}`,
+      `Triggered sync for ${connector.type} connector "${connector.name}" (${id})`,
     );
     return c.body(null, 202);
   });
