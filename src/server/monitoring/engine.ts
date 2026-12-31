@@ -1236,16 +1236,25 @@ export class MonitorEngine {
               incident.plannedRemediations.some((r) => r.executionPlan !== undefined);
             if (requiresK8sLiveVerify) {
               const inspected = incident.inspectedTarget;
+              const hasPlannedRemediation = incident.plannedRemediations.length > 0;
               if (
                 !inspected ||
                 !inspected.resourceKind ||
                 !inspected.connectorId ||
                 !inspected.connectorConfigHash ||
-                !inspected.clusterUid ||
                 !inspected.resourceName ||
-                !inspected.resourceUid ||
                 (inspected.resourceKind !== 'Node' && !inspected.namespace)
               ) {
+                continue;
+              }
+              if (inspected.resourceKind !== 'Node') {
+                if (!inspected.resourceUid) {
+                  continue;
+                }
+                if (!inspected.clusterUid && hasPlannedRemediation) {
+                  continue;
+                }
+              } else if ((!inspected.clusterUid || !inspected.resourceUid) && hasPlannedRemediation) {
                 continue;
               }
               const liveTarget = entityById.get(inspected.entityId);
@@ -1293,6 +1302,51 @@ export class MonitorEngine {
               }
               remediatedVerifyQueue.push({ incident, targetKey, entityName: entity.name });
               continue;
+            }
+
+            if (incident.inspectedTarget) {
+              const pinned = incident.inspectedTarget;
+              if (
+                !pinned.connectorId ||
+                !pinned.connectorConfigHash ||
+                !pinned.pinnedRawIds ||
+                pinned.pinnedRawIds.length === 0
+              ) {
+                continue;
+              }
+              const pinnedConn = connectorById.get(pinned.connectorId);
+              if (
+                !pinnedConn ||
+                pinnedConn.type !== 'kubernetes' ||
+                !pinnedConn.enabled ||
+                Boolean(pinnedConn.lastError) ||
+                computeConnectorConfigHash(pinnedConn) !== pinned.connectorConfigHash
+              ) {
+                continue;
+              }
+              const pinnedSuccessMs = pinnedConn.lastSuccessAt
+                ? Date.parse(pinnedConn.lastSuccessAt)
+                : Number.NaN;
+              if (!Number.isFinite(pinnedSuccessMs) || pinnedSuccessMs <= referenceMs) {
+                continue;
+              }
+              const pinnedSnapEntry = snapshotByConnectorId.get(pinnedConn.id);
+              if (!pinnedSnapEntry || pinnedSnapEntry.stale) {
+                continue;
+              }
+              resolvedMembersByEntity ??= resolveSources(snapshots).entityMembers;
+              const members = resolvedMembersByEntity.get(entity.id);
+              const pinnedStillPresentAndUp = pinned.pinnedRawIds.every((rawId) => {
+                const raw = pinnedSnapEntry.snapshot.entities.find((e) => e.id === rawId);
+                if (!raw || raw.status !== 'up') return false;
+                if (members !== undefined) {
+                  return members.some((m) => m.connectorId === pinnedConn.id && m.foundId === rawId);
+                }
+                return entity.id === `${pinnedConn.id}:${rawId}`;
+              });
+              if (!pinnedStillPresentAndUp) {
+                continue;
+              }
             }
 
             const k8sSourceIds = entity.sources.filter(
@@ -2107,10 +2161,10 @@ export class MonitorEngine {
     interface VerificationTarget {
       connectorId: string;
       connectorConfigHash: string;
-      clusterUid: string;
+      clusterUid?: string;
       resourceKind: 'Deployment' | 'StatefulSet' | 'DaemonSet' | 'Node';
       resourceName: string;
-      resourceUid: string;
+      resourceUid?: string;
       namespace?: string;
       targetEntityId?: string;
       sourceEntityId?: string;
@@ -2121,25 +2175,34 @@ export class MonitorEngine {
     const verificationTargets: VerificationTarget[] = [];
     if (isInvestigatedK8s) {
       const inspected = fresh.inspectedTarget;
+      const hasPlannedRemediation = fresh.plannedRemediations.length > 0;
       if (
         !inspected ||
         !inspected.resourceKind ||
         !inspected.connectorId ||
         !inspected.connectorConfigHash ||
-        !inspected.clusterUid ||
         !inspected.resourceName ||
-        !inspected.resourceUid ||
         (inspected.resourceKind !== 'Node' && !inspected.namespace)
       ) {
+        return undefined;
+      }
+      if (inspected.resourceKind !== 'Node') {
+        if (!inspected.resourceUid) {
+          return undefined;
+        }
+        if (!inspected.clusterUid && hasPlannedRemediation) {
+          return undefined;
+        }
+      } else if ((!inspected.clusterUid || !inspected.resourceUid) && hasPlannedRemediation) {
         return undefined;
       }
       verificationTargets.push({
         connectorId: inspected.connectorId,
         connectorConfigHash: inspected.connectorConfigHash,
-        clusterUid: inspected.clusterUid,
+        ...(inspected.clusterUid ? { clusterUid: inspected.clusterUid } : {}),
         resourceKind: inspected.resourceKind,
         resourceName: inspected.resourceName,
-        resourceUid: inspected.resourceUid,
+        ...(inspected.resourceUid ? { resourceUid: inspected.resourceUid } : {}),
         ...(inspected.namespace ? { namespace: inspected.namespace } : {}),
         targetEntityId: inspected.entityId,
         ...(inspected.sourceEntityId ? { sourceEntityId: inspected.sourceEntityId } : {}),
@@ -2206,6 +2269,8 @@ export class MonitorEngine {
 
     try {
       const summaries: string[] = [];
+      let verifiedInvestigatedClusterUid: string | undefined;
+      let verifiedInvestigatedNodeUid: string | undefined;
 
       for (const target of verificationTargets) {
         const connector = this.host
@@ -2222,26 +2287,40 @@ export class MonitorEngine {
           return undefined;
         }
         const identity = await k8s.getClusterIdentity(verifySignal, { forceFresh: true });
-        if (!identity?.clusterUid || identity.clusterUid !== target.clusterUid) {
+        if (!identity?.clusterUid) {
           return undefined;
         }
+        if (target.clusterUid && identity.clusterUid !== target.clusterUid) {
+          return undefined;
+        }
+        const effectiveClusterUid = target.clusterUid ?? identity.clusterUid;
 
         let verifiedHealthy = false;
         let summary = '';
 
         if (target.resourceKind === 'Node') {
           const liveNode = await k8s.inspectNode(target.resourceName, verifySignal);
-          if (!liveNode.uid || liveNode.uid !== target.resourceUid) {
+          if (!liveNode.uid) {
             return undefined;
           }
-          if (!liveNode.clusterUid || liveNode.clusterUid !== target.clusterUid) {
+          if (target.resourceUid && liveNode.uid !== target.resourceUid) {
+            return undefined;
+          }
+          if (!liveNode.clusterUid || liveNode.clusterUid !== effectiveClusterUid) {
             return undefined;
           }
           verifiedHealthy = target.requireSchedulableNode
             ? liveNode.ready === true && liveNode.unschedulable === false
             : liveNode.ready === true;
           summary = liveNode.summary;
+          if (verifiedHealthy && isInvestigatedK8s) {
+            verifiedInvestigatedClusterUid = effectiveClusterUid;
+            verifiedInvestigatedNodeUid = liveNode.uid;
+          }
         } else if (target.namespace) {
+          if (!target.resourceUid) {
+            return undefined;
+          }
           const verification = await k8s.verifyWorkloadHealth(
             target.namespace,
             target.resourceName,
@@ -2261,19 +2340,22 @@ export class MonitorEngine {
             !verification.resourceUid ||
             verification.resourceUid !== target.resourceUid ||
             !verification.clusterUid ||
-            verification.clusterUid !== target.clusterUid
+            verification.clusterUid !== effectiveClusterUid
           ) {
             return undefined;
           }
           verifiedHealthy = true;
           summary = verification.summary;
+          if (isInvestigatedK8s) {
+            verifiedInvestigatedClusterUid = effectiveClusterUid;
+          }
         }
 
         if (!verifiedHealthy) {
           return undefined;
         }
         const postIdentity = await k8s.getClusterIdentity(verifySignal, { forceFresh: true });
-        if (!postIdentity?.clusterUid || postIdentity.clusterUid !== target.clusterUid) {
+        if (!postIdentity?.clusterUid || postIdentity.clusterUid !== effectiveClusterUid) {
           return undefined;
         }
         if (summary) {
@@ -2389,6 +2471,9 @@ export class MonitorEngine {
             return undefined;
           }
         } else {
+          if (!target.resourceUid) {
+            return undefined;
+          }
           const rawWorkload = planSnapshot.entities.find(
             (e) => e.id === `workload:${target.resourceUid}`,
           );
@@ -2423,6 +2508,7 @@ export class MonitorEngine {
         if (
           target.resourceKind !== 'Node' &&
           (!target.namespace ||
+            !target.resourceUid ||
             !snapshotWorkloadUidMatches(
               this.store,
               target.connectorId,
@@ -2438,6 +2524,18 @@ export class MonitorEngine {
       }
 
       const now = this.nowFn().toISOString();
+      if (isInvestigatedK8s && latestIncident.inspectedTarget) {
+        if (verifiedInvestigatedClusterUid && !latestIncident.inspectedTarget.clusterUid) {
+          latestIncident.inspectedTarget.clusterUid = verifiedInvestigatedClusterUid;
+        }
+        if (
+          latestIncident.inspectedTarget.resourceKind === 'Node' &&
+          verifiedInvestigatedNodeUid &&
+          !latestIncident.inspectedTarget.resourceUid
+        ) {
+          latestIncident.inspectedTarget.resourceUid = verifiedInvestigatedNodeUid;
+        }
+      }
       if (latestIncident.status === 'awaiting_approval') {
         for (const rem of latestIncident.plannedRemediations) {
           if (rem.status === 'pending_approval') {

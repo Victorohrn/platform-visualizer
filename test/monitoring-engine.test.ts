@@ -7373,7 +7373,23 @@ test('Round 13 / Astra R12 P1-2: workloadAlreadyHealthy rejects healthy replacem
   assert.equal(inc.resolvedAt, undefined);
   await platform.resolveIncident(inc.id);
 
-  // Positive control: when live inspection returns the SAME healthy workload UID A, workloadAlreadyHealthy resolves it.
+  // Positive control: when topology is healthy and live inspection returns the SAME healthy workload UID A with 2/2 ready current-revision pods, workloadAlreadyHealthy resolves it.
+  const upOldSnap: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-old',
+        kind: 'workload',
+        name: 'api',
+        group: 'prod',
+        status: 'up',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+  currentSnapshot = upOldSnap;
+  platform.receive(connectorId, upOldSnap);
+  await platform.waitForMonitoringIdle();
   currentInspection = makeWorkloadInspection({
     name: 'api',
     uid: 'dep-uid-old',
@@ -7388,6 +7404,16 @@ test('Round 13 / Astra R12 P1-2: workloadAlreadyHealthy rejects healthy replacem
       {
         name: 'api-old-1',
         uid: 'pod-old-1',
+        phase: 'Running',
+        ready: true,
+        restarts: 0,
+        isCurrentRevision: true,
+        containers: [{ name: 'api', image: 'api:v1', ready: true, restartCount: 0, state: 'running' }],
+        failingReasons: [],
+      },
+      {
+        name: 'api-old-2',
+        uid: 'pod-old-2',
         phase: 'Running',
         ready: true,
         restarts: 0,
@@ -10089,7 +10115,9 @@ test('Round 17 / Fable R16 P1: unsupported K8s Rollout, unbacked Service, and ge
     mode: 'dry_run',
   });
   assert.equal(rolloutInc.status, 'investigated');
-  assert.equal(rolloutInc.inspectedTarget, undefined);
+  assert.equal(rolloutInc.inspectedTarget?.resourceKind, undefined);
+  assert.equal(rolloutInc.inspectedTarget?.connectorId, connectorId);
+  assert.deepEqual(rolloutInc.inspectedTarget?.pinnedRawIds, ['workload:rollout-uid-1']);
 
   const rolloutFreshIso = new Date(Date.parse(rolloutInc.updatedAt) + 30_000).toISOString();
   clockMs = Date.parse(rolloutFreshIso) + 5_000;
@@ -10127,7 +10155,9 @@ test('Round 17 / Fable R16 P1: unsupported K8s Rollout, unbacked Service, and ge
     mode: 'dry_run',
   });
   assert.equal(svcInc.status, 'investigated');
-  assert.equal(svcInc.inspectedTarget, undefined);
+  assert.equal(svcInc.inspectedTarget?.resourceKind, undefined);
+  assert.equal(svcInc.inspectedTarget?.connectorId, connectorId);
+  assert.deepEqual(svcInc.inspectedTarget?.pinnedRawIds, ['service:orphan-svc']);
 
   const svcFreshIso = new Date(Date.parse(svcInc.updatedAt) + 30_000).toISOString();
   clockMs = Date.parse(svcFreshIso) + 5_000;
@@ -10252,4 +10282,795 @@ test('Round 17 / Fable R16 P1: unsupported K8s Rollout, unbacked Service, and ge
   const resolvedGeneric = store.getIncident(genericInc.id)!;
   assert.equal(resolvedGeneric.status, 'resolved');
   assert.equal(resolvedGeneric.restored, true);
+});
+
+test('Round 18 / Astra R17 P0-1: queued incident on unbacked Service stays locked when Deployment is added while queued', async () => {
+  enableRemediation({ maxConcurrentRuns: 1 });
+  makeAutonomousPlaybooks();
+
+  const makeSnap = (withDeployment: boolean): Snapshot => {
+    const entities: Snapshot['entities'] = [
+      {
+        id: 'workload:dep-uid-blocker',
+        kind: 'workload',
+        name: 'blocker',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment' },
+      },
+      {
+        id: 'service:unbacked-svc',
+        kind: 'service',
+        name: 'unbacked-svc',
+        group: 'prod',
+        status: 'down',
+      },
+    ];
+    const links: Snapshot['links'] = [];
+    if (withDeployment) {
+      entities.push({
+        id: 'workload:dep-uid-late',
+        kind: 'workload',
+        name: 'late-api',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment' },
+      });
+      links.push({ from: 'service:unbacked-svc', to: 'workload:dep-uid-late', relation: 'routes_to' });
+    }
+    return { entities, links };
+  };
+
+  currentSnapshot = makeSnap(false);
+  platform.receive(connectorId, currentSnapshot);
+  await platform.waitForMonitoringIdle();
+
+  const blockerEntity = platform.topology().entities.find((e) => e.name === 'blocker')!;
+  const svcEntity = platform.topology().entities.find((e) => e.name === 'unbacked-svc')!;
+
+  let releaseBlocker!: () => void;
+  let markBlockerStarted!: () => void;
+  const blockerGate = new Promise<void>((resolve) => {
+    releaseBlocker = resolve;
+  });
+  const blockerStarted = new Promise<void>((resolve) => {
+    markBlockerStarted = resolve;
+  });
+
+  let patchCount = 0;
+  const inspectedNames: string[] = [];
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async inspectWorkload(ns, name, kind) {
+      inspectedNames.push(name);
+      k8sCalls.push(`inspectWorkload:${ns}/${name}:${kind}`);
+      if (name === 'blocker') {
+        markBlockerStarted();
+        await blockerGate;
+        return makeWorkloadInspection({
+          name: 'blocker',
+          uid: 'dep-uid-blocker',
+          clusterUid: 'cluster-uid-test',
+          rolloutAt: new Date(clockMs - 5 * 60_000).toISOString(),
+        });
+      }
+      return makeWorkloadInspection({
+        name,
+        uid: 'dep-uid-late',
+        clusterUid: 'cluster-uid-test',
+        rolloutAt: new Date(clockMs - 5 * 60_000).toISOString(),
+      });
+    },
+    async rollbackDeployment(ns, name, opts) {
+      patchCount += 1;
+      return baseOps.rollbackDeployment(ns, name, opts);
+    },
+    async restartWorkload(ns, name, kind, opts) {
+      patchCount += 1;
+      return baseOps.restartWorkload(ns, name, kind, opts);
+    },
+  };
+
+  const blockerRun = platform.triggerTroubleshooting({
+    entityId: blockerEntity.id,
+    playbookId: 'builtin-k8s-workload-recovery',
+    mode: 'dry_run',
+  });
+  await blockerStarted;
+
+  const svcRun = platform.triggerTroubleshooting({
+    entityId: svcEntity.id,
+    playbookId: 'builtin-k8s-service-outage',
+    mode: 'autonomous',
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const queuedSvc = store.listActiveIncidents().find((i) => i.entityId === svcEntity.id)!;
+  assert.ok(queuedSvc, 'queued unbacked Service incident must exist behind maxConcurrentRuns=1');
+  assert.equal(queuedSvc.inspectedTarget?.entityId, svcEntity.id);
+  assert.equal(queuedSvc.inspectedTarget?.resourceKind, undefined);
+  assert.deepEqual(queuedSvc.inspectedTarget?.pinnedRawIds, ['service:unbacked-svc']);
+
+  // While queued, a Deployment is introduced behind the Service.
+  currentSnapshot = makeSnap(true);
+  platform.receive(connectorId, currentSnapshot);
+
+  releaseBlocker();
+  const [, svcInc] = await Promise.all([blockerRun, svcRun]);
+  assert.equal(svcInc.status, 'investigated', 'queued unbacked Service must stay investigated');
+  assert.equal(svcInc.inspectedTarget?.resourceKind, undefined, 'must never upgrade unbacked Service to newly introduced Deployment');
+  assert.equal(patchCount, 0, 'must execute 0 PATCHes against newly introduced Deployment');
+  assert.ok(!inspectedNames.includes('late-api'), 'must never inspect newly introduced Deployment');
+});
+
+test('Round 18 / Astra R17 P0-2: queued Node incident refuses cross-cluster inspection and cordon when connector config changes while queued', async () => {
+  enableRemediation({ maxConcurrentRuns: 1 });
+  makeAutonomousPlaybooks();
+
+  const origConn = store.get(connectorId)!;
+  store.update(connectorId, {
+    name: origConn.name,
+    enabled: true,
+    intervalMinutes: origConn.intervalMinutes,
+    config: {
+      kubeconfig:
+        'apiVersion: v1\nclusters:\n- name: cluster-a\n  cluster:\n    server: https://cluster-a.local:6443\n',
+      path: '',
+      context: '',
+      exclude: '',
+    },
+  });
+
+  currentSnapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-blocker',
+        kind: 'workload',
+        name: 'blocker',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment' },
+      },
+      {
+        id: 'node:worker-1',
+        kind: 'server',
+        name: 'worker-1',
+        status: 'down',
+      },
+    ],
+    links: [],
+  };
+  platform.receive(connectorId, currentSnapshot);
+  await platform.waitForMonitoringIdle();
+
+  const blockerEntity = platform.topology().entities.find((e) => e.name === 'blocker')!;
+  const nodeEntity = platform.topology().entities.find((e) => e.name === 'worker-1')!;
+
+  let releaseBlocker!: () => void;
+  let markBlockerStarted!: () => void;
+  const blockerGate = new Promise<void>((resolve) => {
+    releaseBlocker = resolve;
+  });
+  const blockerStarted = new Promise<void>((resolve) => {
+    markBlockerStarted = resolve;
+  });
+
+  let nodeInspectedCount = 0;
+  let cordonPatchCount = 0;
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async inspectWorkload(ns, name, kind) {
+      k8sCalls.push(`inspectWorkload:${ns}/${name}:${kind}`);
+      if (name === 'blocker') {
+        markBlockerStarted();
+        await blockerGate;
+      }
+      return makeWorkloadInspection({
+        name,
+        uid: 'dep-uid-blocker',
+        clusterUid: 'cluster-uid-a',
+      });
+    },
+    async inspectNode(nodeName) {
+      nodeInspectedCount += 1;
+      return baseOps.inspectNode(nodeName);
+    },
+    async cordonNode(nodeName, opts) {
+      cordonPatchCount += 1;
+      return baseOps.cordonNode(nodeName, opts);
+    },
+  };
+
+  const blockerRun = platform.triggerTroubleshooting({
+    entityId: blockerEntity.id,
+    playbookId: 'builtin-k8s-workload-recovery',
+    mode: 'dry_run',
+  });
+  await blockerStarted;
+
+  const nodeRun = platform.triggerTroubleshooting({
+    entityId: nodeEntity.id,
+    playbookId: 'builtin-k8s-node-triage',
+    mode: 'autonomous',
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const queuedNode = store.listActiveIncidents().find((i) => i.entityId === nodeEntity.id)!;
+  assert.ok(queuedNode, 'queued Node incident must exist');
+  const originalConfigHash = queuedNode.inspectedTarget?.connectorConfigHash;
+  assert.ok(originalConfigHash, 'Node incident must capture connectorConfigHash at open time');
+
+  // Re-point the connector to cluster B while the Node incident is queued.
+  const connBeforeUpdate = store.get(connectorId)!;
+  store.update(connectorId, {
+    name: connBeforeUpdate.name,
+    enabled: true,
+    intervalMinutes: connBeforeUpdate.intervalMinutes,
+    config: {
+      kubeconfig:
+        'apiVersion: v1\nclusters:\n- name: cluster-b\n  cluster:\n    server: https://cluster-b.local:6443\n',
+      path: '',
+      context: '',
+      exclude: '',
+    },
+  });
+
+  releaseBlocker();
+  const [, nodeInc] = await Promise.all([blockerRun, nodeRun]);
+  assert.equal(nodeInc.status, 'investigated', 'drifted connector config must fail closed as investigated');
+  assert.equal(nodeInspectedCount, 0, 'getK8sClient must refuse cross-cluster node inspection');
+  assert.equal(cordonPatchCount, 0, 'must execute 0 cordon PATCHes against cluster B');
+  assert.equal(
+    nodeInc.inspectedTarget?.connectorConfigHash,
+    originalConfigHash,
+    'original connectorConfigHash must remain preserved',
+  );
+});
+
+test('Round 18 / Astra R17 P0-3: Deployment with unobserved generation refuses autonomous rollback and does not prematurely resolve', async () => {
+  enableRemediation();
+  makeAutonomousPlaybooks();
+
+  currentSnapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-api',
+        kind: 'workload',
+        name: 'api',
+        group: 'prod',
+        status: 'up',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+  platform.receive(connectorId, currentSnapshot);
+  await platform.waitForMonitoringIdle();
+  clockMs = Date.parse(store.get(connectorId)!.lastSuccessAt!) + 60_000;
+  const wlEntity = platform.topology().entities.find((e) => e.name === 'api')!;
+
+  currentInspection = makeWorkloadInspection({
+    name: 'api',
+    uid: 'dep-uid-api',
+    clusterUid: 'cluster-uid-test',
+    desiredReplicas: 2,
+    readyReplicas: 2,
+    availableReplicas: 2,
+    updatedReplicas: 2,
+    unavailableReplicas: 0,
+    failingReasons: [],
+    generation: 3,
+    observedGeneration: 2,
+    rolloutAt: new Date(clockMs - 5 * 60_000).toISOString(),
+  });
+
+  let patchCount = 0;
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async rollbackDeployment(ns, name, opts) {
+      patchCount += 1;
+      return baseOps.rollbackDeployment(ns, name, opts);
+    },
+    async restartWorkload(ns, name, kind, opts) {
+      patchCount += 1;
+      return baseOps.restartWorkload(ns, name, kind, opts);
+    },
+  };
+
+  const inc = await platform.triggerTroubleshooting({
+    entityId: wlEntity.id,
+    playbookId: 'builtin-k8s-workload-recovery',
+    mode: 'autonomous',
+  });
+  assert.equal(patchCount, 0, 'unobserved generation must refuse autonomous rollback/restart');
+  assert.equal(inc.plannedRemediations.length, 0, 'must plan 0 remediations when observedGeneration < generation');
+  assert.equal(inc.status, 'investigated', 'unobserved generation must NOT prematurely resolve');
+});
+
+test('Round 18 / Astra R17 P1-4: Deployment with healthy counters but 0 ready current-revision pods stays investigated even when topology is up', async () => {
+  enableRemediation();
+
+  currentSnapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-api',
+        kind: 'workload',
+        name: 'api',
+        group: 'prod',
+        status: 'up',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+  platform.receive(connectorId, currentSnapshot);
+  await platform.waitForMonitoringIdle();
+  clockMs = Date.parse(store.get(connectorId)!.lastSuccessAt!) + 60_000;
+  const wlEntity = platform.topology().entities.find((e) => e.name === 'api')!;
+
+  currentInspection = makeWorkloadInspection({
+    name: 'api',
+    uid: 'dep-uid-api',
+    clusterUid: 'cluster-uid-test',
+    desiredReplicas: 2,
+    replicas: 2,
+    readyReplicas: 2,
+    availableReplicas: 2,
+    updatedReplicas: 2,
+    unavailableReplicas: 0,
+    generation: 2,
+    observedGeneration: 2,
+    failingReasons: [],
+    pods: [
+      {
+        name: 'api-old-1',
+        uid: 'pod-old-1',
+        phase: 'Running',
+        ready: true,
+        restarts: 0,
+        isCurrentRevision: false,
+        containers: [{ name: 'api', image: 'api:v1', ready: true, restartCount: 0, state: 'running' }],
+        failingReasons: [],
+      },
+      {
+        name: 'api-old-2',
+        uid: 'pod-old-2',
+        phase: 'Running',
+        ready: true,
+        restarts: 0,
+        isCurrentRevision: false,
+        containers: [{ name: 'api', image: 'api:v1', ready: true, restartCount: 0, state: 'running' }],
+        failingReasons: [],
+      },
+    ],
+  });
+  k8sOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+
+  const inc = await platform.triggerTroubleshooting({
+    entityId: wlEntity.id,
+    playbookId: 'builtin-k8s-workload-recovery',
+    mode: 'dry_run',
+  });
+  assert.equal(
+    inc.status,
+    'investigated',
+    'Deployment with 0 ready current-revision pods must stay investigated even when counters are 2/2 and topology is up',
+  );
+});
+
+test('Round 18 / Astra R17 P1-5 & Fable R17 P2: transient identity lookup failure recovers on next fresh scan for diagnostic Deployment and Node incidents', async () => {
+  enableRemediation();
+
+  const updateConnSuccess = (iso: string) => {
+    const db = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+    try {
+      db.prepare('UPDATE connectors SET last_success_at = ?, last_attempt_at = ?, last_error = NULL WHERE id = ?').run(
+        iso,
+        iso,
+        connectorId,
+      );
+    } finally {
+      db.close();
+    }
+  };
+
+  // (a) builtin-generic-outage-rca on Deployment where initial getClusterIdentity fails once -> clusterUid undefined ->
+  // next fresh healthy scan resolves cleanly and backfills clusterUid.
+  const makeDepSnap = (status: 'down' | 'up'): Snapshot => ({
+    entities: [
+      {
+        id: 'workload:dep-uid-retry',
+        kind: 'workload',
+        name: 'retry-api',
+        group: 'prod',
+        status,
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  });
+  currentSnapshot = makeDepSnap('down');
+  platform.receive(connectorId, currentSnapshot);
+  await platform.waitForMonitoringIdle();
+  clockMs = Date.parse(store.get(connectorId)!.lastSuccessAt!) + 60_000;
+  const depEntity = platform.topology().entities.find((e) => e.name === 'retry-api')!;
+
+  let failClusterIdentityOnce = true;
+  currentInspection = makeWorkloadInspection({
+    name: 'retry-api',
+    uid: 'dep-uid-retry',
+    clusterUid: 'cluster-uid-test',
+    desiredReplicas: 2,
+    readyReplicas: 2,
+    updatedReplicas: 2,
+    availableReplicas: 2,
+    unavailableReplicas: 0,
+    failingReasons: [],
+  });
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async getClusterIdentity() {
+      if (failClusterIdentityOnce) {
+        failClusterIdentityOnce = false;
+        throw new Error('transient kube-system timeout');
+      }
+      return { clusterUid: 'cluster-uid-test', clusterKey: 'k8s-cluster:cluster-uid-test' };
+    },
+    async verifyWorkloadHealth(ns, name, kind) {
+      k8sCalls.push(`verifyWorkloadHealth:${ns}/${name}:${kind}`);
+      return {
+        healthy: true,
+        timedOut: false,
+        observedGeneration: 2,
+        generation: 2,
+        readyReplicas: 2,
+        updatedReplicas: 2,
+        desiredReplicas: 2,
+        resourceUid: 'dep-uid-retry',
+        clusterUid: 'cluster-uid-test',
+        summary: `Deployment ${ns}/${name} verified healthy (2/2 ready)`,
+        failingReasons: [],
+      };
+    },
+  };
+
+  const depInc = await platform.triggerTroubleshooting({
+    entityId: depEntity.id,
+    playbookId: 'builtin-generic-outage-rca',
+    mode: 'dry_run',
+  });
+  assert.equal(depInc.status, 'investigated');
+  assert.equal(depInc.inspectedTarget?.clusterUid, undefined, 'initial transient failure leaves clusterUid undefined');
+  assert.equal(depInc.inspectedTarget?.resourceUid, 'dep-uid-retry');
+
+  const depFreshIso = new Date(Date.parse(depInc.updatedAt) + 30_000).toISOString();
+  clockMs = Date.parse(depFreshIso) + 5_000;
+  currentSnapshot = makeDepSnap('up');
+  platform.receive(connectorId, currentSnapshot);
+  await platform.waitForMonitoringIdle();
+  updateConnSuccess(depFreshIso);
+
+  const depScan = await platform.scanMonitoring();
+  assert.equal(depScan.incidentsResolved, 1, 'recovered getClusterIdentity must resolve diagnostic Deployment incident');
+  const resolvedDep = store.getIncident(depInc.id)!;
+  assert.equal(resolvedDep.status, 'resolved');
+  assert.equal(resolvedDep.inspectedTarget?.clusterUid, 'cluster-uid-test');
+
+  // (b) builtin-k8s-node-triage on Node where inspectNode fails transiently -> resourceUid undefined ->
+  // scan when ready=true, unschedulable=true stays investigated -> scan when ready=true, unschedulable=false resolves.
+  const makeNodeSnap = (status: 'down' | 'up'): Snapshot => ({
+    entities: [{ id: 'node:worker-retry', kind: 'server', name: 'worker-retry', status }],
+    links: [],
+  });
+  currentSnapshot = makeNodeSnap('down');
+  platform.receive(connectorId, currentSnapshot);
+  await platform.waitForMonitoringIdle();
+  clockMs = Math.max(clockMs + 60_000, Date.parse(store.get(connectorId)!.lastSuccessAt!) + 60_000);
+  const nodeEntity = platform.topology().entities.find((e) => e.name === 'worker-retry')!;
+
+  let nodeMode: 'fail' | 'cordoned' | 'healthy' = 'fail';
+  k8sOps = {
+    ...baseOps,
+    async inspectNode(nodeName) {
+      k8sCalls.push(`inspectNode:${nodeName}`);
+      if (nodeMode === 'fail') {
+        throw new Error('transient node API error');
+      }
+      return {
+        name: nodeName,
+        clusterUid: 'cluster-uid-test',
+        uid: 'node-uid-worker-retry',
+        resourceVersion: '11',
+        ready: true,
+        unschedulable: nodeMode === 'cordoned',
+        isControlPlane: false,
+        conditions: [{ type: 'Ready', status: 'True' }],
+        failingConditions: [],
+        taints: [],
+        capacity: {},
+        allocatable: {},
+        pods: [],
+        summary: nodeMode === 'cordoned' ? `Node ${nodeName}: Ready (cordoned)` : `Node ${nodeName}: Ready`,
+      };
+    },
+  };
+
+  const nodeInc = await platform.triggerTroubleshooting({
+    entityId: nodeEntity.id,
+    playbookId: 'builtin-k8s-node-triage',
+    mode: 'dry_run',
+  });
+  assert.equal(nodeInc.status, 'investigated');
+  assert.equal(nodeInc.inspectedTarget?.resourceUid, undefined, 'transient inspectNode failure leaves resourceUid undefined');
+
+  // Fresh sync reports up, but live node is still cordoned (unschedulable=true) -> MUST stay investigated.
+  nodeMode = 'cordoned';
+  const nodeFresh1Iso = new Date(Date.parse(nodeInc.updatedAt) + 30_000).toISOString();
+  clockMs = Date.parse(nodeFresh1Iso) + 5_000;
+  currentSnapshot = makeNodeSnap('up');
+  platform.receive(connectorId, currentSnapshot);
+  await platform.waitForMonitoringIdle();
+  updateConnSuccess(nodeFresh1Iso);
+
+  const cordonedScan = await platform.scanMonitoring();
+  assert.equal(cordonedScan.incidentsResolved, 0, 'cordoned node must stay investigated even when Ready=True');
+  assert.equal(store.getIncident(nodeInc.id)!.status, 'investigated');
+
+  // Once node is Ready=True and unschedulable=false -> resolves cleanly and backfills resourceUid!
+  nodeMode = 'healthy';
+  const nodeFresh2Iso = new Date(Date.parse(nodeInc.updatedAt) + 60_000).toISOString();
+  clockMs = Date.parse(nodeFresh2Iso) + 5_000;
+  platform.receive(connectorId, currentSnapshot);
+  await platform.waitForMonitoringIdle();
+  updateConnSuccess(nodeFresh2Iso);
+
+  const healthyNodeScan = await platform.scanMonitoring();
+  assert.equal(healthyNodeScan.incidentsResolved, 1, 'schedulable Ready node must resolve cleanly');
+  const resolvedNode = store.getIncident(nodeInc.id)!;
+  assert.equal(resolvedNode.status, 'resolved');
+  assert.equal(resolvedNode.inspectedTarget?.resourceUid, 'node-uid-worker-retry');
+  assert.equal(resolvedNode.inspectedTarget?.clusterUid, 'cluster-uid-test');
+});
+
+test('Round 18 / Astra R17 P1-6: merged Linux+K8s Rollout replaced by Deployment on same container key refuses auto-resolve', async () => {
+  enableRemediation({ enabled: false });
+
+  const defConn = store.get(connectorId)!;
+  store.update(connectorId, {
+    name: defConn.name,
+    enabled: false,
+    intervalMinutes: defConn.intervalMinutes,
+    config: defConn.config,
+  });
+  const linuxConnId = store.create({
+    type: 'linux',
+    name: 'Linux Host Agent R18 P1-6',
+    enabled: true,
+    intervalMinutes: 15,
+    config: {},
+  });
+  const k8sConnId = store.create({
+    type: 'kubernetes',
+    name: 'K8s Cluster R18 P1-6',
+    enabled: true,
+    intervalMinutes: 15,
+    config: {
+      kubeconfig:
+        'apiVersion: v1\nclusters:\n- name: r18\n  cluster:\n    server: https://k8s-r18.local:6443\n',
+      path: '',
+      context: '',
+      exclude: '',
+    },
+  });
+
+  const makeLinuxSnap = (status: 'down' | 'up'): Snapshot => ({
+    entities: [
+      {
+        id: 'container:c1',
+        kind: 'workload',
+        name: 'payments',
+        group: 'prod',
+        status,
+        keys: ['container:c1'],
+      },
+    ],
+    links: [],
+  });
+  const makeRolloutSnap = (status: 'down' | 'up'): Snapshot => ({
+    entities: [
+      {
+        id: 'workload:rollout-uid-1',
+        kind: 'workload',
+        name: 'payments',
+        group: 'prod',
+        status,
+        keys: ['container:c1'],
+        attributes: { Type: 'Rollout' },
+      },
+    ],
+    links: [],
+  });
+  const makeReplacementDepSnap = (status: 'down' | 'up'): Snapshot => ({
+    entities: [
+      {
+        id: 'workload:dep-uid-2',
+        kind: 'workload',
+        name: 'payments',
+        group: 'prod',
+        status,
+        keys: ['container:c1'],
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  });
+
+  platform.receive(linuxConnId, makeLinuxSnap('down'));
+  platform.receive(k8sConnId, makeRolloutSnap('down'));
+  await platform.waitForMonitoringIdle();
+  clockMs =
+    Math.max(
+      Date.parse(store.get(linuxConnId)!.lastSuccessAt!),
+      Date.parse(store.get(k8sConnId)!.lastSuccessAt!),
+    ) + 60_000;
+
+  const mergedEntity = platform.topology().entities.find((e) => e.name === 'payments')!;
+  assert.ok(mergedEntity);
+  assert.ok(mergedEntity.sources.includes(linuxConnId) && mergedEntity.sources.includes(k8sConnId));
+
+  const inc = await platform.triggerTroubleshooting({
+    entityId: mergedEntity.id,
+    playbookId: 'builtin-k8s-workload-recovery',
+    mode: 'dry_run',
+  });
+  assert.equal(inc.status, 'investigated');
+  assert.equal(inc.inspectedTarget?.resourceKind, undefined);
+  assert.equal(inc.inspectedTarget?.connectorId, k8sConnId);
+  assert.deepEqual(inc.inspectedTarget?.pinnedRawIds, ['workload:rollout-uid-1']);
+
+  // Replace the Rollout with a Deployment sharing container:c1, both reporting 'up'.
+  const freshIso = new Date(Date.parse(inc.updatedAt) + 30_000).toISOString();
+  clockMs = Date.parse(freshIso) + 5_000;
+  platform.receive(linuxConnId, makeLinuxSnap('up'));
+  platform.receive(k8sConnId, makeReplacementDepSnap('up'));
+  await platform.waitForMonitoringIdle();
+  const db = new DatabaseSync(join(directory, 'platform-visualizer.db'));
+  try {
+    db.prepare('UPDATE connectors SET last_success_at = ?, last_attempt_at = ?, last_error = NULL WHERE id IN (?, ?)').run(
+      freshIso,
+      freshIso,
+      linuxConnId,
+      k8sConnId,
+    );
+  } finally {
+    db.close();
+  }
+
+  const scanRes = await platform.scanMonitoring();
+  assert.equal(
+    scanRes.incidentsResolved,
+    0,
+    'scan must refuse to auto-resolve Rollout incident when replaced by Deployment on same container key',
+  );
+  assert.equal(store.getIncident(inc.id)!.status, 'investigated');
+});
+
+test('Round 18 / Fable R17 P1: builtin-k8s-node-triage never immediately resolves while topology is down', async () => {
+  enableRemediation();
+
+  const linuxConnId = store.create({
+    type: 'linux',
+    name: 'Linux Host Agent R18 Fable P1',
+    enabled: true,
+    intervalMinutes: 15,
+    config: {},
+  });
+
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async inspectNode(nodeName) {
+      k8sCalls.push(`inspectNode:${nodeName}`);
+      return {
+        name: nodeName,
+        clusterUid: 'cluster-uid-test',
+        uid: `node-uid-${nodeName}`,
+        resourceVersion: '20',
+        ready: true,
+        unschedulable: false,
+        isControlPlane: false,
+        conditions: [{ type: 'Ready', status: 'True' }],
+        failingConditions: [],
+        taints: [],
+        capacity: {},
+        allocatable: {},
+        pods: [],
+        summary: `Node ${nodeName}: Ready`,
+      };
+    },
+  };
+
+  // (a) Merged server where K8s node is up/Ready, but second Linux source reports 'down' -> merged entity is 'down'.
+  currentSnapshot = {
+    entities: [
+      {
+        id: 'node:merged-node',
+        kind: 'server',
+        name: 'merged-node',
+        status: 'up',
+        keys: ['host:merged-node'],
+      },
+    ],
+    links: [],
+  };
+  platform.receive(connectorId, currentSnapshot);
+  platform.receive(linuxConnId, {
+    entities: [
+      {
+        id: 'server:merged-node',
+        kind: 'server',
+        name: 'merged-node',
+        status: 'down',
+        keys: ['host:merged-node'],
+      },
+    ],
+    links: [],
+  });
+  await platform.waitForMonitoringIdle();
+  clockMs =
+    Math.max(
+      Date.parse(store.get(connectorId)!.lastSuccessAt!),
+      Date.parse(store.get(linuxConnId)!.lastSuccessAt!),
+    ) + 60_000;
+
+  const mergedNode = platform.topology().entities.find((e) => e.name === 'merged-node')!;
+  assert.ok(mergedNode);
+  assert.equal(mergedNode.status, 'down');
+
+  const mergedInc = await platform.triggerTroubleshooting({
+    entityId: mergedNode.id,
+    playbookId: 'builtin-k8s-node-triage',
+    mode: 'dry_run',
+  });
+  assert.equal(
+    mergedInc.status,
+    'investigated',
+    'merged server with Linux source down must stay investigated even when K8s inspectNode returns Ready',
+  );
+  await platform.resolveIncident(mergedInc.id);
+
+  // (b) K8s-only node where topology reports 'down' while live inspectNode returns Ready -> MUST stay investigated!
+  currentSnapshot = {
+    entities: [
+      {
+        id: 'node:k8s-only-node',
+        kind: 'server',
+        name: 'k8s-only-node',
+        status: 'down',
+      },
+    ],
+    links: [],
+  };
+  platform.receive(connectorId, currentSnapshot);
+  await platform.waitForMonitoringIdle();
+  clockMs = Math.max(clockMs + 60_000, Date.parse(store.get(connectorId)!.lastSuccessAt!) + 60_000);
+
+  const k8sNode = platform.topology().entities.find((e) => e.name === 'k8s-only-node')!;
+  assert.ok(k8sNode);
+  assert.equal(k8sNode.status, 'down');
+
+  const k8sOnlyInc = await platform.triggerTroubleshooting({
+    entityId: k8sNode.id,
+    playbookId: 'builtin-k8s-node-triage',
+    mode: 'dry_run',
+  });
+  assert.equal(
+    k8sOnlyInc.status,
+    'investigated',
+    'K8s-only node with topology down must stay investigated even when live inspectNode returns Ready',
+  );
 });
