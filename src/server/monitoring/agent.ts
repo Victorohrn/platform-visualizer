@@ -46,7 +46,7 @@ import {
   type WorkloadInspection,
   type WorkloadKind,
 } from './kubernetes.ts';
-import { redactRecord, redactText, truncateUtf8 } from './redact.ts';
+import { redactRecord, redactText, sha256Hex, truncateUtf8 } from './redact.ts';
 
 export class MonitoringInputError extends Error {}
 export class MonitoringNotFoundError extends Error {}
@@ -670,6 +670,49 @@ function buildChangeCorrelation(
   };
 }
 
+function canonicalJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalJsonValue);
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) {
+        out[key] = canonicalJsonValue(entry);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+export function computeConnectorConfigHash(connector: StoredConnector): string {
+  return sha256Hex(
+    JSON.stringify(
+      canonicalJsonValue({
+        id: connector.id,
+        type: connector.type,
+        enabled: connector.enabled,
+        config: connector.config,
+      }),
+    ),
+  );
+}
+
+export function computePlaybookFingerprint(playbook: Playbook): string {
+  return sha256Hex(
+    JSON.stringify(
+      canonicalJsonValue({
+        id: playbook.id,
+        enabled: playbook.enabled,
+        mode: playbook.mode,
+        match: playbook.match,
+        steps: playbook.steps,
+        updatedAt: playbook.updatedAt ?? null,
+      }),
+    ),
+  );
+}
+
 function buildExecutionPlan(
   connector: StoredConnector,
   k8sTarget: K8sTarget,
@@ -734,6 +777,8 @@ function buildExecutionPlan(
       expiresAt,
       playbookId: playbook.id,
       ...(playbook.updatedAt ? { playbookUpdatedAt: playbook.updatedAt } : {}),
+      connectorConfigHash: computeConnectorConfigHash(connector),
+      playbookFingerprint: computePlaybookFingerprint(playbook),
     };
   }
 
@@ -758,6 +803,8 @@ function buildExecutionPlan(
     expiresAt,
     playbookId: playbook.id,
     ...(playbook.updatedAt ? { playbookUpdatedAt: playbook.updatedAt } : {}),
+    connectorConfigHash: computeConnectorConfigHash(connector),
+    playbookFingerprint: computePlaybookFingerprint(playbook),
   };
 }
 
@@ -2364,9 +2411,45 @@ async function revalidateExecutionPlan(
     );
   }
 
+  // Unconditionally re-check live connector state (deleted, disabled, or config modified after plan capture).
+  const liveConnector = deps.connectors().find((c) => c.id === plan.connectorId);
+  if (!liveConnector) {
+    failStaleOrExpiredIncident(
+      incident,
+      remediation,
+      'stale',
+      'Connector deleted before dispatch',
+      `Connector "${plan.connectorId}" was deleted after this plan was captured; aborting remediation.`,
+      `Connector "${plan.connectorId}" no longer exists; aborting stale remediation.`,
+      deps,
+    );
+  }
+  if (!liveConnector.enabled) {
+    failStaleOrExpiredIncident(
+      incident,
+      remediation,
+      'stale',
+      'Connector disabled before dispatch',
+      `Connector "${liveConnector.name}" was disabled after this plan was captured; aborting remediation.`,
+      `Connector "${liveConnector.name}" is disabled; aborting stale remediation.`,
+      deps,
+    );
+  }
+  if (plan.connectorConfigHash && computeConnectorConfigHash(liveConnector) !== plan.connectorConfigHash) {
+    failStaleOrExpiredIncident(
+      incident,
+      remediation,
+      'stale',
+      'Connector configuration modified',
+      `Connector "${liveConnector.name}" configuration changed after this plan was captured; re-run troubleshooting.`,
+      `Connector "${liveConnector.name}" configuration changed since approval was requested; re-run troubleshooting.`,
+      deps,
+    );
+  }
+
   // Re-check live playbook state (deleted, disabled, switched to dry_run, or edited after plan capture).
   if (deps.getPlaybook) {
-    const livePlaybook = deps.getPlaybook(plan.playbookId);
+    const livePlaybook = deps.getPlaybook(incident.playbookId || plan.playbookId);
     if (!livePlaybook) {
       failStaleOrExpiredIncident(
         incident,
@@ -2400,7 +2483,10 @@ async function revalidateExecutionPlan(
         deps,
       );
     }
-    if (livePlaybook.updatedAt !== plan.playbookUpdatedAt) {
+    if (
+      (plan.playbookUpdatedAt ?? null) !== (livePlaybook.updatedAt ?? null) ||
+      (plan.playbookFingerprint && computePlaybookFingerprint(livePlaybook) !== plan.playbookFingerprint)
+    ) {
       failStaleOrExpiredIncident(
         incident,
         remediation,
@@ -2546,6 +2632,17 @@ async function revalidateExecutionPlan(
       }
     }
     if (remediation.action === 'k8s_uncordon_node') {
+      if (!liveNode.ready) {
+        failStaleOrExpiredIncident(
+          incident,
+          remediation,
+          'stale',
+          'Node not ready for uncordon',
+          `Node ${plan.resourceName} is not Ready; refusing to uncordon an unhealthy node.`,
+          `Node ${plan.resourceName} is not Ready; aborting uncordon.`,
+          deps,
+        );
+      }
       if (!liveNode.unschedulable) {
         failStaleOrExpiredIncident(
           incident,
@@ -2717,7 +2814,13 @@ async function revalidateExecutionPlan(
   }
   if (remediation.action === 'k8s_scale_replicas') {
     const targetReplicas = Number(remediation.params?.replicas ?? 1);
-    if (liveWorkload.desiredReplicas === 0 || !Number.isFinite(targetReplicas) || targetReplicas <= liveWorkload.desiredReplicas) {
+    const scaleFromZeroAllowed =
+      plan.expectedReplicas === 0 && Number.isFinite(targetReplicas) && targetReplicas > 0;
+    if (
+      !Number.isFinite(targetReplicas) ||
+      targetReplicas <= liveWorkload.desiredReplicas ||
+      (liveWorkload.desiredReplicas === 0 && !scaleFromZeroAllowed)
+    ) {
       failStaleOrExpiredIncident(
         incident,
         remediation,
@@ -2770,8 +2873,25 @@ function assertDispatchAuthorized(
     );
   }
 
+  const liveConnector = deps.connectors().find((c) => c.id === plan.connectorId);
+  if (!liveConnector) {
+    throw new MonitoringConflictError(
+      `Connector "${plan.connectorId}" no longer exists; dispatch blocked before PATCH.`,
+    );
+  }
+  if (!liveConnector.enabled) {
+    throw new MonitoringConflictError(
+      `Connector "${liveConnector.name}" is disabled; dispatch blocked before PATCH.`,
+    );
+  }
+  if (plan.connectorConfigHash && computeConnectorConfigHash(liveConnector) !== plan.connectorConfigHash) {
+    throw new MonitoringConflictError(
+      `Connector "${liveConnector.name}" configuration changed before dispatch; re-run troubleshooting.`,
+    );
+  }
+
   if (deps.getPlaybook) {
-    const livePlaybook = deps.getPlaybook(plan.playbookId);
+    const livePlaybook = deps.getPlaybook(incident.playbookId || plan.playbookId);
     if (!livePlaybook) {
       throw new MonitoringConflictError(`Playbook "${plan.playbookId}" no longer exists; dispatch blocked before PATCH.`);
     }
@@ -2781,7 +2901,10 @@ function assertDispatchAuthorized(
     if (livePlaybook.mode === 'dry_run') {
       throw new MonitoringConflictError(`Playbook "${livePlaybook.name}" is in dry_run mode; dispatch blocked before PATCH.`);
     }
-    if (plan.playbookUpdatedAt !== undefined && livePlaybook.updatedAt !== plan.playbookUpdatedAt) {
+    if (
+      (plan.playbookUpdatedAt ?? null) !== (livePlaybook.updatedAt ?? null) ||
+      (plan.playbookFingerprint && computePlaybookFingerprint(livePlaybook) !== plan.playbookFingerprint)
+    ) {
       throw new MonitoringConflictError(`Playbook "${livePlaybook.name}" changed before dispatch; re-run troubleshooting.`);
     }
   }
@@ -2928,7 +3051,7 @@ async function executePlannedRemediation(
         throw new KubernetesClientError(`Cannot uncordon non-node target ${remediation.target}.`);
       }
       const res = await k8s.uncordonNode(plan.resourceName, common);
-      return { summary: res.summary, restoredImmediately: true };
+      return { summary: res.summary };
     }
 
     case 'k8s_inspect_workload':
@@ -2985,8 +3108,7 @@ async function executeRemediationsAndConclude(
   let executedWorkloadPlan: ExecutionPlan | undefined;
   let lastPatchedGeneration: number | undefined;
   let executedNodePlan: ExecutionPlan | undefined;
-  let executedNodeCordon = false;
-  let nodeRestoredImmediately = false;
+  let executedNodeAction: 'k8s_cordon_node' | 'k8s_uncordon_node' | undefined;
 
   if (approvedRemediations.length > 0) {
     const config = deps.store.getMonitoringConfig();
@@ -3074,78 +3196,75 @@ async function executeRemediationsAndConclude(
       const writeIdentity = writeK8s.getClusterIdentity
         ? await writeK8s.getClusterIdentity(deps.signal, { forceFresh: true })
         : undefined;
-      let expectedClusterUid: string | undefined = plan.clusterUid ?? readIdentity?.clusterUid;
 
-      if (hasSeparateRemediationKubeconfig) {
-        if (!readIdentity?.clusterUid) {
-          failStaleOrExpiredIncident(
-            incident,
-            remediation,
-            'stale',
-            'Cluster identity unverifiable',
-            `Read kubeconfig for connector "${plan.clusterName}" could not read kube-system UID while separate remediationKubeconfig is configured; aborting remediation.`,
-            'Cannot verify kube-system UID on read kubeconfig while separate remediationKubeconfig is configured.',
-            deps,
-          );
-        }
-        if (!writeIdentity?.clusterUid) {
-          failStaleOrExpiredIncident(
-            incident,
-            remediation,
-            'stale',
-            'Remediation cluster identity unverifiable',
-            `Separate remediationKubeconfig for connector "${plan.clusterName}" could not read kube-system UID; aborting remediation.`,
-            'Cannot verify kube-system UID on separate remediationKubeconfig.',
-            deps,
-          );
-        }
-        if (plan.clusterUid && readIdentity.clusterUid !== plan.clusterUid) {
-          failStaleOrExpiredIncident(
-            incident,
-            remediation,
-            'stale',
-            'Read cluster identity mismatch',
-            `Read kubeconfig kube-system UID (${readIdentity.clusterUid}) does not match execution plan cluster UID (${plan.clusterUid}); aborting remediation.`,
-            `Read cluster identity mismatch (expected ${plan.clusterUid}, found ${readIdentity.clusterUid}).`,
-            deps,
-          );
-        }
-        if (writeIdentity.clusterUid !== readIdentity.clusterUid) {
-          failStaleOrExpiredIncident(
-            incident,
-            remediation,
-            'stale',
-            'Remediation cluster identity mismatch',
-            `Separate remediationKubeconfig kube-system UID (${writeIdentity.clusterUid}) does not match read kubeconfig kube-system UID (${readIdentity.clusterUid}); aborting remediation.`,
-            `Separate remediationKubeconfig points to a different cluster (expected kube-system UID ${readIdentity.clusterUid}, found ${writeIdentity.clusterUid}).`,
-            deps,
-          );
-        }
-        if (plan.clusterUid && writeIdentity.clusterUid !== plan.clusterUid) {
-          failStaleOrExpiredIncident(
-            incident,
-            remediation,
-            'stale',
-            'Remediation cluster identity mismatch',
-            `Separate remediationKubeconfig kube-system UID (${writeIdentity.clusterUid}) does not match execution plan cluster UID (${plan.clusterUid}); aborting remediation.`,
-            `Separate remediationKubeconfig cluster UID mismatch (expected ${plan.clusterUid}, found ${writeIdentity.clusterUid}).`,
-            deps,
-          );
-        }
-        expectedClusterUid = writeIdentity.clusterUid;
-      } else if (expectedClusterUid && writeK8s.getClusterIdentity) {
-        if (!writeIdentity?.clusterUid || writeIdentity.clusterUid !== expectedClusterUid) {
-          failStaleOrExpiredIncident(
-            incident,
-            remediation,
-            'stale',
-            'Cluster identity mismatch',
-            `Write connection kube-system UID (${writeIdentity?.clusterUid ?? 'unreadable'}) does not match expected cluster UID (${expectedClusterUid}); aborting remediation.`,
-            `Cluster identity mismatch on write connection (expected ${expectedClusterUid}, found ${writeIdentity?.clusterUid ?? 'unreadable'}).`,
-            deps,
-          );
-        }
+      if (!readIdentity?.clusterUid) {
+        failStaleOrExpiredIncident(
+          incident,
+          remediation,
+          'stale',
+          'Cluster identity unverifiable',
+          hasSeparateRemediationKubeconfig
+            ? `Read kubeconfig for connector "${plan.clusterName}" could not read kube-system UID while separate remediationKubeconfig is configured; aborting remediation.`
+            : `Connector "${plan.clusterName}" could not read kube-system namespace UID; refusing to execute cluster mutation without verified cluster identity.`,
+          hasSeparateRemediationKubeconfig
+            ? 'Cannot verify kube-system UID on read kubeconfig while separate remediationKubeconfig is configured.'
+            : `Cannot verify kube-system namespace UID for connector "${plan.clusterName}"; grant get permission on kube-system namespace before executing mutations.`,
+          deps,
+        );
       }
+      if (!writeIdentity?.clusterUid) {
+        failStaleOrExpiredIncident(
+          incident,
+          remediation,
+          'stale',
+          hasSeparateRemediationKubeconfig ? 'Remediation cluster identity unverifiable' : 'Cluster identity unverifiable',
+          hasSeparateRemediationKubeconfig
+            ? `Separate remediationKubeconfig for connector "${plan.clusterName}" could not read kube-system UID; aborting remediation.`
+            : `Write connection for connector "${plan.clusterName}" could not read kube-system namespace UID; aborting remediation.`,
+          hasSeparateRemediationKubeconfig
+            ? 'Cannot verify kube-system UID on separate remediationKubeconfig.'
+            : `Cannot verify kube-system namespace UID on write connection for connector "${plan.clusterName}".`,
+          deps,
+        );
+      }
+      if (plan.clusterUid && readIdentity.clusterUid !== plan.clusterUid) {
+        failStaleOrExpiredIncident(
+          incident,
+          remediation,
+          'stale',
+          'Read cluster identity mismatch',
+          `Read kubeconfig kube-system UID (${readIdentity.clusterUid}) does not match execution plan cluster UID (${plan.clusterUid}); aborting remediation.`,
+          `Read cluster identity mismatch (expected ${plan.clusterUid}, found ${readIdentity.clusterUid}).`,
+          deps,
+        );
+      }
+      if (writeIdentity.clusterUid !== readIdentity.clusterUid) {
+        failStaleOrExpiredIncident(
+          incident,
+          remediation,
+          'stale',
+          hasSeparateRemediationKubeconfig ? 'Remediation cluster identity mismatch' : 'Cluster identity mismatch',
+          hasSeparateRemediationKubeconfig
+            ? `Separate remediationKubeconfig kube-system UID (${writeIdentity.clusterUid}) does not match read kubeconfig kube-system UID (${readIdentity.clusterUid}); aborting remediation.`
+            : `Write connection kube-system UID (${writeIdentity.clusterUid}) does not match read connection kube-system UID (${readIdentity.clusterUid}); aborting remediation.`,
+          hasSeparateRemediationKubeconfig
+            ? `Separate remediationKubeconfig points to a different cluster (expected kube-system UID ${readIdentity.clusterUid}, found ${writeIdentity.clusterUid}).`
+            : `Write connection points to a different cluster (expected kube-system UID ${readIdentity.clusterUid}, found ${writeIdentity.clusterUid}).`,
+          deps,
+        );
+      }
+      if (plan.clusterUid && writeIdentity.clusterUid !== plan.clusterUid) {
+        failStaleOrExpiredIncident(
+          incident,
+          remediation,
+          'stale',
+          hasSeparateRemediationKubeconfig ? 'Remediation cluster identity mismatch' : 'Cluster identity mismatch',
+          `Write connection kube-system UID (${writeIdentity.clusterUid}) does not match execution plan cluster UID (${plan.clusterUid}); aborting remediation.`,
+          `Cluster UID mismatch on write connection (expected ${plan.clusterUid}, found ${writeIdentity.clusterUid}).`,
+          deps,
+        );
+      }
+      const expectedClusterUid = writeIdentity.clusterUid;
 
       // Reconcile canonical budget key and cluster lock key against live kube-system UID + live resource UID
       // so two connectors pointing at the same cluster via different API server URL aliases share ONE budget & lock.
@@ -3225,8 +3344,8 @@ async function executeRemediationsAndConclude(
     }
 
     const primaryReconciledKey = validated[0]?.reconciledTargetKey;
-    if (primaryReconciledKey && incident.canonicalTargetKey !== primaryReconciledKey) {
-      incident.canonicalTargetKey = primaryReconciledKey;
+    if (primaryReconciledKey && incident.reconciledBudgetKey !== primaryReconciledKey) {
+      incident.reconciledBudgetKey = primaryReconciledKey;
     }
 
     try {
@@ -3311,11 +3430,8 @@ async function executeRemediationsAndConclude(
           }
         } else {
           executedNodePlan = plan;
-          if (remediation.action === 'k8s_cordon_node') {
-            executedNodeCordon = true;
-          }
-          if (remediation.action === 'k8s_uncordon_node' && result.restoredImmediately) {
-            nodeRestoredImmediately = true;
+          if (remediation.action === 'k8s_cordon_node' || remediation.action === 'k8s_uncordon_node') {
+            executedNodeAction = remediation.action;
           }
         }
         appendTimeline(incident, deps.now().toISOString(), {
@@ -3552,29 +3668,27 @@ async function executeRemediationsAndConclude(
     if (incident.connectorId && deps.triggerSync) {
       deps.triggerSync(incident.connectorId);
     }
-  } else if (anyExecuted && executedNodePlan) {
-    if (executedNodeCordon) {
-      let nodeReadyAfterCordon = false;
-      const readK8s = await getK8sClient(incident, state, deps, k8sCache, executedNodePlan.connectorId, 'read');
-      if (readK8s) {
-        try {
-          const liveNode = await readK8s.inspectNode(executedNodePlan.resourceName, deps.signal);
-          state.nodeInspection = liveNode;
-          nodeReadyAfterCordon = liveNode.ready === true;
-        } catch {
-          nodeReadyAfterCordon = false;
-        }
+  } else if (anyExecuted && executedNodePlan && executedNodeAction) {
+    let nodeVerifiedRestored = false;
+    const readK8s = await getK8sClient(incident, state, deps, k8sCache, executedNodePlan.connectorId, 'read');
+    if (readK8s) {
+      try {
+        const liveNode = await readK8s.inspectNode(executedNodePlan.resourceName, deps.signal);
+        state.nodeInspection = liveNode;
+        nodeVerifiedRestored =
+          executedNodeAction === 'k8s_uncordon_node'
+            ? liveNode.ready === true && liveNode.unschedulable === false
+            : liveNode.ready === true;
+      } catch {
+        nodeVerifiedRestored = false;
       }
-      if (nodeReadyAfterCordon) {
-        incident.restored = true;
-        incident.recoveredAt = deps.now().toISOString();
-      } else {
-        incident.restored = false;
-        verifiedUnhealthy = true;
-      }
-    } else if (nodeRestoredImmediately) {
+    }
+    if (nodeVerifiedRestored) {
       incident.restored = true;
       incident.recoveredAt = deps.now().toISOString();
+    } else {
+      incident.restored = false;
+      verifiedUnhealthy = true;
     }
     if (incident.connectorId && deps.triggerSync) {
       deps.triggerSync(incident.connectorId);
@@ -3596,9 +3710,11 @@ async function executeRemediationsAndConclude(
       title: anyUncertain ? 'Remediation outcome uncertain' : 'Remediation executed but health unverified',
       detail: anyUncertain
         ? `Cluster mutation for ${incident.entityName} had an ambiguous network/server response; operator verification required before any retry.`
-        : executedNodeCordon
+        : executedNodeAction === 'k8s_cordon_node'
           ? `Node ${incident.entityName} was cordoned to prevent new pods from scheduling, but the node is still NotReady; operator verification or repair is required.`
-          : `${incident.entityName} did not reach healthy rollout completion; operator verification required.`,
+          : executedNodeAction === 'k8s_uncordon_node'
+            ? `Node ${incident.entityName} was uncordoned, but post-uncordon verification did not confirm Ready=True and unschedulable=false; operator verification is required.`
+            : `${incident.entityName} did not reach healthy rollout completion; operator verification required.`,
     });
   } else if (anyFailed) {
     transitionIncident(incident, 'failed', finalNow);

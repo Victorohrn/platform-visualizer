@@ -52,8 +52,10 @@ interface MockClusterState {
   onPatch?: (path: string) => void | Promise<void>;
   nodePatchConflictCount?: number;
   kubeSystemUid?: string;
+  kubeSystemStatus?: number;
   deployment: Record<string, any>;
   statefulSets: Record<string, any>[];
+  daemonSets?: Record<string, any>[];
   replicaSets: Record<string, any>[];
   controllerRevisions: Record<string, any>[];
   hpas: Record<string, any>[];
@@ -415,6 +417,19 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
         return;
       }
 
+      const dsGet = /^\/apis\/apps\/v1\/namespaces\/([^/]+)\/daemonsets\/([^/]+)$/.exec(path);
+      if (dsGet) {
+        const ns = decodeURIComponent(dsGet[1]!);
+        const name = decodeURIComponent(dsGet[2]!);
+        const found = (state.daemonSets ?? []).find((d) => d.metadata.namespace === ns && d.metadata.name === name);
+        if (!found) {
+          sendJson(404, { message: 'DaemonSet not found' });
+          return;
+        }
+        sendJson(200, found);
+        return;
+      }
+
       const sendList = (items: unknown[]) => {
         if (state.alwaysContinuePaths?.has(path)) {
           sendJson(200, { items, metadata: { continue: 'more-pages-token' } });
@@ -432,7 +447,14 @@ async function startMockK8sServer(state: MockClusterState): Promise<{ server: ht
         return;
       }
       if (path === '/api/v1/namespaces/kube-system') {
-        if (state.kubeSystemUid) {
+        if (state.kubeSystemStatus && state.kubeSystemStatus !== 200) {
+          sendJson(state.kubeSystemStatus, {
+            kind: 'Status',
+            status: 'Failure',
+            message: `kube-system access error (${state.kubeSystemStatus})`,
+            code: state.kubeSystemStatus,
+          });
+        } else if (state.kubeSystemUid) {
           sendJson(200, { metadata: { name: 'kube-system', uid: state.kubeSystemUid } });
         } else {
           sendJson(404, { message: 'kube-system not mocked' });
@@ -562,6 +584,7 @@ function createBadImageRolloutState(): MockClusterState {
 
   return {
     forbidPatches: false,
+    kubeSystemUid: 'cluster-uid-default',
     rolloutMode: 'immediate_healthy',
     delayedPollsRemaining: 0,
     patches: [],
@@ -1309,7 +1332,8 @@ test('cordonNode enforces capacity, last-ready-node, and control-plane guards, a
     /maxCordonedNodePercent/,
   );
 
-  // Uncordon works
+  // Uncordon works once node is Ready
+  state.nodes.find((n) => n.metadata.name === 'worker-2')!.status.conditions = [{ type: 'Ready', status: 'True' }];
   const uncordoned = await client.uncordonNode('worker-2', {
     operationId: 'op-u1',
     incidentId: 'inc-u1',
@@ -1912,7 +1936,7 @@ test('P0-H: network-dropped PATCH marks remediation & ledger uncertain, attempts
   assert.equal(incident.plannedRemediations[0]!.status, 'uncertain');
   assert.ok(incident.timeline.some((t) => /Live reconciliation confirmed operation .* IS present/.test(t.detail)));
 
-  const ledger = store.listRemediationAttempts(incident.canonicalTargetKey!, 10);
+  const ledger = store.listRemediationAttempts(incident.reconciledBudgetKey ?? incident.canonicalTargetKey!, 10);
   assert.equal(ledger.length, 1);
   assert.equal(ledger[0]!.outcome, 'uncertain');
 
@@ -2509,6 +2533,7 @@ test('Unit 4 / Astra P1 & Fable P1: uncordonNode removes PV cordon ownership ann
 
   // 2. Uncordon with 1 benign 409 retry removes PV cordon ownership annotations and writes uncordon audit trail
   state.patches.length = 0;
+  node2.status.conditions = [{ type: 'Ready', status: 'True' }];
   state.nodePatchConflictCount = 1;
   const uncordoned = await client.uncordonNode('worker-2', {
     expectedUid: 'node-uid-2',
@@ -2629,7 +2654,7 @@ test('Unit 5 / Astra P0-C: beforeDispatch synchronously blocks HTTP PATCH if eme
   const afterBlock = store.getIncident(paused.id)!;
   assert.equal(afterBlock.status, 'failed');
   assert.equal(afterBlock.plannedRemediations[0]!.status, 'skipped');
-  const ledger = store.listRemediationAttempts(afterBlock.canonicalTargetKey!, 10);
+  const ledger = store.listRemediationAttempts(afterBlock.reconciledBudgetKey ?? afterBlock.canonicalTargetKey!, 10);
   assert.equal(ledger.length, 1);
   assert.equal(ledger[0]!.outcome, 'failed', 'ledger must record failed when blocked before PATCH');
   await platform.stop();
@@ -2696,7 +2721,7 @@ test('Unit 5 / Astra P0-H & Fable P1: mid-PATCH cancellation marks remediation &
   assert.equal(inc.plannedRemediations[0]!.status, 'uncertain');
   assert.match(inc.plannedRemediations[0]!.result ?? '', /in flight|uncertain/i);
 
-  const ledger = store.listRemediationAttempts(inc.canonicalTargetKey!, 10);
+  const ledger = store.listRemediationAttempts(inc.reconciledBudgetKey ?? inc.canonicalTargetKey!, 10);
   assert.equal(ledger.length, 1);
   assert.equal(ledger[0]!.outcome, 'uncertain', 'ledger outcome must be uncertain on mid-PATCH cancellation');
 });
@@ -2776,7 +2801,8 @@ test('Unit 6 / Astra P0-E: two K8s connectors with different API server URL alia
   // 1. Remediate via Connector 1 (127.0.0.1) -> succeeds and reconciles budget key to kube-system UID + Deployment UID
   const inc1 = await platform.triggerTroubleshooting({ entityId: ent1.id, mode: 'autonomous' });
   assert.equal(inc1.status, 'resolved');
-  assert.equal(inc1.canonicalTargetKey, 'k8s:shared-uid-alias-test:deployment:dep-uid-1');
+  assert.equal(inc1.reconciledBudgetKey, 'k8s:shared-uid-alias-test:deployment:dep-uid-1');
+  assert.notEqual(inc1.canonicalTargetKey, inc1.reconciledBudgetKey, 'canonicalTargetKey must remain stable');
   assert.equal(state.patches.length, 1);
 
   // Reset deployment back to unhealthy bad-image state for Connector 2 attempt
@@ -2948,4 +2974,316 @@ test('Astra P1-8 / Fable P1-4: 100KB single-line secret log and oversized multi-
   assert.equal(collected.truncated, true);
   assert.equal(collected.lines, '[TRUNCATED_OVERSIZED_LOG_LINE]');
   assert.ok(!collected.lines.includes(secretToken));
+});
+
+test('Round 5 / Astra P0-3: uncordonNode write-side GET refuses NotReady node with KubernetesConflictError and zero PATCHes', async () => {
+  const state = createBadImageRolloutState();
+  const node2 = state.nodes.find((n) => n.metadata.name === 'worker-2')!;
+  node2.spec.unschedulable = true;
+  node2.metadata.annotations = {
+    'platform-visualizer/cordoned-at': '2026-12-30T18:50:00Z',
+    'platform-visualizer/incident-id': 'inc-prev',
+    'platform-visualizer/operation-id': 'op-prev',
+  };
+  node2.status.conditions = [{ type: 'Ready', status: 'False' }];
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig-uncordon-notready.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  await assert.rejects(
+    () =>
+      client.uncordonNode('worker-2', {
+        expectedUid: 'node-uid-2',
+        operationId: 'op-uncordon-notready',
+        incidentId: 'inc-uncordon-notready',
+        actor: 'alice',
+      }),
+    (err) => err instanceof KubernetesConflictError && /not Ready/i.test(err.message),
+  );
+  assert.equal(state.patches.length, 0, 'NotReady node must never receive uncordon PATCH');
+});
+
+test('Round 5 / Astra P1-4: beforeDispatch unconditionally blocks PATCH if connector is disabled or built-in playbook receives its first override during preparatory GETs', async () => {
+  const state = createBadImageRolloutState();
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig-p14.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+
+  const snapshot: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-1',
+        kind: 'workload',
+        name: 'checkout',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+
+  // Part 1: Creating the VERY FIRST override on a built-in playbook (playbookUpdatedAt was undefined -> becomes defined)
+  const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot, { autonomousPlaybook: false });
+  // Ensure NO stored override exists for the built-in playbook at capture time (updatedAt === undefined)
+  store.deletePlaybook('builtin-k8s-workload-recovery');
+  const entityId = platform.topology().entities[0]!.id;
+
+  const paused1 = await platform.triggerTroubleshooting({ entityId, mode: 'approval_required' });
+  assert.equal(paused1.status, 'awaiting_approval');
+  assert.equal(paused1.plannedRemediations[0]!.executionPlan?.playbookUpdatedAt, undefined);
+  assert.ok(paused1.plannedRemediations[0]!.executionPlan?.playbookFingerprint);
+  assert.ok(paused1.plannedRemediations[0]!.executionPlan?.connectorConfigHash);
+
+  let rsGetCount = 0;
+  state.onGet = (path) => {
+    if (path.endsWith('/replicasets')) {
+      rsGetCount += 1;
+      // 1st GET = revalidateExecutionPlan, 2nd GET = rollbackDeployment preparatory GET right before beforeDispatch!
+      if (rsGetCount === 2) {
+        const builtin = BUILTIN_PLAYBOOKS.find((b) => b.id === 'builtin-k8s-workload-recovery')!;
+        platform.updatePlaybook(builtin.id, {
+          name: builtin.name,
+          description: 'First override created mid-flight',
+          instructions: builtin.instructions,
+          enabled: true,
+          mode: 'approval_required',
+          match: builtin.match,
+          steps: builtin.steps,
+        });
+      }
+    }
+  };
+
+  await assert.rejects(
+    () => platform.approveRemediation(paused1.id, { decision: 'approve' }),
+    /Playbook .* changed before dispatch/i,
+  );
+  assert.equal(rsGetCount, 2);
+  assert.equal(state.patches.length, 0, 'first override of built-in playbook during preparatory GET must block PATCH');
+
+  // Part 2: Disabling the connector during preparatory GETs blocks PATCH in beforeDispatch!
+  state.onGet = undefined;
+  const paused2 = await platform.triggerTroubleshooting({ entityId, mode: 'approval_required' });
+  assert.equal(paused2.status, 'awaiting_approval');
+
+  const connId = paused2.plannedRemediations[0]!.executionPlan!.connectorId;
+  const storedConn = store.get(connId)!;
+  rsGetCount = 0;
+  state.onGet = (path) => {
+    if (path.endsWith('/replicasets')) {
+      rsGetCount += 1;
+      if (rsGetCount === 2) {
+        store.update(connId, {
+          name: storedConn.name,
+          enabled: false,
+          intervalMinutes: storedConn.intervalMinutes,
+          config: storedConn.config,
+        });
+      }
+    }
+  };
+
+  await assert.rejects(
+    () => platform.approveRemediation(paused2.id, { decision: 'approve' }),
+    /Connector .* is disabled; dispatch blocked before PATCH/i,
+  );
+  assert.equal(rsGetCount, 2);
+  assert.equal(state.patches.length, 0, 'disabled connector during preparatory GET must block PATCH');
+  await platform.stop();
+});
+
+test('Round 5 / Astra P1-6: single-credential connector with unreadable kube-system UID (403) fails closed as stale without sending PATCH', async () => {
+  const state = createBadImageRolloutState();
+  state.kubeSystemUid = undefined;
+  state.kubeSystemStatus = 403;
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig-p16.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+
+  const snapshot: Snapshot = {
+    entities: [
+      {
+        id: 'workload:dep-uid-1',
+        kind: 'workload',
+        name: 'checkout',
+        group: 'prod',
+        status: 'down',
+        attributes: { Type: 'Deployment' },
+      },
+    ],
+    links: [],
+  };
+
+  const platform = setupPlatformWithSnapshot(kubeconfigPath, snapshot, { autonomousPlaybook: false });
+  const entityId = platform.topology().entities[0]!.id;
+
+  const paused = await platform.triggerTroubleshooting({ entityId, mode: 'approval_required' });
+  assert.equal(paused.status, 'awaiting_approval');
+  assert.equal(paused.plannedRemediations[0]!.executionPlan?.clusterUid, undefined);
+
+  await assert.rejects(
+    () => platform.approveRemediation(paused.id, { decision: 'approve' }),
+    /Cannot verify kube-system namespace UID/i,
+  );
+  assert.equal(state.patches.length, 0, 'single-credential unreadable kube-system UID must fail closed with zero PATCHes');
+
+  const afterFail = store.getIncident(paused.id)!;
+  assert.equal(afterFail.status, 'failed');
+  assert.equal(afterFail.plannedRemediations[0]!.status, 'stale');
+  await platform.stop();
+});
+
+test('Round 5 / Astra P1-7: DaemonSet verification matches controller-revision-hash and fails during surge rollout until new-revision pods are Ready', async () => {
+  const state = createBadImageRolloutState();
+  state.daemonSets = [
+    {
+      metadata: {
+        name: 'node-agent',
+        namespace: 'prod',
+        uid: 'ds-uid-1',
+        resourceVersion: '40',
+        generation: 2,
+      },
+      spec: {
+        selector: { matchLabels: { app: 'node-agent' } },
+        template: { spec: { containers: [{ name: 'agent', image: 'agent:v2' }] } },
+      },
+      status: {
+        observedGeneration: 2,
+        currentNumberScheduled: 2,
+        desiredNumberScheduled: 2,
+        updatedNumberScheduled: 2,
+        numberReady: 2,
+        numberAvailable: 2,
+        numberUnavailable: 0,
+      },
+    },
+  ];
+  state.controllerRevisions = [
+    {
+      metadata: {
+        name: 'node-agent-new222',
+        namespace: 'prod',
+        uid: 'cr-ds-2',
+        creationTimestamp: '2026-12-30T18:55:00Z',
+        labels: { 'controller-revision-hash': 'new222' },
+        ownerReferences: [{ kind: 'DaemonSet', name: 'node-agent', uid: 'ds-uid-1', controller: true }],
+      },
+      revision: 2,
+      data: { spec: { template: { spec: { containers: [{ name: 'agent', image: 'agent:v2' }] } } } },
+    },
+    {
+      metadata: {
+        name: 'node-agent-old111',
+        namespace: 'prod',
+        uid: 'cr-ds-1',
+        creationTimestamp: '2026-12-29T10:00:00Z',
+        labels: { 'controller-revision-hash': 'old111' },
+        ownerReferences: [{ kind: 'DaemonSet', name: 'node-agent', uid: 'ds-uid-1', controller: true }],
+      },
+      revision: 1,
+      data: { spec: { template: { spec: { containers: [{ name: 'agent', image: 'agent:v1' }] } } } },
+    },
+  ];
+  // Surge rollout: 2 old-revision Ready pods + 2 new-revision Unready pods!
+  state.pods = [
+    {
+      metadata: {
+        name: 'node-agent-old-1',
+        namespace: 'prod',
+        uid: 'pod-old-1',
+        labels: { app: 'node-agent', 'controller-revision-hash': 'old111' },
+        ownerReferences: [{ kind: 'DaemonSet', name: 'node-agent', uid: 'ds-uid-1', controller: true }],
+      },
+      status: {
+        phase: 'Running',
+        containerStatuses: [{ name: 'agent', image: 'agent:v1', ready: true, restartCount: 0, state: { running: {} } }],
+      },
+    },
+    {
+      metadata: {
+        name: 'node-agent-old-2',
+        namespace: 'prod',
+        uid: 'pod-old-2',
+        labels: { app: 'node-agent', 'controller-revision-hash': 'old111' },
+        ownerReferences: [{ kind: 'DaemonSet', name: 'node-agent', uid: 'ds-uid-1', controller: true }],
+      },
+      status: {
+        phase: 'Running',
+        containerStatuses: [{ name: 'agent', image: 'agent:v1', ready: true, restartCount: 0, state: { running: {} } }],
+      },
+    },
+    {
+      metadata: {
+        name: 'node-agent-new-1',
+        namespace: 'prod',
+        uid: 'pod-new-1',
+        labels: { app: 'node-agent', 'controller-revision-hash': 'new222' },
+        ownerReferences: [{ kind: 'DaemonSet', name: 'node-agent', uid: 'ds-uid-1', controller: true }],
+      },
+      status: {
+        phase: 'Running',
+        containerStatuses: [{ name: 'agent', image: 'agent:v2', ready: false, restartCount: 0, state: { running: {} } }],
+      },
+    },
+    {
+      metadata: {
+        name: 'node-agent-new-2',
+        namespace: 'prod',
+        uid: 'pod-new-2',
+        labels: { app: 'node-agent', 'controller-revision-hash': 'new222' },
+        ownerReferences: [{ kind: 'DaemonSet', name: 'node-agent', uid: 'ds-uid-1', controller: true }],
+      },
+      status: {
+        phase: 'Running',
+        containerStatuses: [{ name: 'agent', image: 'agent:v2', ready: false, restartCount: 0, state: { running: {} } }],
+      },
+    },
+  ];
+
+  const { server, url } = await startMockK8sServer(state);
+  activeServer = server;
+  const kubeconfigPath = join(directory, 'kubeconfig-ds.yaml');
+  writeFileSync(kubeconfigPath, makeKubeconfig(url));
+  const conn = await connectionFromConnectorConfig({ path: kubeconfigPath, context: 'test-cluster' });
+  const client = createKubernetesClient(conn);
+
+  const inspectedSurge = await client.inspectWorkload('prod', 'node-agent', 'DaemonSet');
+  assert.equal(inspectedSurge.pods.filter((p) => p.isCurrentRevision).length, 2);
+  assert.deepEqual(
+    inspectedSurge.pods.filter((p) => p.isCurrentRevision).map((p) => p.name).sort(),
+    ['node-agent-new-1', 'node-agent-new-2'],
+  );
+
+  // Verification MUST fail while only old-revision pods are Ready!
+  const surgeVerify = await client.verifyWorkloadHealth('prod', 'node-agent', 'DaemonSet', {
+    timeoutMs: 80,
+    pollIntervalMs: 20,
+    expectedGeneration: 2,
+    expectedUid: 'ds-uid-1',
+  });
+  assert.equal(surgeVerify.healthy, false, 'old-revision Ready pods must NOT mask unready new-revision DaemonSet pods');
+  assert.equal(surgeVerify.timedOut, true);
+
+  // Once new-revision pods become Ready, verification MUST pass!
+  for (const pod of state.pods) {
+    if (pod.metadata.labels['controller-revision-hash'] === 'new222') {
+      pod.status.containerStatuses[0].ready = true;
+    }
+  }
+  const healthyVerify = await client.verifyWorkloadHealth('prod', 'node-agent', 'DaemonSet', {
+    timeoutMs: 200,
+    pollIntervalMs: 20,
+    expectedGeneration: 2,
+    expectedUid: 'ds-uid-1',
+  });
+  assert.equal(healthyVerify.healthy, true);
+  assert.equal(healthyVerify.timedOut, false);
 });

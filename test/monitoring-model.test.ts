@@ -698,7 +698,7 @@ test('Store enforces optimistic concurrency, quarantines corrupt rows, commits a
   const rawDb = new DatabaseSync(join(directory, 'platform-visualizer.db'));
   try {
     const versionRow = rawDb.prepare('PRAGMA user_version').get() as { user_version: number };
-    assert.equal(versionRow.user_version, 4);
+    assert.equal(versionRow.user_version, 5);
     rawDb
       .prepare(
         "INSERT INTO incidents (id, entity_id, status, opened_at, updated_at, version, incident) VALUES ('inc-corrupt-json', 'e1', 'open', '2026-01-01T10:00:00Z', '2026-01-01T10:03:00Z', 1, '{not-json')",
@@ -842,9 +842,18 @@ test('Store migrates legacy incidents table lacking version and canonical_target
 
     const migrated = new Store(legacyDir);
     try {
-      const inc = makeIncident({ id: 'inc-migrated', canonicalTargetKey: 'k8s:prod:Deployment:api' });
+      const inc = makeIncident({
+        id: 'inc-migrated',
+        canonicalTargetKey: 'k8s:prod:Deployment:api',
+        reconciledBudgetKey: 'k8s:uid-mig:deployment:dep-1',
+      });
       migrated.saveIncident(inc);
       assert.equal(migrated.getActiveIncidentByTargetKey('k8s:prod:Deployment:api')?.id, 'inc-migrated');
+      assert.equal(migrated.getActiveIncidentByTargetKey('k8s:uid-mig:deployment:dep-1')?.id, 'inc-migrated');
+      assert.equal(
+        migrated.getActiveIncidentByTargetKey('k8s:other:key', 'k8s:uid-mig:deployment:dep-1')?.id,
+        'inc-migrated',
+      );
       const bumped = migrated.saveIncident({ ...inc, status: 'resolved' }, 1);
       assert.equal(bumped.version, 2);
 

@@ -112,6 +112,9 @@ function makeFakeK8sOps(
   };
 
   return {
+    async getClusterIdentity() {
+      return { clusterUid: 'cluster-uid-test', clusterKey: 'k8s-cluster:cluster-uid-test' };
+    },
     async inspectWorkload(ns, name, kind, signal) {
       calls.push(`inspectWorkload:${ns}/${name}:${kind}`);
       if (options.inspectDelayMs) {
@@ -1216,7 +1219,7 @@ test('P0-E: two connectors pointing to the SAME cluster + workload deduplicate t
   // Hourly budget is 1 per canonical target -> trying to remediate via the 2nd entity hits the SAME budget!
   const secondEntity = platform.topology().entities.find((e) => e.id === opened.correlatedEntityIds[0])!;
   const inc2 = await platform.triggerTroubleshooting({ entityId: secondEntity.id, mode: 'autonomous' });
-  assert.equal(inc2.status, 'failed', `expected failed due to budget exceeded, got ${inc2.status} (${inc2.lastError}); opened=${opened.status} (${opened.lastError}) ledger=${JSON.stringify(store.listRemediationAttempts(opened.canonicalTargetKey!))}`);
+  assert.equal(inc2.status, 'failed', `expected failed due to budget exceeded, got ${inc2.status} (${inc2.lastError}); opened=${opened.status} (${opened.lastError}) ledger=${JSON.stringify(store.listRemediationAttempts(opened.reconciledBudgetKey ?? opened.canonicalTargetKey!))}`);
   assert.match(inc2.lastError ?? '', /budget exceeded/i);
 });
 
@@ -3256,4 +3259,278 @@ test('Astra P1-9 & Fable P2: outbound AI prompt builds typed allowlisted evidenc
     'node condition free-text message must NEVER appear in outbound AI prompt',
   );
   assert.ok(nodeReqBody.includes('Node condition Ready=False (KubeletNotReady)'));
+});
+
+test('Round 5 / Fable P1-3 & Astra P0-2: canonicalTargetKey stays immutable while reconciledBudgetKey tracks UID key; mid-verification scan with topology up does not race or auto-resolve; remediated_unverified blocks manual triggers and routed-service duplicates', async () => {
+  enableRemediation({ consecutiveFailuresBeforeOpen: 1, autoResolveOnRecovery: true });
+  makeAutonomousPlaybooks();
+
+  currentSnapshot = {
+    entities: [
+      { id: 'cluster', kind: 'cluster', name: 'prod-k8s', status: 'up', attributes: { 'API server': 'https://k8s.prod:6443' } },
+      { id: 'workload:api', kind: 'workload', name: 'api', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+      { id: 'svc:api-svc', kind: 'service', name: 'api-svc', group: 'prod', status: 'up' },
+    ],
+    links: [
+      { from: 'workload:api', to: 'cluster', relation: 'part_of' },
+      { from: 'svc:api-svc', to: 'workload:api', relation: 'routes_to' },
+    ],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+
+  let verifyEnteredResolve!: () => void;
+  const verifyEntered = new Promise<void>((resolve) => {
+    verifyEnteredResolve = resolve;
+  });
+  let releaseVerify!: () => void;
+  const verifyGate = new Promise<void>((resolve) => {
+    releaseVerify = resolve;
+  });
+
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async verifyWorkloadHealth(ns, name, kind) {
+      k8sCalls.push(`verifyWorkloadHealth:${ns}/${name}:${kind}`);
+      verifyEnteredResolve();
+      await verifyGate;
+      return {
+        healthy: false,
+        timedOut: true,
+        observedGeneration: 3,
+        generation: 3,
+        readyReplicas: 0,
+        updatedReplicas: 2,
+        desiredReplicas: 2,
+        summary: 'Timed out waiting for pods',
+        failingReasons: ['CrashLoopBackOff'],
+      };
+    },
+  };
+
+  const apiEntity = platform.topology().entities.find((e) => e.name === 'api')!;
+  const runPromise = platform.triggerTroubleshooting({ entityId: apiEntity.id, mode: 'autonomous' });
+  await verifyEntered;
+
+  // Incident is now mid-verification with reconciledBudgetKey populated and canonicalTargetKey STILL immutable!
+  const midFlight = store.listIncidents(10).find((i) => i.entityId === apiEntity.id)!;
+  const expectedStableKey = 'k8s:api:https://k8s.prod:6443:prod:Deployment:api';
+  const expectedReconciledKey = 'k8s:cluster-uid-test:deployment:dep-uid-api';
+  assert.equal(midFlight.canonicalTargetKey, expectedStableKey);
+  assert.equal(midFlight.reconciledBudgetKey, expectedReconciledKey);
+
+  // Flip topology to 'up' and run scan() mid-verification -> MUST NOT auto-resolve or race the in-flight agent!
+  store.recordSuccess(
+    connectorId,
+    {
+      ...currentSnapshot,
+      entities: currentSnapshot.entities.map((e) => (e.id === 'workload:api' ? { ...e, status: 'up' as const } : e)),
+    },
+    [],
+  );
+  (platform as unknown as { cached?: unknown }).cached = undefined;
+  const midScan = await platform.scanMonitoring();
+  assert.equal(midScan.incidentsResolved, 0, 'scan() must NOT auto-resolve an incident while its target queue is in-flight');
+
+  // Release verification -> incident transitions to remediated_unverified
+  releaseVerify();
+  const concluded = await runPromise;
+  assert.equal(concluded.status, 'remediated_unverified');
+  assert.equal(concluded.canonicalTargetKey, expectedStableKey);
+  assert.equal(concluded.reconciledBudgetKey, expectedReconciledKey);
+
+  // Manual trigger on the same entity MUST be blocked (409) by active remediated_unverified incident
+  await assert.rejects(
+    () => platform.triggerTroubleshooting({ entityId: apiEntity.id, mode: 'autonomous' }),
+    /already open for target/i,
+  );
+
+  // Service routing to the same workload going down MUST correlate into existing remediated_unverified incident instead of opening a duplicate!
+  clockMs += 5_000;
+  store.recordSuccess(
+    connectorId,
+    {
+      ...currentSnapshot,
+      entities: currentSnapshot.entities.map((e) =>
+        e.id === 'workload:api' || e.id === 'svc:api-svc' ? { ...e, status: 'down' as const } : e,
+      ),
+    },
+    [],
+  );
+  (platform as unknown as { cached?: unknown }).cached = undefined;
+  const svcScan = await platform.scanMonitoring();
+  assert.equal(svcScan.incidentsOpened, 0, 'routed service outage must correlate into active remediated_unverified incident');
+  const updatedInc = store.getIncident(concluded.id)!;
+  const svcEntity = platform.topology().entities.find((e) => e.name === 'api-svc')!;
+  assert.ok(updatedInc.correlatedEntityIds.includes(svcEntity.id));
+});
+
+test('Round 5 / Astra P0-3: k8s_uncordon_node fails stale if node becomes NotReady before approval and marks remediated_unverified if post-uncordon inspection sees NotReady or still unschedulable', async () => {
+  enableRemediation();
+
+  currentSnapshot = {
+    entities: [
+      { id: 'cluster', kind: 'cluster', name: 'prod-k8s', status: 'up', attributes: { 'API server': 'https://k8s.prod:6443' } },
+      { id: 'node:worker-1', kind: 'server', name: 'worker-1', status: 'down' },
+    ],
+    links: [{ from: 'cluster', to: 'node:worker-1', relation: 'runs_on' }],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+
+  const uncordonPb = platform.createPlaybook({
+    name: 'Uncordon Node Approval',
+    description: 'Uncordon recovered node with approval',
+    instructions: '',
+    enabled: true,
+    mode: 'approval_required',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['server'], triggerStatus: ['down'] },
+    steps: [
+      { id: 's1', action: 'k8s_inspect_node', title: 'Inspect node', continueOnError: true },
+      { id: 's2', action: 'k8s_uncordon_node', title: 'Uncordon node', continueOnError: true },
+    ],
+  });
+
+  let nodeReady = true;
+  let nodeUnschedulable = true;
+  let postUncordonReady = true;
+  let postUncordonUnschedulable = false;
+
+  const baseOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+  k8sOps = {
+    ...baseOps,
+    async inspectNode(nodeName) {
+      k8sCalls.push(`inspectNode:${nodeName}`);
+      return {
+        name: nodeName,
+        clusterUid: 'cluster-uid-test',
+        clusterKey: 'k8s-cluster:cluster-uid-test',
+        uid: `uid-${nodeName}`,
+        resourceVersion: '10',
+        ready: nodeReady,
+        unschedulable: nodeUnschedulable,
+        isControlPlane: false,
+        cordonedByPlatformVisualizer: true,
+        conditions: [{ type: 'Ready', status: nodeReady ? 'True' : 'False' }],
+        failingConditions: nodeReady ? [] : [{ type: 'Ready', status: 'False' }],
+        taints: [],
+        capacity: {},
+        allocatable: {},
+        pods: [],
+        summary: `Node ${nodeName}: ${nodeReady ? 'Ready' : 'NotReady'}`,
+      };
+    },
+    async uncordonNode(nodeName, opts) {
+      opts.beforeDispatch?.();
+      k8sCalls.push(`uncordonNode:${nodeName}`);
+      nodeReady = postUncordonReady;
+      nodeUnschedulable = postUncordonUnschedulable;
+      return { nodeName, alreadySchedulable: false, summary: `Uncordoned ${nodeName}` };
+    },
+  };
+
+  const nodeEntity = platform.topology().entities.find((e) => e.name === 'worker-1')!;
+
+  // Case 1: Node becomes NotReady between planning and approval -> revalidateExecutionPlan rejects as stale!
+  const paused1 = await platform.triggerTroubleshooting({
+    entityId: nodeEntity.id,
+    playbookId: uncordonPb.id,
+    mode: 'approval_required',
+  });
+  assert.equal(paused1.status, 'awaiting_approval');
+  nodeReady = false;
+  await assert.rejects(
+    () => platform.approveRemediation(paused1.id, { decision: 'approve' }),
+    /not Ready; aborting uncordon/i,
+  );
+  const failed1 = store.getIncident(paused1.id)!;
+  assert.equal(failed1.status, 'failed');
+  assert.equal(failed1.plannedRemediations[0]!.status, 'stale');
+  assert.equal(k8sCalls.filter((c) => c.startsWith('uncordonNode:')).length, 0);
+
+  // Case 2: Post-uncordon inspection sees NotReady -> remediated_unverified (restored=false)!
+  nodeReady = true;
+  nodeUnschedulable = true;
+  postUncordonReady = false;
+  postUncordonUnschedulable = false;
+  const paused2 = await platform.triggerTroubleshooting({
+    entityId: nodeEntity.id,
+    playbookId: uncordonPb.id,
+    mode: 'approval_required',
+  });
+  const res2 = await platform.approveRemediation(paused2.id, { decision: 'approve' });
+  assert.equal(res2.status, 'remediated_unverified');
+  assert.equal(res2.restored, false);
+  await platform.resolveIncident(res2.id);
+
+  // Case 3: Post-uncordon inspection sees still unschedulable=true -> remediated_unverified (restored=false)!
+  nodeReady = true;
+  nodeUnschedulable = true;
+  postUncordonReady = true;
+  postUncordonUnschedulable = true;
+  const paused3 = await platform.triggerTroubleshooting({
+    entityId: nodeEntity.id,
+    playbookId: uncordonPb.id,
+    mode: 'approval_required',
+  });
+  const res3 = await platform.approveRemediation(paused3.id, { decision: 'approve' });
+  assert.equal(res3.status, 'remediated_unverified');
+  assert.equal(res3.restored, false);
+  await platform.resolveIncident(res3.id);
+});
+
+test('Round 5 / Fable P2: scale-from-zero approval passes revalidation and executes k8s_scale_replicas cleanly', async () => {
+  enableRemediation();
+
+  currentSnapshot = {
+    entities: [
+      { id: 'workload:zero-app', kind: 'workload', name: 'zero-app', group: 'prod', status: 'down', attributes: { Type: 'Deployment' } },
+    ],
+    links: [],
+  };
+  store.recordSuccess(connectorId, currentSnapshot, []);
+
+  const scalePb = platform.createPlaybook({
+    name: 'Scale From Zero',
+    description: 'Scale zero-replica deployment up to 2',
+    instructions: '',
+    enabled: true,
+    mode: 'approval_required',
+    match: { connectorTypes: ['kubernetes'], entityKinds: ['workload'], triggerStatus: ['down'] },
+    steps: [
+      { id: 's1', action: 'k8s_inspect_workload', title: 'Inspect workload', continueOnError: true },
+      { id: 's2', action: 'k8s_scale_replicas', title: 'Scale workload', continueOnError: true, params: { replicas: 2 } },
+      { id: 's3', action: 'k8s_verify_health', title: 'Verify health', continueOnError: true },
+    ],
+  });
+
+  currentInspection = makeWorkloadInspection({
+    name: 'zero-app',
+    uid: 'dep-uid-zero',
+    desiredReplicas: 0,
+    replicas: 0,
+    updatedReplicas: 0,
+    readyReplicas: 0,
+    availableReplicas: 0,
+    unavailableReplicas: 0,
+    failingReasons: [],
+    pods: [],
+    summary: 'Deployment prod/zero-app: 0/0 pods ready',
+  });
+  k8sOps = makeFakeK8sOps(() => currentInspection, k8sCalls);
+
+  const entity = platform.topology().entities.find((e) => e.name === 'zero-app')!;
+  const paused = await platform.triggerTroubleshooting({
+    entityId: entity.id,
+    playbookId: scalePb.id,
+    mode: 'approval_required',
+  });
+  assert.equal(paused.status, 'awaiting_approval');
+  assert.equal(paused.plannedRemediations[0]!.action, 'k8s_scale_replicas');
+  assert.equal(paused.plannedRemediations[0]!.executionPlan?.expectedReplicas, 0);
+
+  const approved = await platform.approveRemediation(paused.id, { decision: 'approve' });
+  assert.equal(approved.status, 'resolved');
+  assert.equal(approved.restored, true);
+  assert.equal(approved.plannedRemediations[0]!.status, 'executed');
+  assert.ok(k8sCalls.includes('scaleWorkload:prod/zero-app:2'));
 });

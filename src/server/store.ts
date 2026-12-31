@@ -62,7 +62,7 @@ const MAX_AUDIT_LOG_ROWS = 10_000;
 const MAX_AUDIT_DENIAL_ROWS = 2_000;
 const DEFAULT_DENIAL_COALESCE_WINDOW_MS = 60_000;
 const MAX_REMEDIATION_LEDGER_ROWS = 5_000;
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 export interface StoreOptions {
   auditStdout?: (line: string) => void;
@@ -155,6 +155,7 @@ export class Store {
         id TEXT PRIMARY KEY,
         entity_id TEXT NOT NULL,
         canonical_target_key TEXT,
+        reconciled_budget_key TEXT,
         status TEXT NOT NULL,
         opened_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
@@ -241,6 +242,9 @@ export class Store {
     if (!colNames.has('canonical_target_key')) {
       this.db.exec('ALTER TABLE incidents ADD COLUMN canonical_target_key TEXT;');
     }
+    if (!colNames.has('reconciled_budget_key')) {
+      this.db.exec('ALTER TABLE incidents ADD COLUMN reconciled_budget_key TEXT;');
+    }
     if (!colNames.has('has_protected_remediation')) {
       this.db.exec('ALTER TABLE incidents ADD COLUMN has_protected_remediation INTEGER NOT NULL DEFAULT 0;');
       const existing = this.db.prepare('SELECT id, incident FROM incidents').all() as Row[];
@@ -264,6 +268,7 @@ export class Store {
     }
     this.db.exec(
       `CREATE INDEX IF NOT EXISTS idx_incidents_target_status ON incidents (canonical_target_key, status);
+       CREATE INDEX IF NOT EXISTS idx_incidents_reconciled_budget_status ON incidents (reconciled_budget_key, status);
        CREATE INDEX IF NOT EXISTS idx_incidents_prune ON incidents (status, has_protected_remediation, updated_at DESC);
        CREATE INDEX IF NOT EXISTS idx_remediation_ledger_op ON remediation_ledger (operation_id);
        CREATE INDEX IF NOT EXISTS idx_audit_log_outcome_ts ON audit_log (outcome, timestamp DESC, seq DESC);
@@ -423,14 +428,22 @@ export class Store {
     return undefined;
   }
 
-  getActiveIncidentByTargetKey(canonicalTargetKey: string): Incident | undefined {
-    const rows = this.db
-      .prepare(
-        "SELECT incident FROM incidents WHERE canonical_target_key = ? AND status NOT IN ('resolved', 'failed') ORDER BY updated_at DESC, rowid DESC",
-      )
-      .all(canonicalTargetKey) as Row[];
+  getActiveIncidentByTargetKey(targetKey: string, aliasKey?: string): Incident | undefined {
+    const rows = (
+      aliasKey
+        ? this.db
+            .prepare(
+              "SELECT incident FROM incidents WHERE (canonical_target_key = ? OR reconciled_budget_key = ? OR canonical_target_key = ? OR reconciled_budget_key = ?) AND status NOT IN ('resolved', 'failed') ORDER BY updated_at DESC, rowid DESC",
+            )
+            .all(targetKey, targetKey, aliasKey, aliasKey)
+        : this.db
+            .prepare(
+              "SELECT incident FROM incidents WHERE (canonical_target_key = ? OR reconciled_budget_key = ?) AND status NOT IN ('resolved', 'failed') ORDER BY updated_at DESC, rowid DESC",
+            )
+            .all(targetKey, targetKey)
+    ) as Row[];
     for (const row of rows) {
-      const parsed = parseJsonRow(incidentSchema, row.incident, `incidents:target:${canonicalTargetKey}`);
+      const parsed = parseJsonRow(incidentSchema, row.incident, `incidents:target:${targetKey}`);
       if (parsed) return parsed;
     }
     return undefined;
@@ -452,12 +465,13 @@ export class Store {
     try {
       this.db
         .prepare(
-          'INSERT INTO incidents (id, entity_id, canonical_target_key, status, opened_at, updated_at, version, has_protected_remediation, incident) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          'INSERT INTO incidents (id, entity_id, canonical_target_key, reconciled_budget_key, status, opened_at, updated_at, version, has_protected_remediation, incident) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         )
         .run(
           parsed.id,
           parsed.entityId,
           parsed.canonicalTargetKey ?? null,
+          parsed.reconciledBudgetKey ?? null,
           parsed.status,
           parsed.openedAt,
           parsed.updatedAt,
@@ -482,11 +496,12 @@ export class Store {
       const updated: Incident = { ...parsed, version: nextVersion };
       const result = this.db
         .prepare(
-          'UPDATE incidents SET entity_id = ?, canonical_target_key = ?, status = ?, opened_at = ?, updated_at = ?, version = ?, has_protected_remediation = ?, incident = ? WHERE id = ? AND version = ?',
+          'UPDATE incidents SET entity_id = ?, canonical_target_key = ?, reconciled_budget_key = ?, status = ?, opened_at = ?, updated_at = ?, version = ?, has_protected_remediation = ?, incident = ? WHERE id = ? AND version = ?',
         )
         .run(
           updated.entityId,
           updated.canonicalTargetKey ?? null,
+          updated.reconciledBudgetKey ?? null,
           updated.status,
           updated.openedAt,
           updated.updatedAt,
@@ -507,12 +522,13 @@ export class Store {
 
     this.db
       .prepare(
-        'INSERT INTO incidents (id, entity_id, canonical_target_key, status, opened_at, updated_at, version, has_protected_remediation, incident) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET entity_id = excluded.entity_id, canonical_target_key = excluded.canonical_target_key, status = excluded.status, opened_at = excluded.opened_at, updated_at = excluded.updated_at, version = excluded.version, has_protected_remediation = excluded.has_protected_remediation, incident = excluded.incident',
+        'INSERT INTO incidents (id, entity_id, canonical_target_key, reconciled_budget_key, status, opened_at, updated_at, version, has_protected_remediation, incident) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET entity_id = excluded.entity_id, canonical_target_key = excluded.canonical_target_key, reconciled_budget_key = excluded.reconciled_budget_key, status = excluded.status, opened_at = excluded.opened_at, updated_at = excluded.updated_at, version = excluded.version, has_protected_remediation = excluded.has_protected_remediation, incident = excluded.incident',
       )
       .run(
         parsed.id,
         parsed.entityId,
         parsed.canonicalTargetKey ?? null,
+        parsed.reconciledBudgetKey ?? null,
         parsed.status,
         parsed.openedAt,
         parsed.updatedAt,
@@ -643,10 +659,10 @@ export class Store {
       'INSERT INTO entity_changes (id, entity_id, timestamp, change) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET entity_id = excluded.entity_id, timestamp = excluded.timestamp, change = excluded.change',
     );
     const insertIncident = this.db.prepare(
-      'INSERT INTO incidents (id, entity_id, canonical_target_key, status, opened_at, updated_at, version, has_protected_remediation, incident) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO incidents (id, entity_id, canonical_target_key, reconciled_budget_key, status, opened_at, updated_at, version, has_protected_remediation, incident) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     );
     const updateIncident = this.db.prepare(
-      'UPDATE incidents SET entity_id = ?, canonical_target_key = ?, status = ?, opened_at = ?, updated_at = ?, version = ?, has_protected_remediation = ?, incident = ? WHERE id = ? AND version = ?',
+      'UPDATE incidents SET entity_id = ?, canonical_target_key = ?, reconciled_budget_key = ?, status = ?, opened_at = ?, updated_at = ?, version = ?, has_protected_remediation = ?, incident = ? WHERE id = ? AND version = ?',
     );
 
     const created: Incident[] = [];
@@ -674,6 +690,7 @@ export class Store {
             inc.id,
             inc.entityId,
             inc.canonicalTargetKey ?? null,
+            inc.reconciledBudgetKey ?? null,
             inc.status,
             inc.openedAt,
             inc.updatedAt,
@@ -696,6 +713,7 @@ export class Store {
         const result = updateIncident.run(
           nextInc.entityId,
           nextInc.canonicalTargetKey ?? null,
+          nextInc.reconciledBudgetKey ?? null,
           nextInc.status,
           nextInc.openedAt,
           nextInc.updatedAt,

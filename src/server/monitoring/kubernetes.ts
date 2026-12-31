@@ -1174,7 +1174,7 @@ function summarizeContainerStatus(
 
 const NON_FAILURE_CONTAINER_REASONS = new Set(['Completed', 'ContainerCreating', 'PodInitializing']);
 
-function inspectPod(pod: K8sPod, currentOwnerUid?: string): PodInspection {
+function inspectPod(pod: K8sPod, currentOwnerUid?: string, expectedRevisionHash?: string): PodInspection {
   const specContainers = pod.spec?.containers ?? [];
   const statuses = [...(pod.status?.initContainerStatuses ?? []), ...(pod.status?.containerStatuses ?? [])];
   const byName = new Map(statuses.map((s) => [s.name, s]));
@@ -1217,7 +1217,10 @@ function inspectPod(pod: K8sPod, currentOwnerUid?: string): PodInspection {
 
   const controllerRef = (pod.metadata.ownerReferences ?? []).find((o) => o.controller === true);
   const ownerUid = controllerRef?.uid;
-  const isCurrentRevision = currentOwnerUid ? ownerUid === currentOwnerUid : true;
+  const ownerMatches = currentOwnerUid ? ownerUid === currentOwnerUid : true;
+  const podRevisionHash = pod.metadata.labels?.['controller-revision-hash'];
+  const revisionMatches = expectedRevisionHash ? podRevisionHash === expectedRevisionHash : true;
+  const isCurrentRevision = ownerMatches && revisionMatches;
   const terminating = Boolean(pod.metadata.deletionTimestamp);
 
   return {
@@ -1343,6 +1346,35 @@ function matchesOwnedControllerRevision(cr: K8sControllerRevision, workload: K8s
   return (cr.metadata.ownerReferences ?? []).some(
     (owner) => owner.controller === true && owner.uid === uid,
   );
+}
+
+function extractExpectedRevisionHash(
+  workloadKind: WorkloadKind,
+  workload: K8sWorkloadResource,
+  ownedControllerRevisions: readonly K8sControllerRevision[],
+): string | undefined {
+  if (workloadKind === 'DaemonSet') {
+    const latestCr = ownedControllerRevisions[0];
+    const labelHash = latestCr?.metadata.labels?.['controller-revision-hash'];
+    if (labelHash) return labelHash;
+    const crName = latestCr?.metadata.name;
+    if (crName) {
+      const lastDash = crName.lastIndexOf('-');
+      if (lastDash >= 0 && lastDash < crName.length - 1) {
+        return crName.slice(lastDash + 1);
+      }
+    }
+    if (workload.status?.updateRevision) return workload.status.updateRevision;
+    return undefined;
+  }
+  if (workloadKind === 'StatefulSet') {
+    return (
+      workload.status?.updateRevision ??
+      ownedControllerRevisions[0]?.metadata.labels?.['controller-revision-hash'] ??
+      ownedControllerRevisions[0]?.metadata.name
+    );
+  }
+  return undefined;
 }
 
 function isNodeReady(node: K8sNode): boolean {
@@ -1587,7 +1619,8 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
       });
 
       const currentPodOwnerUid = workloadKind === 'Deployment' ? currentRs?.metadata.uid : workload.metadata.uid;
-      const pods = matchingPods.map((pod) => inspectPod(pod, currentPodOwnerUid));
+      const expectedRevisionHash = extractExpectedRevisionHash(workloadKind, workload, ownedControllerRevisions);
+      const pods = matchingPods.map((pod) => inspectPod(pod, currentPodOwnerUid, expectedRevisionHash));
       const activePods = pods.filter((p) => p.isCurrentRevision !== false && !p.terminating);
       const failureSourcePods = activePods.length > 0 ? activePods : pods.filter((p) => !p.terminating);
       const failingReasons = [...new Set(failureSourcePods.flatMap((p) => p.failingReasons))];
@@ -2537,6 +2570,12 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
           );
         }
 
+        if (!isNodeReady(node)) {
+          throw new KubernetesConflictError(
+            `Refusing to uncordon node "${nodeName}": node is not Ready (Ready condition is not True).`,
+          );
+        }
+
         if (node.spec?.unschedulable !== true) {
           return {
             nodeName,
@@ -2688,6 +2727,7 @@ export function createKubernetesClient(connection: KubernetesConnection): Kubern
               generationOk &&
               inspected.desiredReplicas > 0 &&
               inspected.updatedReplicas === inspected.desiredReplicas &&
+              inspected.readyReplicas === inspected.desiredReplicas &&
               inspected.availableReplicas === inspected.desiredReplicas &&
               inspected.unavailableReplicas === 0 &&
               readyCurrentPodCount >= inspected.desiredReplicas &&

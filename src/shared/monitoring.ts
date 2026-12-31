@@ -593,6 +593,8 @@ export const executionPlanSchema = z.object({
   expiresAt: z.string().min(1),
   playbookId: z.string().min(1),
   playbookUpdatedAt: z.string().optional(),
+  connectorConfigHash: z.string().optional(),
+  playbookFingerprint: z.string().optional(),
 });
 export type ExecutionPlan = z.infer<typeof executionPlanSchema>;
 
@@ -671,6 +673,7 @@ export const incidentSchema = z.object({
   version: z.number().int().nonnegative().default(1),
   entityId: z.string().min(1),
   canonicalTargetKey: z.string().optional(),
+  reconciledBudgetKey: z.string().min(1).optional(),
   correlatedEntityIds: z.array(z.string()).default([]),
   entityName: z.string(),
   entityKind: z.enum(KIND_NAMES),

@@ -776,6 +776,9 @@ export class MonitorEngine {
       if (!activeByTargetKey.has(targetKey)) {
         activeByTargetKey.set(targetKey, incident);
       }
+      if (incident.reconciledBudgetKey && !activeByTargetKey.has(incident.reconciledBudgetKey)) {
+        activeByTargetKey.set(incident.reconciledBudgetKey, incident);
+      }
     }
 
     if (config.autoResolveOnRecovery) {
@@ -819,6 +822,9 @@ export class MonitorEngine {
         updatedById.set(incident.id, incident);
         resolvedIds.add(incident.id);
         activeByTargetKey.delete(targetKey);
+        if (incident.reconciledBudgetKey) {
+          activeByTargetKey.delete(incident.reconciledBudgetKey);
+        }
       }
     }
 
@@ -1574,7 +1580,10 @@ export class MonitorEngine {
         if (plan.clusterUid && liveNode.clusterUid && liveNode.clusterUid !== plan.clusterUid) {
           return undefined;
         }
-        verifiedHealthy = liveNode.ready === true;
+        verifiedHealthy =
+          targetRem.action === 'k8s_uncordon_node'
+            ? liveNode.ready === true && liveNode.unschedulable === false
+            : liveNode.ready === true;
         summary = liveNode.summary;
       } else if (plan.namespace) {
         const expectedGeneration =
@@ -1645,11 +1654,13 @@ export class MonitorEngine {
     const connectors = this.host.connectors();
     const snapshots = this.store.snapshots();
     const playbooks = this.listPlaybooks();
-    const activeTargetKeys = new Set(
-      this.store
-        .listActiveIncidents()
-        .map((incident) => incident.canonicalTargetKey ?? `entity:${incident.entityId}`),
-    );
+    const activeTargetKeys = new Set<string>();
+    for (const incident of this.store.listActiveIncidents()) {
+      activeTargetKeys.add(incident.canonicalTargetKey ?? `entity:${incident.entityId}`);
+      if (incident.reconciledBudgetKey) {
+        activeTargetKeys.add(incident.reconciledBudgetKey);
+      }
+    }
     const streaks = this.store.getFailureStreakEntries();
     const entityStates = this.store.getEntityStates();
     const nowMs = this.nowFn().getTime();
