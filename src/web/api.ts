@@ -64,6 +64,83 @@ export interface ConnectorDraft {
   config: Record<string, string | boolean>;
 }
 
+export type ComplianceFramework = 'all' | 'nis2' | 'iso27001' | 'soc2';
+export type ComplianceFormat = 'json' | 'html';
+
+export interface ComplianceExportResult {
+  filename: string;
+  sizeBytes: number;
+}
+
+export type DriftRuleType =
+  | 'new_internet_exposure'
+  | 'new_spof'
+  | 'new_excessive_access'
+  | 'entity_status_regression';
+
+export type DriftChannelType = 'slack' | 'teams' | 'webhook';
+export type DriftDeliveryStatus = 'succeeded' | 'failed' | 'blocked';
+
+export interface DriftChannelSummary {
+  id: string;
+  name: string;
+  type: DriftChannelType;
+  enabled: boolean;
+  rules: DriftRuleType[];
+  cooldownMinutes: number;
+  webhookPreview: string;
+  signingSecretConfigured: boolean;
+  createdAt: string;
+  updatedAt: string;
+  lastDeliveryAt?: string;
+  lastDeliveryStatus?: DriftDeliveryStatus;
+}
+
+export interface DriftChannelDraft {
+  name: string;
+  type: DriftChannelType;
+  webhookUrl: string;
+  signingSecret?: string;
+  enabled: boolean;
+  rules: DriftRuleType[];
+  cooldownMinutes: number;
+}
+
+export type DriftChannelPatch = Partial<DriftChannelDraft>;
+
+export interface DriftDelivery {
+  id: string;
+  channelId: string;
+  channelName: string;
+  channelType: DriftChannelType;
+  timestamp: string;
+  test: boolean;
+  status: DriftDeliveryStatus;
+  httpStatus?: number;
+  eventCount: number;
+  rules: DriftRuleType[];
+  summary: string;
+  error?: string;
+}
+
+function parseContentDispositionFilename(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const utf8Match = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header);
+  if (utf8Match?.[1]) {
+    try {
+      const decoded = decodeURIComponent(utf8Match[1].trim().replace(/^"|"$/g, ''));
+      if (decoded) return decoded;
+    } catch {
+      // fall through to standard filename parameter
+    }
+  }
+  const quotedMatch = /filename\s*=\s*"([^"]+)"/i.exec(header);
+  if (quotedMatch?.[1]?.trim()) return quotedMatch[1].trim();
+  const plainMatch = /filename\s*=\s*([^;\s]+)/i.exec(header);
+  if (plainMatch?.[1]?.trim()) return plainMatch[1].trim();
+  return fallback;
+}
+
 export interface MonitoringActor {
   actor: string;
   role: MonitoringRole;
@@ -143,6 +220,58 @@ export const api = {
       return call<AuditEvent[]>(`/monitoring/audit${query}`);
     },
     getActor: () => call<MonitoringActor>('/monitoring/actor'),
+  },
+  ee: {
+    downloadComplianceExport: async (
+      framework: ComplianceFramework,
+      format: ComplianceFormat,
+    ): Promise<ComplianceExportResult> => {
+      let response: Response;
+      try {
+        response = await fetch(
+          `/api/ee/compliance-export?format=${encodeURIComponent(format)}&framework=${encodeURIComponent(framework)}`,
+        );
+      } catch {
+        throw new Error('The Platform Visualizer server does not answer. Check that it is still running.');
+      }
+      if (!response.ok) {
+        let message = `The server answered ${response.status}`;
+        try {
+          const text = await response.text();
+          if (text) {
+            const parsed = JSON.parse(text) as { error?: string };
+            if (parsed.error) message = parsed.error;
+          }
+        } catch {
+          // keep status fallback message
+        }
+        throw new ApiError(message, response.status);
+      }
+      const blob = await response.blob();
+      const fallbackName = `platform-visualizer-compliance-${framework}.${format}`;
+      const filename = parseContentDispositionFilename(response.headers.get('content-disposition'), fallbackName);
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = filename;
+      anchor.style.display = 'none';
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      return { filename, sizeBytes: blob.size };
+    },
+    listDriftChannels: () => call<{ channels: DriftChannelSummary[] }>('/ee/drift-alerts/channels'),
+    createDriftChannel: (draft: DriftChannelDraft) =>
+      call<DriftChannelSummary>('/ee/drift-alerts/channels', 'POST', draft),
+    updateDriftChannel: (id: string, changes: DriftChannelPatch) =>
+      call<DriftChannelSummary>(`/ee/drift-alerts/channels/${encodeURIComponent(id)}`, 'PATCH', changes),
+    deleteDriftChannel: (id: string) =>
+      call<{ deleted: true; id: string }>(`/ee/drift-alerts/channels/${encodeURIComponent(id)}`, 'DELETE'),
+    testDriftChannel: (id: string) =>
+      call<{ delivery: DriftDelivery }>(`/ee/drift-alerts/channels/${encodeURIComponent(id)}/test`, 'POST'),
+    listDriftDeliveries: (limit = 50) =>
+      call<{ deliveries: DriftDelivery[] }>(`/ee/drift-alerts/deliveries?limit=${encodeURIComponent(String(limit))}`),
   },
 };
 

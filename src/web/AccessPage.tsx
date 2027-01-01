@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { Search as SearchIcon, X } from 'lucide-react';
+import { FileDown, Search as SearchIcon, X } from 'lucide-react';
 import { IDENTITY_KINDS, SEVERITIES, worst, type Access, type Finding, type Grant, type Holding, type Identity, type Level } from '../shared/access.ts';
 import type { ConnectorInfo, Entity } from '../shared/model.ts';
 import { count, find, rank, splitHolders, type AccessIndex, type Entry } from './access-index.ts';
@@ -49,7 +49,13 @@ export function AccessPage({ access, index, entities, connectors, view, id }: Pr
   return (
     <main className="workspace">
       <div className="audit" ref={pane}>
-        <h1>Access</h1>
+        <div className="audit-head">
+          <h1>Access</h1>
+          <a className="audit-export-link" href="#monitor/settings">
+            <FileDown size={14} aria-hidden />
+            <span>Compliance export</span>
+          </a>
+        </div>
         <Coverage connectors={connectors} covered={covered} />
         <nav className="switch" aria-label="Show">
           {(['identity', 'resource'] as const).map((v) => <a key={v} href={accessHash(v)} aria-current={v === view ? 'page' : undefined}>{VIEWS[v].title}</a>)}

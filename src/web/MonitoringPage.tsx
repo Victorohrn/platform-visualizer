@@ -24,12 +24,9 @@ import {
   type Playbook,
   type ScanResponse,
 } from '../shared/monitoring.ts';
-import {
-  api,
-  loadMonitoringSupportingData,
-  monitoringActorHasRole,
-  type MonitoringActor,
-} from './api.ts';
+import { api, loadMonitoringSupportingData, monitoringActorHasRole, type MonitoringActor } from './api.ts';
+import { ComplianceExportCard } from './ComplianceExportCard.tsx';
+import { DriftAlertsSection } from './DriftAlertsSection.tsx';
 import { KIND_ICONS } from './icons.tsx';
 import { IncidentCard } from './IncidentCard.tsx';
 import { AuditLogCard, LicenseStatusCard, MonitoringSettingsCard, TopologyChangesCard } from './MonitoringSettings.tsx';
@@ -767,6 +764,14 @@ export function MonitoringPage({
           className="monitor-panel"
         >
           {license && <LicenseStatusCard license={license} />}
+          <ComplianceExportCard license={license} canExport={canReadAudit} demoMode={demoMode} />
+          <DriftAlertsSection
+            license={license}
+            canEdit={isAdmin}
+            actorRole={actorRole}
+            demoMode={demoMode}
+            onAuditChanged={() => void refreshAudit()}
+          />
           <MonitoringSettingsCard
             config={config}
             connectorsCount={connectors.length}
