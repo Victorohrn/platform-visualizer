@@ -1,0 +1,94 @@
+{
+	admin off
+	email {$ACME_EMAIL}
+	order rate_limit before basic_auth
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 30s
+			idle 2m
+		}
+	}
+}
+
+(edge) {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+		-Via
+	}
+	log {
+		format filter {
+			request>headers delete
+			request>remote_ip ip_mask 24 48
+			request>client_ip ip_mask 24 48
+		}
+	}
+}
+
+{$DOMAIN} {
+	import edge
+	rate_limit {
+		zone site {
+			key {remote_host}
+			ipv6_prefix 64
+			window 1m
+			events 600
+		}
+	}
+	reverse_proxy site:8080
+}
+
+demo.{$DOMAIN} {
+	import edge
+	request_body {
+		max_size 64KB
+	}
+	rate_limit {
+		zone demo {
+			key {remote_host}
+			ipv6_prefix 64
+			window 1m
+			events 300
+		}
+	}
+	reverse_proxy demo:4680 {
+		# The demo counts event streams by this header, so a visitor must not choose it.
+		header_up X-Real-IP {remote_host}
+		flush_interval -1
+	}
+}
+
+api.{$DOMAIN} {
+	import edge
+	request_body {
+		max_size 256KB
+	}
+	# High enough for a provider that sends all renewals of a day at once.
+	rate_limit {
+		zone api {
+			key {remote_host}
+			ipv6_prefix 64
+			window 1m
+			events 1200
+		}
+	}
+	@webhook {
+		method POST
+		path /webhooks/polar /webhooks/paddle
+	}
+	@health {
+		method GET
+		path /healthz
+	}
+	handle @webhook {
+		reverse_proxy fulfillment:8080
+	}
+	handle @health {
+		reverse_proxy fulfillment:8080
+	}
+	handle {
+		respond 404
+	}
+}

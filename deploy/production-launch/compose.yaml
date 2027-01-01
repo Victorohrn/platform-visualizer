@@ -1,0 +1,120 @@
+# Marketing site, public demo, and license fulfillment behind one TLS edge.
+# Runbook: docs/launch-phase1.md. Copy .env.example to .env first.
+name: platform-visualizer-launch
+
+x-hardened: &hardened
+  restart: unless-stopped
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 256
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "5"
+
+services:
+  edge:
+    <<: *hardened
+    build: ./caddy
+    image: platform-visualizer-edge:launch
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+      - "${HTTPS_PORT:-443}:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in .env}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL in .env}
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    networks: [public, site, demo, api]
+    mem_limit: 256m
+
+  site:
+    <<: *hardened
+    build:
+      context: ../..
+      dockerfile: site/Dockerfile
+      args:
+        VITE_SITE_URL: https://${DOMAIN}
+        VITE_DEMO_URL: https://demo.${DOMAIN}
+        VITE_CHECKOUT_TEAM_MONTHLY_URL: ${CHECKOUT_TEAM_MONTHLY_URL:-}
+        VITE_CHECKOUT_TEAM_ANNUAL_URL: ${CHECKOUT_TEAM_ANNUAL_URL:-}
+        VITE_ENTERPRISE_CONTACT_URL: ${ENTERPRISE_CONTACT_URL:-}
+        VITE_SUPPORT_URL: ${SUPPORT_URL:-}
+    image: platform-visualizer-site:launch
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
+      - /data:size=16m,noexec,nosuid,nodev,uid=1000,gid=1000
+      - /config:size=16m,noexec,nosuid,nodev,uid=1000,gid=1000
+    networks: [site]
+    mem_limit: 128m
+
+  demo:
+    <<: *hardened
+    build:
+      context: ../..
+      args:
+        INSTALL_SSH_CLIENT: "false"
+    image: platform-visualizer:launch-demo
+    environment:
+      PV_DEMO_MODE: "true"
+      TRUSTED_PROXY_HOPS: "1"
+      PV_LICENSE_KEY: ${DEMO_LICENSE_KEY:-}
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+    networks: [demo]
+    mem_limit: 512m
+    cpus: 1.0
+
+  fulfillment:
+    <<: *hardened
+    build:
+      context: ../..
+      dockerfile: services/license-fulfillment/Dockerfile
+    image: platform-visualizer-fulfillment:launch
+    environment:
+      TRUST_PROXY: "true"
+      PV_LICENSE_PRIVATE_KEY_FILE: /run/secrets/license_private_key
+      FULFILLMENT_PLAN_MAP_JSON: ${FULFILLMENT_PLAN_MAP_JSON:?Set FULFILLMENT_PLAN_MAP_JSON in .env}
+      POLAR_WEBHOOK_SECRET: ${POLAR_WEBHOOK_SECRET:-}
+      PADDLE_WEBHOOK_SECRET: ${PADDLE_WEBHOOK_SECRET:-}
+      PADDLE_API_KEY: ${PADDLE_API_KEY:-}
+      PADDLE_API_URL: ${PADDLE_API_URL:-https://api.paddle.com}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:?Set EMAIL_PROVIDER to resend, smtp, or file in .env}
+      EMAIL_FROM: ${EMAIL_FROM:?Set EMAIL_FROM in .env}
+      EMAIL_REPLY_TO: ${EMAIL_REPLY_TO:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      SMTP_URL: ${SMTP_URL:-}
+      SUPPORT_URL: ${SUPPORT_URL:?Set SUPPORT_URL in .env}
+      DOCS_URL: https://${DOMAIN}/docs/license/
+    secrets:
+      - license_private_key
+    volumes:
+      - fulfillment-data:/data
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
+    networks: [api]
+    mem_limit: 256m
+
+secrets:
+  license_private_key:
+    file: ${LICENSE_PRIVATE_KEY_FILE:-./secrets/license-private.pem}
+
+networks:
+  public:
+  # Only the fulfillment service needs outbound access (email provider and Paddle API).
+  api:
+  site:
+    internal: true
+  demo:
+    internal: true
+
+volumes:
+  caddy-data:
+  caddy-config:
+  fulfillment-data:

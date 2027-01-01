@@ -13,7 +13,7 @@ pnpm build
 PLATFORM_PASSWORD="$(openssl rand -base64 24)" docker compose up -d --build --wait
 ```
 
-Run `pnpm typecheck`, `pnpm test`, and `pnpm build` before you commit. After a change to the interface, open the page in both themes and look at it.
+Run `pnpm typecheck`, `pnpm test`, and `pnpm build` before you commit. `services/license-fulfillment` has its own `pnpm install`, `pnpm typecheck`, and `pnpm test`. `site` has its own `pnpm install`, `pnpm typecheck`, `pnpm build`, and `pnpm check`. After a change to licensing, also run `node deploy/production-launch/prove-local.ts`. After a change to the interface, open the page in both themes and look at it.
 
 ## Layout
 
@@ -23,7 +23,10 @@ Run `pnpm typecheck`, `pnpm test`, and `pnpm build` before you commit. After a c
 | `src/server/resolve.ts` | Merges what the connectors report into one entity per real thing. |
 | `src/shared` | The model, the failure analysis, and the access ratings. No I/O. |
 | `src/web` | The interface. |
+| `site` | The marketing site: static pages with their own package and image. The map on the landing page runs `src/shared/analysis.ts`. |
+| `services/license-fulfillment` | Turns paid Polar and Paddle orders into license keys. Own package and image, signs with `src/server/license.ts`. |
 | `deploy`, `Dockerfile`, `compose.yaml` | Docker and Kubernetes. `docs/deployment.md` explains them. |
+| `deploy/production-launch` | The public stack: site, demo, and fulfillment. `docs/launch-phase1.md` is the runbook. |
 
 ## Conventions
 

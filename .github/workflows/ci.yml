@@ -56,6 +56,52 @@ jobs:
           printf '%s' "$mtls_yaml" | grep -q 'TLS_HEALTHCHECK_CERT_FILE'
           printf '%s' "$mtls_yaml" | grep -q 'proxy_ssl_verify on'
 
+  site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: site/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm build
+      - name: Check every page in a browser
+        run: pnpm check
+
+  fulfillment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            services/license-fulfillment/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --dir services/license-fulfillment install --frozen-lockfile
+      - name: Audit production dependencies
+        run: pnpm --dir services/license-fulfillment audit --prod --audit-level=high
+      - run: pnpm --dir services/license-fulfillment typecheck
+      - run: pnpm --dir services/license-fulfillment test
+      - name: Prove that a paid order yields a key the real server accepts
+        run: node deploy/production-launch/prove-local.ts
+
   container:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -143,3 +189,29 @@ jobs:
             http://127.0.0.1:14680/api/monitoring/audit/verify | grep -q '"valid":true'
       - if: failure()
         run: docker compose logs
+
+  launch-stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Start the production launch stack on localhost
+        run: bash deploy/production-launch/start-local.sh
+      - name: Smoke test, including one signed order
+        run: |
+          set -a; . deploy/production-launch/.local/env; set +a
+          node deploy/production-launch/smoke-test.ts --domain localhost --https-port 8443 \
+            --allow-drafts --polar-product local-monthly --email ci@example.com
+      - name: One order sends one email
+        run: |
+          sleep 5
+          test "$(docker compose -p pv-launch-local --env-file deploy/production-launch/.local/env \
+            -f deploy/production-launch/.local/repo/deploy/production-launch/compose.yaml \
+            exec -T fulfillment sh -c 'ls /data/outbox | wc -l')" = 1
+      - if: failure()
+        run: docker ps -a --filter name=pv-launch-local --format '{{.Names}}' | xargs -rn1 docker logs --tail 50
