@@ -81,6 +81,7 @@ export interface ComplianceSpofEntry {
   downCount: number;
   atRiskCount: number;
   blastRadius: number;
+  /** A capped, worst-first sample. The counts cover every affected entity. */
   affectedEntities: Array<{
     id: string;
     name: string;
@@ -250,9 +251,18 @@ export interface DriftDelivery {
   error?: string;
 }
 
+/**
+ * Lets an ee/ service keep its own tables in step with the store. All hooks are synchronous. The store
+ * calls rotateEncryptionKey, eraseIdentityData and pruneRetention inside its open transaction, so those
+ * may use SAVEPOINT but never BEGIN, and a throw rolls back the core change as well.
+ */
 export interface EeSecretHooks {
   rotateEncryptionKey(): number;
   reconcileSecretsForPolicy(): { reencrypted: number; encryptedPlaintext: number };
+  /** Returns the number of records changed. */
+  eraseIdentityData?(identifier: string): number;
+  /** Deletes records older than the cutoff and returns how many. */
+  pruneRetention?(cutoffIso: string): number;
 }
 
 export interface DriftServiceLike extends EeSecretHooks {

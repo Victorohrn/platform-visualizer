@@ -11,6 +11,7 @@ import {
   COMPLIANCE_FRAMEWORKS,
   isComplianceFormat,
   isComplianceFramework,
+  type DriftDelivery,
   type DriftServiceLike,
 } from '../shared/ee.ts';
 import {
@@ -270,6 +271,16 @@ function sanitizeIncidentForViewer(incident: Incident): Incident {
   };
 }
 
+/** A delivery summary can name the identity that gained access. Viewers cannot read /api/access either. */
+function sanitizeDeliveryForViewer(delivery: DriftDelivery): DriftDelivery {
+  return delivery.rules.includes('new_excessive_access')
+    ? {
+        ...delivery,
+        summary: 'Excessive IAM access drift alert (principal details require auditor, operator, or admin role)',
+      }
+    : delivery;
+}
+
 function rethrowDriftError(error: unknown): never {
   if (
     error instanceof InputError ||
@@ -301,10 +312,10 @@ function rethrowDriftError(error: unknown): never {
   if (statusCode === 404) throw new NotFoundError(safeMessage);
   if (statusCode === 409) throw new ConflictError(safeMessage);
 
-  if (name === 'DriftNotFoundError' || code === 'NOT_FOUND') {
+  if (name === 'DriftNotFoundError' || name === 'NotFoundError' || code === 'NOT_FOUND') {
     throw new NotFoundError(safeMessage);
   }
-  if (name === 'DriftForbiddenError' || code === 'FORBIDDEN' || code === 'DEMO_MODE_DISABLED') {
+  if (name === 'DriftForbiddenError' || name === 'ForbiddenError' || code === 'FORBIDDEN' || code === 'DEMO_MODE_DISABLED') {
     throw new ForbiddenError(safeMessage);
   }
   if (name === 'DriftConflictError' || code === 'CONFLICT') {
@@ -312,19 +323,11 @@ function rethrowDriftError(error: unknown): never {
   }
   if (
     name === 'DriftInputError' ||
-    name === 'EgressPolicyError' ||
+    name === 'InputError' ||
     name === 'ZodError' ||
     code === 'INPUT_ERROR' ||
     code === 'VALIDATION_ERROR' ||
     code === 'EGRESS_BLOCKED'
-  ) {
-    throw new InputError(safeMessage);
-  }
-  if (
-    error instanceof Error &&
-    /Destination host|Destination IP|Destination hostname|Plaintext HTTP|Outbound network egress|Unsupported outbound URL|not permitted.*PV_ALLOWED_|must match env:PV_|Expected env:PV_|PV_REQUIRE_MANAGED_SECRETS|PV_ENCRYPTION_KEY|PV_ENTERPRISE_MODE|reserved for Platform Visualizer|cannot accept raw|Invalid URL|loopback|link-local|metadata|must be a valid/i.test(
-      rawMessage,
-    )
   ) {
     throw new InputError(safeMessage);
   }
@@ -370,23 +373,17 @@ export function createApp(
       : undefined);
 
   if (activeDriftService) {
-    eeStorage.registerSecretHooks({
-      rotateEncryptionKey: () => activeDriftService.rotateEncryptionKey(),
-      reconcileSecretsForPolicy: () => activeDriftService.reconcileSecretsForPolicy(),
-    });
-    if (!isDemo) {
-      let driftEvalChain: Promise<void> = Promise.resolve();
-      platform.onTopologySynced((topology, access) => {
-        driftEvalChain = driftEvalChain
-          .then(async () => {
-            await activeDriftService.onTopologyUpdated(topology, access);
-          })
-          .catch((error) => {
-            console.error(`[ee/drift] Drift alert evaluation failed: ${redactText(messageOf(error))}`);
-          });
-        return driftEvalChain;
+    eeStorage.registerSecretHooks(activeDriftService);
+    let driftEvalChain: Promise<void> = Promise.resolve();
+    platform.onTopologySynced((topology, access) => {
+      if (isDemo || !licenseManager.hasFeature('drift_alerts')) return;
+      const evaluation = driftEvalChain.then(async () => {
+        await activeDriftService.onTopologyUpdated(topology, access);
       });
-    }
+      // The platform logs the failure. The next evaluation runs regardless.
+      driftEvalChain = evaluation.catch(() => undefined);
+      return evaluation;
+    });
   }
 
   const app = new Hono<{
@@ -820,6 +817,24 @@ export function createApp(
       auditIntegrity: platform.auditIntegrityStatus(),
       posture: isDemo ? { ...basePosture, demoMode: true, authMode: 'demo' } : basePosture,
     });
+    let body: string;
+    let headers: Record<string, string>;
+    switch (rawFormat) {
+      case 'html': {
+        const rendered = ee.renderComplianceReportHtml!(bundle);
+        body = rendered.html;
+        headers = { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': rendered.csp };
+        break;
+      }
+      case 'json':
+        body = JSON.stringify(bundle);
+        headers = { 'content-type': 'application/json' };
+        break;
+      default: {
+        const _exhaustive: never = rawFormat;
+        throw new InputError(`Unsupported compliance export format: ${String(_exhaustive)}`);
+      }
+    }
     if (actor.authMode !== 'demo') {
       platform.auditExternalAction(
         actor,
@@ -838,23 +853,7 @@ export function createApp(
     }
     const dateSlug = generatedAt.slice(0, 10);
     const filename = `platform-visualizer-compliance-${rawFramework}-${dateSlug}.${rawFormat}`;
-    switch (rawFormat) {
-      case 'html': {
-        const rendered = ee.renderComplianceReportHtml!(bundle);
-        c.header('content-security-policy', rendered.csp);
-        c.header('content-disposition', `attachment; filename="${filename}"`);
-        c.header('content-type', 'text/html; charset=utf-8');
-        return c.body(rendered.html, 200);
-      }
-      case 'json': {
-        c.header('content-disposition', `attachment; filename="${filename}"`);
-        return c.json(bundle);
-      }
-      default: {
-        const _exhaustive: never = rawFormat;
-        throw new InputError(`Unsupported compliance export format: ${String(_exhaustive)}`);
-      }
-    }
+    return c.body(body, 200, { ...headers, 'content-disposition': `attachment; filename="${filename}"` });
   });
 
   app.get('/api/ee/drift-alerts/channels', (c) => {
@@ -997,7 +996,8 @@ export function createApp(
     if (isDemo) {
       return c.json({ error: DEMO_READ_ONLY_ERROR, code: 'demo_mode_disabled', demoMode: true }, 403);
     }
-    requireRole(c, 'viewer', 'ee.drift_alerts.deliveries.read', 'drift_delivery', 'list');
+    const actor = requireRole(c, 'viewer', 'ee.drift_alerts.deliveries.read', 'drift_delivery', 'list');
+    const canReadPrincipals = actorHasRole(actor, 'auditor') || actorHasRole(actor, 'operator');
     const service = requireDriftService();
     const rawLimit = c.req.query('limit');
     let limit = 50;
@@ -1013,7 +1013,8 @@ export function createApp(
       limit = parsed;
     }
     try {
-      return c.json({ deliveries: service.listDeliveries(limit) });
+      const deliveries = service.listDeliveries(limit);
+      return c.json({ deliveries: canReadPrincipals ? deliveries : deliveries.map(sanitizeDeliveryForViewer) });
     } catch (error) {
       rethrowDriftError(error);
     }
@@ -1256,7 +1257,7 @@ export function createApp(
       'retention',
       'policy',
       'succeeded',
-      `Pruned expired records (audit=${result.auditDeleted}, advisor=${result.advisorReportsDeleted}, incidents=${result.incidentsDeleted}, changes=${result.changesDeleted})`,
+      `Pruned expired records (audit=${result.auditDeleted}, advisor=${result.advisorReportsDeleted}, incidents=${result.incidentsDeleted}, changes=${result.changesDeleted}, eeRecords=${result.eeRecordsDeleted})`,
       result as unknown as Record<string, unknown>,
     );
     return c.json(result);
@@ -1272,7 +1273,7 @@ export function createApp(
       'privacy',
       `sha256:${subjectHash}`,
       'succeeded',
-      `Erased stored identity references (snapshots=${result.snapshotsUpdated}, advisorReports=${result.advisorReportsUpdated}, incidents=${result.incidentsUpdated}, entityChanges=${result.entityChangesUpdated}, entityStates=${result.entityStatesUpdated}, connectorMetadata=${result.connectorMetadataUpdated}, skippedActiveIncidents=${result.skippedActiveIncidents})`,
+      `Erased stored identity references (snapshots=${result.snapshotsUpdated}, advisorReports=${result.advisorReportsUpdated}, incidents=${result.incidentsUpdated}, entityChanges=${result.entityChangesUpdated}, entityStates=${result.entityStatesUpdated}, connectorMetadata=${result.connectorMetadataUpdated}, eeRecords=${result.eeRecordsUpdated}, skippedActiveIncidents=${result.skippedActiveIncidents})`,
       result as unknown as Record<string, unknown>,
     );
     return c.json(result);

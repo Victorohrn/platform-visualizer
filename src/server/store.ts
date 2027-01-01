@@ -188,6 +188,7 @@ export interface RetentionPruneResult {
   advisorReportsDeleted: number;
   incidentsDeleted: number;
   changesDeleted: number;
+  eeRecordsDeleted: number;
 }
 
 export interface ErasureResult {
@@ -197,6 +198,7 @@ export interface ErasureResult {
   entityChangesUpdated: number;
   entityStatesUpdated: number;
   connectorMetadataUpdated: number;
+  eeRecordsUpdated: number;
   skippedActiveIncidents: number;
 }
 
@@ -688,6 +690,7 @@ export class Store {
     }
     let connectorsUpdated = 0;
     let advisorUpdated = false;
+    let eeSecretsUpdated = 0;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const rows = this.db.prepare('SELECT id, type, config FROM connectors ORDER BY position').all() as Row[];
@@ -740,14 +743,11 @@ export class Store {
           }
         }
       }
+      for (const hook of this.eeSecretHooks) eeSecretsUpdated += hook.rotateEncryptionKey();
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
-    }
-    let eeSecretsUpdated = 0;
-    for (const hook of this.eeSecretHooks) {
-      eeSecretsUpdated += hook.rotateEncryptionKey();
     }
     this.hardenDbFiles();
     return { connectorsUpdated, advisorUpdated, eeSecretsUpdated };
@@ -2391,6 +2391,7 @@ export class Store {
     let advisorReportsDeleted = 0;
     let incidentsDeleted = 0;
     let changesDeleted = 0;
+    let eeRecordsDeleted = 0;
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -2474,6 +2475,8 @@ export class Store {
         }
       }
 
+      for (const hook of this.eeSecretHooks) eeRecordsDeleted += hook.pruneRetention?.(changeCutoff) ?? 0;
+
       if (tamperDetectedDuringPrune || auditDeleted > 0 || denialsDeleted > 0) {
         this.finalizeCheckpointAfterWrite(checkpointIntactBeforeWrite);
       }
@@ -2482,7 +2485,7 @@ export class Store {
       this.db.exec('ROLLBACK');
       throw error;
     }
-    return { auditDeleted, advisorReportsDeleted, incidentsDeleted, changesDeleted };
+    return { auditDeleted, advisorReportsDeleted, incidentsDeleted, changesDeleted, eeRecordsDeleted };
   }
 
   eraseIdentityData(identifier: string): ErasureResult {
@@ -2547,6 +2550,7 @@ export class Store {
     let entityChangesUpdated = 0;
     let entityStatesUpdated = 0;
     let connectorMetadataUpdated = 0;
+    let eeRecordsUpdated = 0;
     let skippedActiveIncidents = 0;
 
     const globalEntityIdMap = new Map<string, string>();
@@ -3490,6 +3494,8 @@ export class Store {
         }
       }
 
+      for (const hook of this.eeSecretHooks) eeRecordsUpdated += hook.eraseIdentityData?.(trimmed) ?? 0;
+
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -3504,6 +3510,7 @@ export class Store {
       entityChangesUpdated,
       entityStatesUpdated,
       connectorMetadataUpdated,
+      eeRecordsUpdated,
       skippedActiveIncidents,
     };
   }

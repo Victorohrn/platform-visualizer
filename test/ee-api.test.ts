@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { createHmac, generateKeyPairSync, randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, describe, test } from 'node:test';
+import { after, describe, test, type TestContext } from 'node:test';
 import { createApp } from '../src/server/app.ts';
 import { parseAuthConfig } from '../src/server/auth.ts';
 import type { ConnectorDefinition, Snapshot } from '../src/server/connectors/contract.ts';
+import { HttpError, request } from '../src/server/io.ts';
 import {
   LicenseManager,
   loadEeModule,
@@ -20,6 +21,7 @@ import type {
   ComplianceExportBundle,
   DriftChannelSummary,
   DriftDelivery,
+  DriftServiceLike,
 } from '../src/shared/ee.ts';
 import type { LicensePayload } from '../src/shared/license.ts';
 import type { AuditEvent } from '../src/shared/monitoring.ts';
@@ -1161,5 +1163,323 @@ describe('EE API integration: drift alerts', () => {
         }
       },
     );
+  });
+});
+
+function makeDriftService(overrides: Partial<DriftServiceLike> = {}): DriftServiceLike {
+  const unused = () => assert.fail('unexpected drift service call');
+  return {
+    listChannels: () => [],
+    createChannel: unused,
+    updateChannel: unused,
+    deleteChannel: unused,
+    testChannel: unused,
+    listDeliveries: () => [],
+    onTopologyUpdated: () => undefined,
+    rotateEncryptionKey: () => 0,
+    reconcileSecretsForPolicy: () => ({ reencrypted: 0, encryptedPlaintext: 0 }),
+    ...overrides,
+  };
+}
+
+describe('EE server core', () => {
+  const secretConnector: ConnectorDefinition = {
+    ...fakeConnector,
+    type: 'secretive',
+    fields: [{ key: 'token', label: 'Token', type: 'secret' }],
+  };
+
+  async function withApp(
+    t: TestContext,
+    options: { driftService?: DriftServiceLike; features?: LicensePayload['features']; ee?: Partial<LoadedEeModule> },
+    fn: (ctx: { app: ReturnType<typeof createApp>; platform: Platform; store: Store; connectorId: string }) => Promise<void>,
+  ) {
+    const loaded = await loadEeModule();
+    assert.ok(loaded);
+    const auth = makeProxyAuth();
+    const store = new Store(mkdtempSync(join(tempRoot, 'core-')));
+    t.after(() => store.close());
+    const platform = new Platform(store, new Map([[fakeConnector.type, fakeConnector]]), { auth });
+    const connectorId = store.create({
+      type: 'fake', name: 'prod', enabled: true, intervalMinutes: 15, config: { label: 'prod' },
+    });
+    const license = new LicenseManager({
+      env: {
+        PV_LICENSE_KEY: signLicensePayload(
+          makeLicensePayload(options.features ? { features: options.features } : {}),
+          privateKey,
+        ),
+      },
+      publicKey,
+      eeModule: { ...loaded, ...options.ee },
+      now: () => new Date('2026-06-15T12:00:00.000Z'),
+    });
+    const app = createApp(platform, { auth, license, driftService: options.driftService });
+    await withScopedEnv(
+      {
+        AUTH_PROXY_ROLE_HEADER: 'X-Auth-Request-Groups',
+        AUTH_PROXY_ROLE_MAP: 'pv-admins=admin,pv-auditors=auditor,pv-operators=operator,pv-viewers=viewer',
+      },
+      () => fn({ app, platform, store, connectorId }),
+    );
+  }
+
+  test('delivery history hides IAM principals from viewers only', async (t) => {
+    const delivery = (id: string, rules: DriftDelivery['rules'], summary: string): DriftDelivery => ({
+      id, channelId: 'c', channelName: 'Ops', channelType: 'webhook', timestamp: '2026-06-15T12:00:00.000Z',
+      test: false, status: 'succeeded', eventCount: 1, rules, summary,
+    });
+    const stored = [
+      delivery('d1', ['new_excessive_access'], 'Dana Principal gained admin on prod'),
+      delivery('d2', ['new_spof', 'new_excessive_access'], 'Dana Principal and one SPOF'),
+      delivery('d3', ['new_spof'], 'db-1 is a single point of failure'),
+    ];
+    await withApp(t, { driftService: makeDriftService({ listDeliveries: () => stored }) }, async ({ app }) => {
+      const read = async (group: string) => {
+        const res = await makeProxyRequest(app, '/api/ee/drift-alerts/deliveries', { user: 'u', group });
+        assert.equal(res.status, 200);
+        return ((await res.json()) as { deliveries: DriftDelivery[] }).deliveries;
+      };
+      for (const group of ['pv-admins', 'pv-auditors', 'pv-operators']) assert.deepEqual(await read(group), stored);
+
+      const seen = await read('pv-viewers');
+      assert.equal(JSON.stringify(seen).includes('Dana'), false);
+      const safe = 'Excessive IAM access drift alert (principal details require auditor, operator, or admin role)';
+      assert.deepEqual(seen, [{ ...stored[0]!, summary: safe }, { ...stored[1]!, summary: safe }, stored[2]]);
+    });
+  });
+
+  test('drift errors map to a status by type, never by message text', async (t) => {
+    let failure: unknown;
+    const driftService = makeDriftService({
+      listChannels: () => {
+        throw failure;
+      },
+    });
+    t.mock.method(console, 'error', () => undefined);
+    await withApp(t, { driftService }, async ({ app }) => {
+      for (const [error, status] of [
+        [Object.assign(new Error('bad'), { name: 'DriftInputError' }), 400],
+        [Object.assign(new Error('bad'), { name: 'InputError' }), 400],
+        [Object.assign(new Error('gone'), { name: 'DriftNotFoundError' }), 404],
+        [Object.assign(new Error('no'), { name: 'DriftForbiddenError' }), 403],
+        [Object.assign(new Error('bad'), { statusCode: 400 }), 400],
+        [new Error('could not read table metadata'), 500],
+        [new Error('loopback link-local PV_ENCRYPTION_KEY'), 500],
+      ] as const) {
+        failure = error;
+        const res = await makeProxyRequest(app, '/api/ee/drift-alerts/channels', { user: 'v', group: 'pv-viewers' });
+        assert.equal(res.status, status, error.message);
+      }
+    });
+  });
+
+  test('a topology sync reaches the drift service only with the drift_alerts feature', async (t) => {
+    for (const [features, expected] of [
+      [['compliance_export'], 0],
+      [['compliance_export', 'drift_alerts'], 1],
+    ] as const) {
+      let calls = 0;
+      const driftService = makeDriftService({ onTopologyUpdated: () => void calls++ });
+      await withApp(t, { driftService, features: [...features] }, async ({ platform, connectorId }) => {
+        platform.receive(connectorId, makeRichSnapshot());
+        await platform.waitForTopologySyncIdle();
+        assert.equal(calls, expected, features.join());
+      });
+    }
+  });
+
+  test('a failed evaluation is logged once and does not stop the next one', async (t) => {
+    const logged = t.mock.method(console, 'error', () => undefined);
+    let calls = 0;
+    const driftService = makeDriftService({
+      onTopologyUpdated: async () => {
+        if (++calls === 1) throw new Error('boom');
+      },
+    });
+    await withApp(t, { driftService }, async ({ platform, connectorId }) => {
+      platform.receive(connectorId, makeRichSnapshot());
+      platform.receive(connectorId, makeRichSnapshot());
+      await platform.waitForTopologySyncIdle();
+      assert.equal(calls, 2);
+      assert.equal(logged.mock.calls.filter((c) => String(c.arguments[0]).includes('boom')).length, 1);
+    });
+  });
+
+  test('an export that fails to build or render leaves no audit entry', async (t) => {
+    t.mock.method(console, 'error', () => undefined);
+    const fail = () => {
+      throw new Error('render failed');
+    };
+    for (const [ee, format] of [
+      [{ renderComplianceReportHtml: fail }, 'html'],
+      [{ buildComplianceExport: fail }, 'json'],
+    ] as const) {
+      await withApp(t, { ee }, async ({ app, platform }) => {
+        const exportEntries = () => platform.auditEvents(50).filter((e) => e.action === 'ee.compliance.export').length;
+        const path = `/api/ee/compliance-export?format=${format}`;
+        const res = await makeProxyRequest(app, path, { user: 'a', group: 'pv-auditors' });
+        assert.equal(res.status, 500);
+        assert.equal(res.headers.get('content-disposition'), null);
+        assert.equal(exportEntries(), 0);
+      });
+    }
+  });
+
+  test('a failing ee hook rolls back the whole key rotation', async () => {
+    const dir = mkdtempSync(join(tempRoot, 'atomic-rotate-'));
+    const types = new Map([[secretConnector.type, secretConnector]]);
+    const key1 = randomBytes(32).toString('hex');
+    const configOf = (store: Store) =>
+      (store.eeDatabase().prepare('SELECT config FROM connectors').get() as { config: string }).config;
+    let before = '';
+    await withScopedEnv({ PV_ENCRYPTION_KEY: key1, PV_ENCRYPTION_KEY_PREVIOUS: undefined }, () => {
+      const store = new Store(dir);
+      new Platform(store, types);
+      store.create({ type: 'secretive', name: 's', enabled: true, intervalMinutes: 15, config: { token: 'core-secret' } });
+      before = configOf(store);
+      assert.match(before, /enc:v1:/);
+      store.close();
+    });
+    await withScopedEnv({ PV_ENCRYPTION_KEY: randomBytes(32).toString('hex'), PV_ENCRYPTION_KEY_PREVIOUS: key1 }, () => {
+      const store = new Store(dir);
+      const platform = new Platform(store, types);
+      const db = store.eeDatabase();
+      db.exec("CREATE TABLE ee_probe (v TEXT); INSERT INTO ee_probe VALUES ('old')");
+      let broken = true;
+      store.registerEeSecretHooks(
+        makeDriftService({
+          rotateEncryptionKey: () => {
+            assert.equal(db.isTransaction, true);
+            db.exec("SAVEPOINT probe; UPDATE ee_probe SET v = 'new'; RELEASE SAVEPOINT probe");
+            if (broken) throw new Error('ee rotation failed');
+            return 1;
+          },
+        }),
+      );
+      const probe = () => (db.prepare('SELECT v FROM ee_probe').get() as { v: string }).v;
+      try {
+        assert.throws(() => platform.rotateEncryptionKey(), /ee rotation failed/);
+        assert.equal(db.isTransaction, false);
+        assert.equal(configOf(store), before);
+        assert.equal(probe(), 'old');
+
+        broken = false;
+        assert.deepEqual(platform.rotateEncryptionKey(), { connectorsUpdated: 1, advisorUpdated: false, eeSecretsUpdated: 1 });
+        assert.notEqual(configOf(store), before);
+        assert.equal(probe(), 'new');
+      } finally {
+        store.close();
+      }
+    });
+  });
+
+  test('erasure and retention reach the ee hooks and report their counts', async (t) => {
+    const calls: unknown[] = [];
+    const driftService = makeDriftService({
+      eraseIdentityData: (identifier) => (calls.push(identifier), 3),
+      pruneRetention: (cutoff) => (calls.push(cutoff), 4),
+    });
+    await withApp(t, { driftService }, async ({ app, platform, store }) => {
+      const erased = await makeProxyRequest(app, '/api/admin/erasure', {
+        method: 'POST', user: 'adm', group: 'pv-admins', body: { identifier: 'dana@corp.example' },
+      });
+      assert.equal(erased.status, 200);
+      assert.equal(((await erased.json()) as { eeRecordsUpdated: number }).eeRecordsUpdated, 3);
+
+      const pruned = platform.pruneRetention({ changeDays: 30, now: new Date('2026-06-30T00:00:00.000Z') });
+      assert.equal(pruned.eeRecordsDeleted, 4);
+      assert.deepEqual(calls, ['dana@corp.example', '2026-05-31T00:00:00.000Z']);
+
+      // Both hooks are optional.
+      const bare = new Store(mkdtempSync(join(tempRoot, 'bare-')));
+      bare.registerEeSecretHooks(makeDriftService());
+      assert.equal(bare.eraseIdentityData('dana@corp.example').eeRecordsUpdated, 0);
+      assert.equal(bare.pruneRetention().eeRecordsDeleted, 0);
+      bare.close();
+      assert.equal(store.eeDatabase().isTransaction, false);
+    });
+  });
+
+  test('stop() waits for a running evaluation', async (t) => {
+    let finished = false;
+    const driftService = makeDriftService({
+      onTopologyUpdated: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        finished = true;
+      },
+    });
+    await withApp(t, { driftService }, async ({ platform, connectorId }) => {
+      platform.receive(connectorId, makeRichSnapshot());
+      await platform.stop();
+      assert.equal(finished, true);
+    });
+  });
+
+  test('stop() gives up on a hung evaluation after 5 seconds and ignores its late failure', async (t) => {
+    const errors = t.mock.method(console, 'error', () => undefined);
+    const warnings = t.mock.method(console, 'warn', () => undefined);
+    let fail: (error: Error) => void = () => undefined;
+    const driftService = makeDriftService({
+      onTopologyUpdated: () => new Promise((_, reject) => (fail = reject)),
+    });
+    await withApp(t, { driftService }, async ({ platform, connectorId }) => {
+      platform.receive(connectorId, makeRichSnapshot());
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      let stopped = false;
+      const stopping = platform.stop().then(() => (stopped = true));
+      const settle = () => new Promise((resolve) => setImmediate(resolve));
+      await settle();
+      t.mock.timers.tick(4_999);
+      await settle();
+      assert.equal(stopped, false);
+      t.mock.timers.tick(1);
+      await stopping;
+      assert.equal(warnings.mock.callCount(), 1);
+      fail(new Error('database is not open'));
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(errors.mock.callCount(), 0);
+    });
+  });
+
+  test('request() leaves the upstream body out of errors with redactErrorBody', async (t) => {
+    const server = http.createServer((_, res) => res.writeHead(500).end(JSON.stringify({ message: 'upstream detail' })));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const url = `http://127.0.0.1:${address.port}/hook`;
+    await withScopedEnv({ PV_ENTERPRISE_MODE: undefined, PV_REDACT_UPSTREAM_ERRORS: undefined }, async () => {
+      const options = { allowLoopback: true, allowPlainHttp: true };
+      await assert.rejects(request(url, options), /answered 500: upstream detail/);
+      await assert.rejects(request(url, { ...options, redactErrorBody: true }), (error: unknown) => {
+        assert.ok(error instanceof HttpError);
+        assert.equal(error.status, 500);
+        assert.match(error.message, /answered 500$/);
+        return true;
+      });
+    });
+  });
+
+  test('an ee module that exists but cannot load is reported', async (t) => {
+    const warn = t.mock.method(console, 'warn', () => undefined);
+    const dir = mkdtempSync(join(tempRoot, 'bad-ee-'));
+    assert.equal(await loadEeModule(join(dir, 'missing.ts')), null);
+    assert.equal(warn.mock.callCount(), 0, 'a Community build has nothing to report');
+
+    writeFileSync(join(dir, 'throws.mjs'), "throw new Error('broken build');");
+    writeFileSync(join(dir, 'empty.mjs'), 'export const nothing = 1;');
+    for (const [file, reason] of [
+      ['throws.mjs', /broken build/],
+      ['empty.mjs', /no valid eeModule/],
+    ] as const) {
+      warn.mock.resetCalls();
+      assert.equal(await loadEeModule(join(dir, file)), null);
+      assert.equal(warn.mock.callCount(), 1);
+      const entry = JSON.parse(String(warn.mock.calls[0]!.arguments[0])) as { type: string; path: string; reason: string };
+      assert.equal(entry.type, 'ee_module_load_failed');
+      assert.equal(entry.path, join(dir, file));
+      assert.match(entry.reason, reason);
+    }
   });
 });

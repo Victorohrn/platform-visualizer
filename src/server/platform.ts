@@ -60,6 +60,7 @@ const SYNC_TIMEOUT_MS = 5 * 60_000;
 const SCHEDULER_TICK_MS = 15_000;
 const AUDIT_VERIFY_INTERVAL_MS = 15 * 60_000;
 const RETENTION_INTERVAL_MS = 6 * 60 * 60_000;
+const TOPOLOGY_SYNC_DRAIN_MS = 5_000;
 const SUGGESTIONS_CACHE_TTL_MS = 30_000;
 const DETECT_TIMEOUT_MS = 800;
 
@@ -213,6 +214,24 @@ export class Platform {
     for (const run of this.runs.values()) run.abort.abort();
     await Promise.all([...this.runs.values()].map((r) => r.done));
     await this.monitor.stop();
+    await this.drainTopologySyncs();
+  }
+
+  /** Listeners may be waiting on a slow webhook, so the wait has a limit. */
+  private async drainTopologySyncs(): Promise<void> {
+    if (this.pendingTopologySyncs.size === 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      this.waitForTopologySyncIdle(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, TOPOLOGY_SYNC_DRAIN_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (this.pendingTopologySyncs.size > 0) {
+      console.warn(`[platform] Stopped with ${this.pendingTopologySyncs.size} topology sync listener(s) still running`);
+      this.pendingTopologySyncs.clear();
+    }
   }
 
   private resolved(): Resolved {
@@ -718,6 +737,8 @@ export class Platform {
         if (result && typeof result.then === 'function') {
           const tracked = Promise.resolve(result)
             .catch((error) => {
+              // stop() gave up on this one. It now fails because the store is closed.
+              if (!this.pendingTopologySyncs.has(tracked)) return;
               console.error(`[platform] Topology sync listener failed: ${redactText(messageOf(error))}`);
             })
             .finally(() => {
