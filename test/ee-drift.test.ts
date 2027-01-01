@@ -1767,5 +1767,86 @@ describe('ee/drift re-review findings', () => {
     assert.equal(unset.status, 'failed');
     assert.match(unset.error!, /PV_GOOD.*not set/);
     assert.equal(requests, 1);
+
+    // Disabling and re-enabling validates existing env signing secret length.
+    service.updateChannel(channel.id, { enabled: false });
+    env.PV_GOOD = 'TOO_SHORT';
+    assert.throws(() => service.updateChannel(channel.id, { enabled: true }), DriftInputError);
+    env.PV_GOOD = good;
+    assert.equal(service.updateChannel(channel.id, { enabled: true }).enabled, true);
+  });
+
+  it('does not delete unrelated IAM cooldowns when erasing "admin", and clears delivered pending rows after 101 erasures', async () => {
+    let duringRequest = (): void => {};
+    let requests = 0;
+    const { db, service, sync } = makeService(async () => {
+      requests += 1;
+      duringRequest();
+      return ok;
+    });
+    const channel = service.createChannel({ ...channelInput, rules: ['new_excessive_access'] });
+    await sync(statusTopology('up'));
+    await sync(statusTopology('up'), aliceAccess);
+    assert.equal(requests, 1);
+
+    // Erasing the level word "admin" must not clear Alice's IAM cooldown.
+    const cooldownBefore = db.prepare('SELECT fingerprint FROM ee_drift_cooldowns').all();
+    assert.equal(cooldownBefore.length, 1);
+    service.eraseIdentityData('admin');
+    assert.equal(db.prepare('SELECT fingerprint FROM ee_drift_cooldowns').all().length, 1);
+
+    // Overflowing the in-flight erasure log (101 unrelated erasures) still deletes the delivered pending row.
+    const bobAccess: Access = {
+      identities: [{ id: 'bob@corp.example', kind: 'user', name: 'Bob', guest: true, memberOf: [], sources: ['aws'] }],
+      scopes: [{ id: 'scope-2', kind: 'account', name: 'Prod', wide: true, contains: [] }],
+      grants: [{ id: 'g-bob', identity: 'bob@corp.example', on: ['scope-2'], role: 'Owner', level: 'admin', secrets: true, source: 'aws' }],
+      sources: ['aws'],
+    };
+    duringRequest = () => {
+      duringRequest = () => {};
+      for (let i = 0; i < 101; i++) service.eraseIdentityData(`unrelated-${i}@corp.example`);
+    };
+    const [bobDelivery] = await sync(statusTopology('up'), bobAccess);
+    assert.equal(bobDelivery!.status, 'succeeded');
+    assert.equal(pendingCount(db, channel.id), 0);
+    // Next identical sync must not resend Bob's already-delivered event.
+    assert.deepEqual(await sync(statusTopology('up'), bobAccess), []);
+    assert.equal(requests, 2);
+  });
+
+  it('does not let an older in-flight delivery delete a newer same-fingerprint event queued after disable and re-enable', async () => {
+    let releaseFirst: (() => void) | undefined;
+    let firstInFlight: (() => void) | undefined;
+    const waitForFirst = new Promise<void>((resolve) => {
+      firstInFlight = resolve;
+    });
+    let callCount = 0;
+    const { service, sync } = makeService(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        firstInFlight?.();
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      return ok;
+    });
+    const channel = service.createChannel({ ...channelInput, rules: ['entity_status_regression'], cooldownMinutes: 60 });
+    await sync(statusTopology('up'));
+
+    // First down transition starts delivering.
+    const firstSync = sync(statusTopology('down'));
+    await waitForFirst;
+
+    // While first delivery is in flight: disable channel (clears old pending row), re-enable, recover to up, and regress to down again.
+    service.updateChannel(channel.id, { enabled: false });
+    service.updateChannel(channel.id, { enabled: true });
+    const recoverSync = sync(statusTopology('up'));
+    const secondDownSync = sync(statusTopology('down'));
+
+    // Let first delivery finish; it must NOT delete the newer pending event queued by secondDownSync.
+    releaseFirst?.();
+    await Promise.all([firstSync, recoverSync, secondDownSync]);
+    assert.equal(callCount, 2, 'newer same-fingerprint event must still be delivered');
   });
 });

@@ -244,10 +244,19 @@ const DETAIL_WORDING: Record<DriftRuleType, RegExp> = {
 /** Metadata that holds one of our own fixed values, never a name. */
 const FIXED_METADATA = new Set(['exposureReason', 'previousStatus', 'currentStatus', 'identityKind', 'level']);
 
-/** The part of a fingerprint that comes from the source, without the rule and the finding wording. */
+const ACCESS_LEVEL_SEGMENT = new RegExp(`:(?:${LEVELS.join('|')}):`);
+
+/** The part of a fingerprint that comes from the source, without the rule, level enum, and finding wording. */
 export function fingerprintSubject(fingerprint: string): string {
   const rule = DRIFT_RULE_TYPES.find((name) => fingerprint.startsWith(`${name}:`));
-  return (rule ? fingerprint.slice(rule.length + 1) : fingerprint).replace(new RegExp(`:(?:${FINDING_WORDING})$`), '');
+  let body = (rule ? fingerprint.slice(rule.length + 1) : fingerprint).replace(
+    new RegExp(`:(?:${FINDING_WORDING})$`),
+    '',
+  );
+  if (rule === 'new_excessive_access') {
+    body = body.replace(ACCESS_LEVEL_SEGMENT, ':');
+  }
+  return body;
 }
 
 /**

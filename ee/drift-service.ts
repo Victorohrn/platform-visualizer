@@ -384,7 +384,11 @@ export class DriftAlertService {
         const erasures = this.store.erasuresSince(startEpoch);
         this.store.completePendingEvents(
           id,
-          due.map((event) => event.fingerprint).filter((fingerprint) => !erasures.matchesFingerprint(fingerprint)),
+          due.map((event) => ({
+            fingerprint: event.fingerprint,
+            eventId: event.id,
+            recordCooldown: !erasures.matchesFingerprint(event.fingerprint),
+          })),
           sentAt.getTime(),
         );
       } else {

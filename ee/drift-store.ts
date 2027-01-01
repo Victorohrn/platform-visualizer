@@ -625,6 +625,9 @@ export class DriftStore {
       parsed.webhookUrl !== undefined
         ? this.protectSecretField(id, 'webhookUrl', parsed.webhookUrl)
         : String(existing.webhook_url);
+    if (nextEnabled === 1 && parsed.webhookUrl === undefined && isDriftEnvReference(nextWebhook)) {
+      this.protectSecretField(id, 'webhookUrl', nextWebhook);
+    }
     const nextPreview =
       parsed.webhookUrl !== undefined ? maskWebhookUrl(parsed.webhookUrl) : existing.webhook_preview!;
 
@@ -633,6 +636,10 @@ export class DriftStore {
       nextSecret = null;
     } else if (parsed.signingSecret === undefined) {
       nextSecret = existing.signing_secret !== null ? String(existing.signing_secret) : null;
+      if (nextEnabled === 1 && nextSecret !== null && isDriftEnvReference(nextSecret)) {
+        const targetHost = this.resolveTargetHostFromStoredWebhook(id, nextWebhook);
+        this.protectSecretField(id, 'signingSecret', nextSecret, targetHost);
+      }
     } else {
       const targetHost = this.resolveTargetHostFromStoredWebhook(id, nextWebhook);
       nextSecret = this.protectSecretField(id, 'signingSecret', parsed.signingSecret, targetHost);
@@ -816,8 +823,12 @@ export class DriftStore {
     for (const fingerprint of fingerprints) remove.run(channelId, fingerprint);
   }
 
-  /** Starts the cooldown of delivered events and removes them from the queue. */
-  completePendingEvents(channelId: string, fingerprints: readonly string[], sentAtMs: number): void {
+  /** Starts cooldowns (unless skipped after erasure) and removes only the exact delivered event instances. */
+  completePendingEvents(
+    channelId: string,
+    delivered: ReadonlyArray<{ fingerprint: string; eventId: string; recordCooldown: boolean }>,
+    sentAtMs: number,
+  ): void {
     this.ensureTables();
     this.atomically('ee_drift_complete', () => {
       const startCooldown = this.db.prepare(
@@ -825,8 +836,16 @@ export class DriftStore {
          VALUES (?, ?, ?)
          ON CONFLICT(channel_id, fingerprint) DO UPDATE SET last_sent_ms = excluded.last_sent_ms`,
       );
-      for (const fingerprint of fingerprints) startCooldown.run(channelId, fingerprint, sentAtMs);
-      this.deletePendingEvents(channelId, fingerprints);
+      const removeDelivered = this.db.prepare(
+        `DELETE FROM ee_drift_pending_events
+         WHERE channel_id = ? AND fingerprint = ? AND json_extract(event_json, '$.id') = ?`,
+      );
+      for (const item of delivered) {
+        if (item.recordCooldown) {
+          startCooldown.run(channelId, item.fingerprint, sentAtMs);
+        }
+        removeDelivered.run(channelId, item.fingerprint, item.eventId);
+      }
     });
   }
 
