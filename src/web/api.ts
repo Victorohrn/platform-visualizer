@@ -7,6 +7,15 @@ import type {
   AnalyzeRequest,
   PlatformDetection,
 } from '../shared/advisor.ts';
+import type {
+  ComplianceFormat,
+  ComplianceFramework,
+  DriftChannelSummary,
+  DriftChannelType,
+  DriftDelivery,
+  DriftDeliveryStatus,
+  DriftRuleType,
+} from '../shared/ee.ts';
 import type { LicenseStatus } from '../shared/license.ts';
 import type { ConnectorInfo, ConnectorSuggestion, ConnectorTypeInfo, Topology } from '../shared/model.ts';
 import {
@@ -64,36 +73,19 @@ export interface ConnectorDraft {
   config: Record<string, string | boolean>;
 }
 
-export type ComplianceFramework = 'all' | 'nis2' | 'iso27001' | 'soc2';
-export type ComplianceFormat = 'json' | 'html';
+export type {
+  ComplianceFormat,
+  ComplianceFramework,
+  DriftChannelSummary,
+  DriftChannelType,
+  DriftDelivery,
+  DriftDeliveryStatus,
+  DriftRuleType,
+};
 
 export interface ComplianceExportResult {
   filename: string;
   sizeBytes: number;
-}
-
-export type DriftRuleType =
-  | 'new_internet_exposure'
-  | 'new_spof'
-  | 'new_excessive_access'
-  | 'entity_status_regression';
-
-export type DriftChannelType = 'slack' | 'teams' | 'webhook';
-export type DriftDeliveryStatus = 'succeeded' | 'failed' | 'blocked';
-
-export interface DriftChannelSummary {
-  id: string;
-  name: string;
-  type: DriftChannelType;
-  enabled: boolean;
-  rules: DriftRuleType[];
-  cooldownMinutes: number;
-  webhookPreview: string;
-  signingSecretConfigured: boolean;
-  createdAt: string;
-  updatedAt: string;
-  lastDeliveryAt?: string;
-  lastDeliveryStatus?: DriftDeliveryStatus;
 }
 
 export interface DriftChannelDraft {
@@ -107,21 +99,6 @@ export interface DriftChannelDraft {
 }
 
 export type DriftChannelPatch = Partial<DriftChannelDraft>;
-
-export interface DriftDelivery {
-  id: string;
-  channelId: string;
-  channelName: string;
-  channelType: DriftChannelType;
-  timestamp: string;
-  test: boolean;
-  status: DriftDeliveryStatus;
-  httpStatus?: number;
-  eventCount: number;
-  rules: DriftRuleType[];
-  summary: string;
-  error?: string;
-}
 
 function parseContentDispositionFilename(header: string | null, fallback: string): string {
   if (!header) return fallback;

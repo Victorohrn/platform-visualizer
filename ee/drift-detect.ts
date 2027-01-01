@@ -3,8 +3,13 @@
 
 import { randomUUID } from 'node:crypto';
 import { auditAccess, worst, type Access, type Finding, type Holding } from '../src/shared/access.ts';
-import { indexLinks, simulateFailure } from '../src/shared/analysis.ts';
-import type { Kind, Topology } from '../src/shared/model.ts';
+import type { Topology } from '../src/shared/model.ts';
+import {
+  OUTSIDE_KINDS,
+  PERIMETER_KINDS,
+  detectInternetExposure,
+  detectSinglePointsOfFailure,
+} from './analysis.ts';
 import {
   DRIFT_RULE_TYPES,
   type DriftAccessFindingSnapshot,
@@ -15,14 +20,7 @@ import {
   type DriftSpofSnapshot,
 } from './drift-types.ts';
 
-export const PERIMETER_KINDS: ReadonlySet<Kind> = new Set([
-  'ingress',
-  'load_balancer',
-  'tunnel',
-  'dns_record',
-]);
-
-export const OUTSIDE_KINDS: ReadonlySet<Kind> = new Set(['internet', 'external']);
+export { OUTSIDE_KINDS, PERIMETER_KINDS };
 
 function recordHighFindings(
   holding: Holding,
@@ -52,33 +50,12 @@ function recordHighFindings(
 
 export function captureDriftSnapshot(topology: Topology, access: Access): DriftSnapshot {
   const entityById = new Map(topology.entities.map((entity) => [entity.id, entity]));
-  const graphIndex = indexLinks(topology.links);
-  const alreadyDown = new Set(
-    topology.entities.filter((entity) => entity.status === 'down').map((entity) => entity.id),
-  );
 
-  // 1. Internet-exposed entities (matching advisor.ts conventions)
-  const externallyLinked = new Set<string>();
-  for (const link of topology.links) {
-    const fromEntity = entityById.get(link.from);
-    const toEntity = entityById.get(link.to);
-    if (!fromEntity || !toEntity) continue;
-    if (OUTSIDE_KINDS.has(toEntity.kind) && !OUTSIDE_KINDS.has(fromEntity.kind)) {
-      externallyLinked.add(fromEntity.id);
-    }
-    if (OUTSIDE_KINDS.has(fromEntity.kind) && !OUTSIDE_KINDS.has(toEntity.kind)) {
-      externallyLinked.add(toEntity.id);
-    }
-  }
-
+  // 1. Internet-exposed entities (shared with compliance analysis)
   const exposed: Record<string, DriftExposedEntitySnapshot> = {};
-  for (const entity of topology.entities) {
-    if (OUTSIDE_KINDS.has(entity.kind)) continue;
-    const isPerimeter = PERIMETER_KINDS.has(entity.kind);
-    const isExternal = externallyLinked.has(entity.id);
-    if (!isPerimeter && !isExternal) continue;
-    const exposureReason: DriftExposedEntitySnapshot['exposureReason'] =
-      isPerimeter && isExternal ? 'both' : isPerimeter ? 'perimeter_kind' : 'external_link';
+  for (const [entityId, exposureReason] of detectInternetExposure(topology)) {
+    const entity = entityById.get(entityId);
+    if (!entity) continue;
     exposed[entity.id] = {
       id: entity.id,
       name: entity.name,
@@ -89,29 +66,16 @@ export function captureDriftSnapshot(topology: Topology, access: Access): DriftS
     };
   }
 
-  // 2. Single points of failure (matching advisor.ts conventions)
+  // 2. Single points of failure (shared with compliance analysis)
   const spofs: Record<string, DriftSpofSnapshot> = {};
-  for (const entity of topology.entities) {
-    if (OUTSIDE_KINDS.has(entity.kind)) continue;
-    if ((graphIndex.dependents.get(entity.id)?.length ?? 0) === 0) continue;
-    const impact = simulateFailure(graphIndex, entity.id, alreadyDown);
-    let downCount = 0;
-    let atRiskCount = 0;
-    for (const [affectedId, outcome] of impact) {
-      const affected = entityById.get(affectedId);
-      if (affected && OUTSIDE_KINDS.has(affected.kind)) continue;
-      if (outcome === 'down') downCount++;
-      else atRiskCount++;
-    }
-    if (downCount >= 1) {
-      spofs[entity.id] = {
-        id: entity.id,
-        name: entity.name,
-        kind: entity.kind,
-        downCount,
-        atRiskCount,
-      };
-    }
+  for (const spof of detectSinglePointsOfFailure(topology)) {
+    spofs[spof.id] = {
+      id: spof.id,
+      name: spof.name,
+      kind: spof.kind,
+      downCount: spof.downCount,
+      atRiskCount: spof.atRiskCount,
+    };
   }
 
   // 3. High-severity IAM access findings

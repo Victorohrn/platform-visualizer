@@ -322,7 +322,7 @@ function rethrowDriftError(error: unknown): never {
   }
   if (
     error instanceof Error &&
-    /Destination host|Unsupported outbound URL|not permitted by PV_ALLOWED_|PV_REQUIRE_MANAGED_SECRETS|PV_ENCRYPTION_KEY|PV_ENTERPRISE_MODE|reserved for Platform Visualizer|cannot accept raw|Invalid URL|loopback|link-local|metadata|must be a valid/i.test(
+    /Destination host|Destination IP|Destination hostname|Plaintext HTTP|Outbound network egress|Unsupported outbound URL|not permitted.*PV_ALLOWED_|must match env:PV_|Expected env:PV_|PV_REQUIRE_MANAGED_SECRETS|PV_ENCRYPTION_KEY|PV_ENTERPRISE_MODE|reserved for Platform Visualizer|cannot accept raw|Invalid URL|loopback|link-local|metadata|must be a valid/i.test(
       rawMessage,
     )
   ) {
@@ -375,8 +375,16 @@ export function createApp(
       reconcileSecretsForPolicy: () => activeDriftService.reconcileSecretsForPolicy(),
     });
     if (!isDemo) {
-      platform.onTopologySynced(async (topology, access) => {
-        await activeDriftService.onTopologyUpdated(topology, access);
+      let driftEvalChain: Promise<void> = Promise.resolve();
+      platform.onTopologySynced((topology, access) => {
+        driftEvalChain = driftEvalChain
+          .then(async () => {
+            await activeDriftService.onTopologyUpdated(topology, access);
+          })
+          .catch((error) => {
+            console.error(`[ee/drift] Drift alert evaluation failed: ${redactText(messageOf(error))}`);
+          });
+        return driftEvalChain;
       });
     }
   }
@@ -802,6 +810,7 @@ export function createApp(
       throw new ForbiddenError('Commercial HTML compliance report renderer is not available in this build.');
     }
     const generatedAt = new Date().toISOString();
+    const basePosture = platform.securityPosture();
     const bundle = ee.buildComplianceExport({
       generatedAt,
       framework: rawFramework,
@@ -809,7 +818,7 @@ export function createApp(
       topology: platform.topology(),
       access: platform.access(),
       auditIntegrity: platform.auditIntegrityStatus(),
-      posture: platform.securityPosture(),
+      posture: isDemo ? { ...basePosture, demoMode: true, authMode: 'demo' } : basePosture,
     });
     if (actor.authMode !== 'demo') {
       platform.auditExternalAction(

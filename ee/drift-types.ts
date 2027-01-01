@@ -155,6 +155,38 @@ export const driftEntityStatusSnapshotSchema = z.object({
 });
 export type DriftEntityStatusSnapshot = z.infer<typeof driftEntityStatusSnapshotSchema>;
 
+export class DriftInputError extends Error {
+  readonly statusCode = 400;
+  readonly code: string;
+
+  constructor(message: string, code = 'INPUT_ERROR') {
+    super(message);
+    this.name = 'DriftInputError';
+    this.code = code;
+  }
+}
+
+export class DriftNotFoundError extends Error {
+  readonly statusCode = 404;
+  readonly code = 'NOT_FOUND';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'DriftNotFoundError';
+  }
+}
+
+export class DriftForbiddenError extends Error {
+  readonly statusCode = 403;
+  readonly code: string;
+
+  constructor(message: string, code = 'FORBIDDEN') {
+    super(message);
+    this.name = 'DriftForbiddenError';
+    this.code = code;
+  }
+}
+
 export const driftSnapshotSchema = z.object({
   exposed: z.record(z.string(), driftExposedEntitySnapshotSchema),
   spofs: z.record(z.string(), driftSpofSnapshotSchema),

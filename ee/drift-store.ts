@@ -14,6 +14,8 @@ import {
 } from '../src/server/crypto.ts';
 import { assertSafeEgressUrl } from '../src/server/egress.ts';
 import {
+  DriftInputError,
+  DriftNotFoundError,
   driftChannelCreateSchema,
   driftChannelTypeSchema,
   driftChannelUpdateSchema,
@@ -77,7 +79,7 @@ function defaultAssertAllowedDriftEnvRef(
   env: NodeJS.ProcessEnv,
 ): void {
   if (RESERVED_INTERNAL_ENV_PREFIXES.some((prefix) => name === prefix || name.startsWith(prefix))) {
-    throw new Error(
+    throw new DriftInputError(
       `Environment variable ${name} is reserved for Platform Visualizer internals and cannot be referenced in ${context.scope} configuration.`,
     );
   }
@@ -116,7 +118,7 @@ function defaultAssertAllowedDriftEnvRef(
       }
     }
     if (!matched) {
-      throw new Error(
+      throw new DriftInputError(
         `Environment variable ${name} is not permitted for this ${context.scope} target by PV_ALLOWED_ENV_REFS.`,
       );
     }
@@ -124,7 +126,7 @@ function defaultAssertAllowedDriftEnvRef(
   }
 
   if (enterprise) {
-    throw new Error(
+    throw new DriftInputError(
       `In PV_ENTERPRISE_MODE=true, env: references require an explicit target binding in PV_ALLOWED_ENV_REFS (for example ${name}=drift_alert or ${name}=host:hooks.slack.com).`,
     );
   }
@@ -224,11 +226,11 @@ export class DriftStore {
   validateEnvRef(rawRef: string, fieldName: string, targetHost?: string): string {
     const trimmed = rawRef.trim();
     if (!trimmed.startsWith('env:')) {
-      throw new Error(`Expected env:PV_* reference for ${fieldName}.`);
+      throw new DriftInputError(`Expected env:PV_* reference for ${fieldName}.`);
     }
     const varName = trimmed.slice(4);
     if (!/^PV_[A-Z0-9_]+$/.test(varName)) {
-      throw new Error(
+      throw new DriftInputError(
         `Environment variable reference "${trimmed}" for drift channel field "${fieldName}" must match env:PV_[A-Z0-9_]+.`,
       );
     }
@@ -237,7 +239,16 @@ export class DriftStore {
       (fieldName === 'webhookUrl' && this.env[varName]
         ? tryExtractHostname(this.env[varName]!)
         : undefined);
-    this.assertEnvRef(varName, { scope: 'drift_alert', ...(effectiveHost ? { targetHost: effectiveHost } : {}) }, this.env);
+    try {
+      this.assertEnvRef(
+        varName,
+        { scope: 'drift_alert', ...(effectiveHost ? { targetHost: effectiveHost } : {}) },
+        this.env,
+      );
+    } catch (error) {
+      if (error instanceof DriftInputError) throw error;
+      throw new DriftInputError(error instanceof Error ? error.message : String(error));
+    }
     return varName;
   }
 
@@ -249,7 +260,7 @@ export class DriftStore {
   ): string {
     const value = field === 'webhookUrl' ? rawValue.trim() : rawValue;
     if (isEncryptedSecret(value) || isHashedPushToken(value)) {
-      throw new Error(
+      throw new DriftInputError(
         `Drift channel field "${field}" cannot accept raw storage envelopes (enc:v1: / scrypt:v1:). Supply a plaintext value or env:PV_* reference.`,
       );
     }
@@ -258,11 +269,15 @@ export class DriftStore {
       return value.trim();
     }
     if (field === 'webhookUrl') {
-      assertSafeEgressUrl(value, { env: this.env });
+      try {
+        assertSafeEgressUrl(value, { env: this.env });
+      } catch (error) {
+        throw new DriftInputError(error instanceof Error ? error.message : String(error), 'EGRESS_BLOCKED');
+      }
     }
     const policy = secretStoragePolicy(this.env);
     if (policy === 'managed_only') {
-      throw new Error(
+      throw new DriftInputError(
         `Inline secret for drift channel field "${field}" is rejected by PV_REQUIRE_MANAGED_SECRETS=true. Reference an env:PV_* variable instead.`,
       );
     }
@@ -271,7 +286,7 @@ export class DriftStore {
       return encryptSecret(value, this.encryptionKeys.primary, aad);
     }
     if (policy === 'encrypted_required') {
-      throw new Error(
+      throw new DriftInputError(
         `Cannot store plaintext secret for drift channel field "${field}" without PV_ENCRYPTION_KEY. Configure PV_ENCRYPTION_KEY or use an env:PV_* reference.`,
       );
     }
@@ -418,7 +433,7 @@ export class DriftStore {
       | Row
       | undefined;
     if (!existing) {
-      throw new Error(`Drift alert channel "${id}" not found.`);
+      throw new DriftNotFoundError(`Drift alert channel "${id}" not found.`);
     }
     const parsed = driftChannelUpdateSchema.parse(input);
 
@@ -653,10 +668,16 @@ export class DriftStore {
     return { channelsUpdated };
   }
 
-  reconcileSecretsForPolicy(): { channelsEncrypted: number } {
+  reconcileSecretsForPolicy(): {
+    channelsEncrypted: number;
+    reencrypted: number;
+    encryptedPlaintext: number;
+  } {
     this.ensureTables();
     const policy = secretStoragePolicy(this.env);
     let channelsEncrypted = 0;
+    let reencrypted = 0;
+    let encryptedPlaintext = 0;
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -671,9 +692,9 @@ export class DriftStore {
         id: string,
         field: 'webhookUrl' | 'signingSecret',
         value: string,
-      ): { value: string; changed: boolean } => {
+      ): { value: string; kind: 'none' | 'reencrypted' | 'plaintext' } => {
         if (!value || isDriftEnvReference(value)) {
-          return { value, changed: false };
+          return { value, kind: 'none' };
         }
         if (policy === 'managed_only') {
           throw new Error(
@@ -684,19 +705,19 @@ export class DriftStore {
         if (isEncryptedSecret(value)) {
           const { plaintext, needsReencrypt } = decryptSecret(value, this.encryptionKeys, aad);
           if (needsReencrypt && this.encryptionKeys) {
-            return { value: encryptSecret(plaintext, this.encryptionKeys.primary, aad), changed: true };
+            return { value: encryptSecret(plaintext, this.encryptionKeys.primary, aad), kind: 'reencrypted' };
           }
-          return { value, changed: false };
+          return { value, kind: 'none' };
         }
         if (this.encryptionKeys) {
-          return { value: encryptSecret(value, this.encryptionKeys.primary, aad), changed: true };
+          return { value: encryptSecret(value, this.encryptionKeys.primary, aad), kind: 'plaintext' };
         }
         if (policy === 'encrypted_required') {
           throw new Error(
             `Drift channel "${id}" field "${field}" contains a legacy plaintext secret without PV_ENCRYPTION_KEY configured.`,
           );
         }
-        return { value, changed: false };
+        return { value, kind: 'none' };
       };
 
       for (const row of rows) {
@@ -706,9 +727,15 @@ export class DriftStore {
         const secretRes =
           secretRaw !== null
             ? reconcileField(id, 'signingSecret', secretRaw)
-            : { value: null, changed: false };
+            : { value: null, kind: 'none' as const };
 
-        if (webhookRes.changed || secretRes.changed) {
+        if (webhookRes.kind === 'reencrypted') reencrypted += 1;
+        else if (webhookRes.kind === 'plaintext') encryptedPlaintext += 1;
+
+        if (secretRes.kind === 'reencrypted') reencrypted += 1;
+        else if (secretRes.kind === 'plaintext') encryptedPlaintext += 1;
+
+        if (webhookRes.kind !== 'none' || secretRes.kind !== 'none') {
           updateStmt.run(webhookRes.value, secretRes.value, id);
           channelsEncrypted += 1;
         }
@@ -718,6 +745,6 @@ export class DriftStore {
       this.db.exec('ROLLBACK');
       throw error;
     }
-    return { channelsEncrypted };
+    return { channelsEncrypted, reencrypted, encryptedPlaintext };
   }
 }

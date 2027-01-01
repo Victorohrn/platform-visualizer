@@ -124,6 +124,7 @@ export class Platform {
   private readonly authMode: AuthConfig['mode'];
   private readonly runs = new Map<string, Run>();
   private readonly topologySyncedListeners = new Set<(topology: Topology, access: Access) => void | Promise<void>>();
+  private readonly pendingTopologySyncs = new Set<Promise<void>>();
   private readonly store: Store;
   private readonly advisor: Advisor;
   private readonly monitor: MonitorEngine;
@@ -411,6 +412,12 @@ export class Platform {
 
   waitForMonitoringIdle() {
     return this.monitor.waitForIdle();
+  }
+
+  async waitForTopologySyncIdle(): Promise<void> {
+    while (this.pendingTopologySyncs.size > 0) {
+      await Promise.allSettled([...this.pendingTopologySyncs]);
+    }
   }
 
   async triggerTroubleshooting(input: TriggerTroubleshootingInput, actor?: ActorContext) {
@@ -709,9 +716,14 @@ export class Platform {
       try {
         const result = listener(resolved.topology, resolved.access);
         if (result && typeof result.then === 'function') {
-          void result.catch((error) => {
-            console.error(`[platform] Topology sync listener failed: ${redactText(messageOf(error))}`);
-          });
+          const tracked = Promise.resolve(result)
+            .catch((error) => {
+              console.error(`[platform] Topology sync listener failed: ${redactText(messageOf(error))}`);
+            })
+            .finally(() => {
+              this.pendingTopologySyncs.delete(tracked);
+            });
+          this.pendingTopologySyncs.add(tracked);
         }
       } catch (error) {
         console.error(`[platform] Topology sync listener failed: ${redactText(messageOf(error))}`);

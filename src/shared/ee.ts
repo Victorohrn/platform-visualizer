@@ -1,6 +1,7 @@
 import type { Access, Severity } from './access.ts';
+import type { Impact } from './analysis.ts';
 import type { LicenseStatus } from './license.ts';
-import type { Kind, Layer, Status, Topology } from './model.ts';
+import type { Kind, Layer, Relation, Status, Topology } from './model.ts';
 
 export const COMPLIANCE_FRAMEWORKS = ['all', 'nis2', 'iso27001', 'soc2'] as const;
 export type ComplianceFramework = (typeof COMPLIANCE_FRAMEWORKS)[number];
@@ -80,35 +81,65 @@ export interface ComplianceSpofEntry {
   downCount: number;
   atRiskCount: number;
   blastRadius: number;
-  affectedEntities: string[];
+  affectedEntities: Array<{
+    id: string;
+    name: string;
+    kind: Kind;
+    impact: Impact;
+  }>;
 }
 
 export interface ComplianceCriticalPath {
   entrypointId: string;
   entrypointName: string;
+  entrypointKind: Kind;
+  exposureReason: 'both' | 'perimeter_kind' | 'external_link';
   targetId: string;
   targetName: string;
   targetKind: Kind;
-  hops: string[];
+  targetReasons: Array<'spof' | 'database' | 'storage'>;
+  hops: number;
+  path: Array<{ id: string; name: string; kind: Kind }>;
+  relations: Relation[];
 }
 
 export interface ComplianceAccessAuditSummary {
+  sources: string[];
+  identityCount: number;
+  scopeCount: number;
+  grantCount: number;
   severitySummary: {
     high: number;
     medium: number;
     low: number;
     total: number;
   };
-  wideScopes: Array<{ id: string; name: string; kind: string }>;
-  guestAndExternalPrincipals: Array<{ id: string; name: string; kind: string; guest: boolean }>;
+  wideScopes: Array<{ id: string; name: string; kind: string; containsCount: number }>;
+  guestAndExternalPrincipals: Array<{
+    id: string;
+    name: string;
+    kind: string;
+    kindLabel: string;
+    guest: boolean;
+    sources: string[];
+    grantCount: number;
+    findingCount: number;
+    worstSeverity?: Severity;
+  }>;
   excessiveGrants: Array<{
+    grantId: string;
     identityId: string;
     identityName: string;
     identityKind: string;
+    identityKindLabel: string;
+    guest: boolean;
     role: string;
     level: string;
     secrets: boolean;
+    limits?: string;
     source: string;
+    targets: string[];
+    via: string[];
     worstSeverity: Severity;
     findings: Array<{ severity: Severity; title: string; advice: string }>;
   }>;
@@ -125,6 +156,13 @@ export interface ComplianceControlAssessment {
 export interface ComplianceFrameworkAssessment {
   framework: Exclude<ComplianceFramework, 'all'>;
   name: string;
+  reference?: string;
+  summary?: {
+    observed: number;
+    attentionNeeded: number;
+    notConfigured: number;
+    total: number;
+  };
   controls: ComplianceControlAssessment[];
 }
 

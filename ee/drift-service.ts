@@ -26,14 +26,16 @@ import {
   type DriftChannelCredentials,
   type EnvRefValidator,
 } from './drift-store.ts';
-import type {
-  DriftChannelCreateInput,
-  DriftChannelSummary,
-  DriftChannelUpdateInput,
-  DriftDelivery,
-  DriftDeliveryPayload,
-  DriftEvent,
-  DriftRuleType,
+import {
+  DriftForbiddenError,
+  DriftNotFoundError,
+  type DriftChannelCreateInput,
+  type DriftChannelSummary,
+  type DriftChannelUpdateInput,
+  type DriftDelivery,
+  type DriftDeliveryPayload,
+  type DriftEvent,
+  type DriftRuleType,
 } from './drift-types.ts';
 
 export type DriftRequestFn = (url: string | URL, options?: RequestOptions) => Promise<Reply>;
@@ -127,13 +129,16 @@ export class DriftAlertService {
 
   private assertNotDemo(): void {
     if (this.isDemo()) {
-      throw new Error('Topology drift alerts are disabled in demo mode.');
+      throw new DriftForbiddenError(
+        'Topology drift alerts are disabled in demo mode.',
+        'DEMO_MODE_DISABLED',
+      );
     }
   }
 
   private assertEnabled(): void {
     if (!this.isFeatureEnabled()) {
-      throw new Error(
+      throw new DriftForbiddenError(
         'Topology drift alerts require a commercial license with the drift_alerts feature enabled.',
       );
     }
@@ -169,7 +174,11 @@ export class DriftAlertService {
     return this.store.rotateEncryptionKey();
   }
 
-  reconcileSecretsForPolicy(): { channelsEncrypted: number } {
+  reconcileSecretsForPolicy(): {
+    channelsEncrypted: number;
+    reencrypted: number;
+    encryptedPlaintext: number;
+  } {
     this.assertNotDemo();
     return this.store.reconcileSecretsForPolicy();
   }
@@ -360,7 +369,7 @@ export class DriftAlertService {
 
     const channel = this.store.getChannelCredentials(id);
     if (!channel) {
-      throw new Error(`Drift alert channel "${id}" not found.`);
+      throw new DriftNotFoundError(`Drift alert channel "${id}" not found.`);
     }
 
     const nowDate = this.now();
