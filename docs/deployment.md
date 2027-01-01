@@ -254,6 +254,7 @@ Use `PV_DEMO_MODE=true` to host a public, unauthenticated interactive sandbox pr
 - **Strict read-only API:** every mutating `/api/*` request (`POST`, `PUT`, `PATCH`, `DELETE`, including `PUT /api/push/:id`) is rejected with HTTP `403` (`code: "demo_read_only"`).
 - **Zero outbound actions:** connector sync schedulers, manual syncs, remediation execution, local host access, and external AI calls are all disabled.
 - **Drift alerts disabled:** every `/api/ee/drift-alerts/*` request, including reads, returns HTTP `403` (`code: "demo_mode_disabled"`), and no alert is sent, even with a license. The Evidence Pack export stays available in a licensed demo because it is read-only.
+- **Visitors behind a proxy:** each client IP gets at most 10 live event streams (100 in total). Behind a reverse proxy every visitor shares the IP of the proxy, so set `TRUSTED_PROXY_HOPS=1`, let the proxy overwrite `X-Real-IP`, and do not publish the container port. Without the variable, forwarded headers are ignored.
 - **Sanitized read responses:** `GET /api/connectors` omits connector config fields and errors.
 
 ### Hardened Compose deployment for a public sandbox

@@ -410,7 +410,10 @@ export function createApp(
   app.use('*', async (c, next) => {
     const requestId = c.req.header('x-request-id')?.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64) || randomUUID();
     const socketIp = extractSocketIp(c);
-    const trustForwarded = effectiveAuth.mode === 'proxy' && hasValidProxySecret(c);
+    const trustForwarded =
+      (effectiveAuth.mode === 'proxy' && hasValidProxySecret(c)) ||
+      // A demo has no proxy secret to check, so the operator opts in by setting TRUSTED_PROXY_HOPS.
+      (effectiveAuth.mode === 'demo' && Number(process.env.TRUSTED_PROXY_HOPS) >= 1);
     const clientIp = extractClientIp(c, trustForwarded);
     const userAgent = extractUserAgent(c);
     c.set('requestId', requestId);

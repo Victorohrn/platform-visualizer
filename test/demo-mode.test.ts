@@ -227,4 +227,45 @@ describe('PV_DEMO_MODE public read-only sandbox', () => {
       store.close();
     }
   });
+
+  test('counts event streams per visitor behind a reverse proxy only when TRUSTED_PROXY_HOPS is set', async () => {
+    const original = process.env.TRUSTED_PROXY_HOPS;
+    const store = new Store(':memory:');
+    const platform = new Platform(store, new Map(), { auth: { mode: 'demo' }, demoMode: true });
+    const app = createApp(platform, { auth: { mode: 'demo' }, demoMode: true });
+    const open: Response[] = [];
+    const connect = async (visitor: string) => {
+      const res = await app.request('http://demo.example.com/api/events', {
+        headers: { host: 'demo.example.com', 'x-real-ip': visitor },
+      });
+      open.push(res);
+      return res.status;
+    };
+    const disconnectAll = async () => {
+      await Promise.all(open.splice(0).map((res) => res.body?.cancel()));
+    };
+
+    try {
+      process.env.TRUSTED_PROXY_HOPS = '1';
+      for (let visitor = 1; visitor <= 11; visitor += 1) {
+        assert.equal(await connect(`203.0.113.${visitor}`), 200, `visitor ${visitor} must get a stream`);
+      }
+      for (let stream = 2; stream <= 10; stream += 1) assert.equal(await connect('203.0.113.1'), 200);
+      assert.equal(await connect('203.0.113.1'), 429, 'one visitor stays limited to 10 streams');
+      await disconnectAll();
+
+      for (const hops of [undefined, '0']) {
+        if (hops === undefined) delete process.env.TRUSTED_PROXY_HOPS;
+        else process.env.TRUSTED_PROXY_HOPS = hops;
+        for (let stream = 1; stream <= 10; stream += 1) assert.equal(await connect(`198.51.100.${stream}`), 200);
+        assert.equal(await connect('198.51.100.11'), 429, `a spoofed header must not bypass the limit with hops=${hops}`);
+        await disconnectAll();
+      }
+    } finally {
+      await disconnectAll();
+      if (original === undefined) delete process.env.TRUSTED_PROXY_HOPS;
+      else process.env.TRUSTED_PROXY_HOPS = original;
+      store.close();
+    }
+  });
 });
