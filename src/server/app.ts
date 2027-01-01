@@ -20,6 +20,7 @@ import {
 import { actorHasRole, resolveActor, type ActorContext, type AuthConfig } from './auth.ts';
 import { messageOf } from './connectors/contract.ts';
 import { inventorySnapshot } from './connectors/inventory.ts';
+import { DEMO_READ_ONLY_ERROR } from './demo.ts';
 import {
   LicenseFeatureError,
   LicenseManager,
@@ -33,6 +34,7 @@ export interface AppOptions {
   auth?: AuthConfig;
   webRoot?: string;
   license?: LicenseManager;
+  demoMode?: boolean;
   authRateLimit?: {
     maxFailures?: number;
     windowMs?: number;
@@ -259,9 +261,11 @@ function sanitizeIncidentForViewer(incident: Incident): Incident {
 
 export function createApp(
   platform: Platform,
-  { auth = { mode: 'loopback' }, webRoot, license, authRateLimit }: AppOptions,
+  { auth = { mode: 'loopback' }, webRoot, license, demoMode, authRateLimit }: AppOptions,
 ) {
-  const licenseManager = license ?? new LicenseManager();
+  const isDemo = demoMode ?? platform.demoMode ?? auth.mode === 'demo';
+  const effectiveAuth: AuthConfig = isDemo ? { mode: 'demo' } : auth;
+  const licenseManager = license ?? new LicenseManager({ demoMode: isDemo });
   const app = new Hono<{
     Variables: { actor: ActorContext; requestId: string; clientIp: string; socketIp: string; userAgent?: string };
   }>();
@@ -281,17 +285,17 @@ export function createApp(
   const sseClientsByActor = new Map<string, number>();
 
   const hasValidProxySecret = (c: Context): boolean => {
-    if (auth.mode !== 'proxy') return false;
-    if (auth.sharedSecret === undefined) return true;
-    const secretHeader = auth.sharedSecretHeader ?? 'x-auth-proxy-secret';
+    if (effectiveAuth.mode !== 'proxy') return false;
+    if (effectiveAuth.sharedSecret === undefined) return true;
+    const secretHeader = effectiveAuth.sharedSecretHeader ?? 'x-auth-proxy-secret';
     const provided = c.req.header(secretHeader) ?? '';
-    return Boolean(auth.sharedSecret) && same(provided, auth.sharedSecret);
+    return Boolean(effectiveAuth.sharedSecret) && same(provided, effectiveAuth.sharedSecret);
   };
 
   app.use('*', async (c, next) => {
     const requestId = c.req.header('x-request-id')?.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64) || randomUUID();
     const socketIp = extractSocketIp(c);
-    const trustForwarded = auth.mode === 'proxy' && hasValidProxySecret(c);
+    const trustForwarded = effectiveAuth.mode === 'proxy' && hasValidProxySecret(c);
     const clientIp = extractClientIp(c, trustForwarded);
     const userAgent = extractUserAgent(c);
     c.set('requestId', requestId);
@@ -410,11 +414,27 @@ export function createApp(
     return actor;
   };
 
-  app.get('/healthz', (c) => c.json({ ok: true }));
+  app.get('/healthz', (c) => c.json({ ok: true, ...(isDemo ? { demoMode: true } : {}) }));
+
+  if (isDemo) {
+    app.use('/api/*', async (c, next) => {
+      if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {
+        return c.json(
+          {
+            error: DEMO_READ_ONLY_ERROR,
+            code: 'demo_read_only',
+            demoMode: true,
+          },
+          403,
+        );
+      }
+      await next();
+    });
+  }
 
   app.put('/api/push/:id', bodyLimit({ maxSize: 20 * 1024 * 1024 }), async (c) => {
     const id = c.req.param('id');
-    const rateIp = auth.mode === 'proxy' && hasValidProxySecret(c) ? c.get('clientIp') : c.get('socketIp');
+    const rateIp = effectiveAuth.mode === 'proxy' && hasValidProxySecret(c) ? c.get('clientIp') : c.get('socketIp');
     const bucketKey = `push:${rateIp}:${id}`;
     const given = /^Bearer (.+)$/.exec(c.req.header('authorization') ?? '')?.[1] ?? '';
     const givenDigest = given ? sha256Hex(given) : '';
@@ -486,7 +506,7 @@ export function createApp(
   app.use(async (c, next) => {
     const clientIp = c.get('clientIp');
     const socketIp = c.get('socketIp');
-    switch (auth.mode) {
+    switch (effectiveAuth.mode) {
       case 'password': {
         const bucketKey = `password:${socketIp}`;
         const rateCheck = passwordLimiter.check(bucketKey);
@@ -504,7 +524,7 @@ export function createApp(
         const encoded = /^Basic (.+)$/.exec(c.req.header('authorization') ?? '')?.[1] ?? '';
         const decoded = encoded ? Buffer.from(encoded, 'base64').toString('utf8') : '';
         const colon = decoded.indexOf(':');
-        if (colon === -1 || !same(decoded.slice(colon + 1), auth.password)) {
+        if (colon === -1 || !same(decoded.slice(colon + 1), effectiveAuth.password)) {
           passwordLimiter.recordFailure(bucketKey);
           platform.recordMonitoringAccessDenied(
             unauthenticatedActor(c, 'password'),
@@ -533,6 +553,9 @@ export function createApp(
         }
         break;
       }
+      case 'demo': {
+        break;
+      }
       case 'proxy': {
         const secretBucketKey = `proxy-secret:${socketIp}`;
         const secretRateCheck = proxyLimiter.check(secretBucketKey);
@@ -547,7 +570,7 @@ export function createApp(
           c.header('retry-after', String(secretRateCheck.retryAfterSeconds));
           return c.text('Too many authentication attempts. Try again later.', 429);
         }
-        if (auth.sharedSecret !== undefined) {
+        if (effectiveAuth.sharedSecret !== undefined) {
           if (!hasValidProxySecret(c)) {
             proxyLimiter.recordFailure(secretBucketKey);
             platform.recordMonitoringAccessDenied(
@@ -574,7 +597,7 @@ export function createApp(
           c.header('retry-after', String(identityRateCheck.retryAfterSeconds));
           return c.text('Too many authentication attempts. Try again later.', 429);
         }
-        if (!c.req.header(auth.userHeader)?.trim()) {
+        if (!c.req.header(effectiveAuth.userHeader)?.trim()) {
           proxyLimiter.recordFailure(identityBucketKey);
           platform.recordMonitoringAccessDenied(
             unauthenticatedActor(c, 'proxy'),
@@ -589,12 +612,12 @@ export function createApp(
         break;
       }
       default: {
-        const _exhaustive: never = auth;
+        const _exhaustive: never = effectiveAuth;
         throw new Error(`Unhandled auth mode: ${JSON.stringify(_exhaustive)}`);
       }
     }
 
-    const baseActor = resolveActor(auth, { get: (name) => c.req.header(name) });
+    const baseActor = resolveActor(effectiveAuth, { get: (name) => c.req.header(name) });
     const actor: ActorContext = {
       ...baseActor,
       clientIp,
@@ -603,7 +626,7 @@ export function createApp(
     };
     c.set('actor', actor);
 
-    if (c.req.method !== 'GET' && c.req.method !== 'HEAD' && fromAnotherSite(c, auth.mode === 'proxy')) {
+    if (c.req.method !== 'GET' && c.req.method !== 'HEAD' && fromAnotherSite(c, effectiveAuth.mode === 'proxy')) {
       platform.recordMonitoringAccessDenied(
         actor,
         'http.csrf.rejected',
@@ -623,7 +646,8 @@ export function createApp(
   });
   app.get('/api/license', (c) => {
     requireRole(c, 'viewer', 'license.read', 'license', 'current');
-    return c.json(licenseManager.status());
+    const status = licenseManager.status();
+    return c.json(isDemo ? { ...status, demoMode: true } : status);
   });
   app.get('/api/ee/compliance-export', (c) => {
     const actor = requireRole(c, 'auditor', 'ee.compliance_export.read', 'compliance_export', 'bundle');
@@ -654,7 +678,7 @@ export function createApp(
   });
   app.get('/api/access', (c) => {
     const actor = requireAnyRole(c, ['auditor', 'operator'], 'access.read', 'access', 'default');
-    if (actor.authMode !== 'loopback') {
+    if (actor.authMode !== 'loopback' && actor.authMode !== 'demo') {
       platform.auditExternalAction(
         actor,
         'access.read',
@@ -722,7 +746,14 @@ export function createApp(
   });
   app.get('/api/monitoring/actor', (c) => {
     const { actor, role, roles, authMode, verifiedIdentity } = c.get('actor');
-    return c.json({ actor, role, ...(roles ? { roles } : {}), authMode, verifiedIdentity });
+    return c.json({
+      actor,
+      role,
+      ...(roles ? { roles } : {}),
+      authMode,
+      verifiedIdentity,
+      ...(isDemo ? { demoMode: true } : {}),
+    });
   });
   app.get('/api/monitoring/config', (c) => {
     requireRole(c, 'viewer', 'monitoring.config.read', 'monitoring_config', 'default');
@@ -914,7 +945,7 @@ export function createApp(
   });
   app.get('/api/connectors', (c) => {
     const actor = requireRole(c, 'viewer', 'connector.list', 'connector', '*');
-    return c.json(platform.connectors({ includeConfig: actorHasRole(actor, 'admin') }));
+    return c.json(platform.connectors({ includeConfig: !isDemo && actorHasRole(actor, 'admin') }));
   });
   app.post('/api/connectors', async (c) => {
     const actor = requireRole(c, 'admin', 'connector.create', 'connector', 'new');
@@ -998,20 +1029,21 @@ export function createApp(
 
   app.get('/api/events', (c) => {
     const actor = requireRole(c, 'viewer', 'events.stream', 'events', 'sse');
-    const actorCount = sseClientsByActor.get(actor.actor) ?? 0;
+    const sseBucketKey = isDemo ? `demo:${c.get('clientIp')}` : actor.actor;
+    const actorCount = sseClientsByActor.get(sseBucketKey) ?? 0;
     if (activeSseClients >= MAX_SSE_CLIENTS || actorCount >= MAX_SSE_PER_ACTOR) {
       return c.json({ error: 'Too many concurrent event streams.' }, 429);
     }
     activeSseClients += 1;
-    sseClientsByActor.set(actor.actor, actorCount + 1);
+    sseClientsByActor.set(sseBucketKey, actorCount + 1);
     let released = false;
     const release = () => {
       if (released) return;
       released = true;
       activeSseClients = Math.max(0, activeSseClients - 1);
-      const nextCount = (sseClientsByActor.get(actor.actor) ?? 1) - 1;
-      if (nextCount <= 0) sseClientsByActor.delete(actor.actor);
-      else sseClientsByActor.set(actor.actor, nextCount);
+      const nextCount = (sseClientsByActor.get(sseBucketKey) ?? 1) - 1;
+      if (nextCount <= 0) sseClientsByActor.delete(sseBucketKey);
+      else sseClientsByActor.set(sseBucketKey, nextCount);
     };
 
     c.header('x-accel-buffering', 'no');

@@ -23,7 +23,7 @@ function ConnectorIcon({ type }: { type: string }) {
 
 type Editing = { type: ConnectorTypeInfo; connector?: ConnectorInfo };
 
-export function ConnectorsPage({ connectors }: { connectors: ConnectorInfo[] }) {
+export function ConnectorsPage({ connectors, demoMode = false }: { connectors: ConnectorInfo[]; demoMode?: boolean }) {
   const [types, setTypes] = useState<ConnectorTypeInfo[]>([]);
   const [error, setError] = useState<string>();
   const [editing, setEditing] = useState<Editing>();
@@ -32,16 +32,29 @@ export function ConnectorsPage({ connectors }: { connectors: ConnectorInfo[] }) 
   return (
     <main className="page">
       <h1>Connectors</h1>
+      {demoMode && (
+        <p className="quiet" role="status">
+          Read-only demo mode: adding, editing, syncing, or removing connectors is disabled.
+        </p>
+      )}
       {error && <p className="error" role="alert">{error}</p>}
       {connectors.length > 0 && (
         <ul className="connections" aria-label="Connected">
           {connectors.map((connector) => {
             const type = types.find((t) => t.type === connector.type);
-            return <Connection key={connector.id} connector={connector} type={type} onEdit={() => type && setEditing({ type, connector })} />;
+            return (
+              <Connection
+                key={connector.id}
+                connector={connector}
+                type={type}
+                demoMode={demoMode}
+                onEdit={() => !demoMode && type && setEditing({ type, connector })}
+              />
+            );
           })}
         </ul>
       )}
-      <Suggestions connectors={connectors} />
+      {!demoMode && <Suggestions connectors={connectors} />}
       {CATEGORIES.map((category) => {
         const members = types.filter((t) => t.category === category);
         return members.length > 0 && (
@@ -52,19 +65,38 @@ export function ConnectorsPage({ connectors }: { connectors: ConnectorInfo[] }) 
                 <li key={type.type}>
                   <ConnectorIcon type={type.type} />
                   <div className="connection-main"><strong>{type.name}</strong><small>{type.summary}</small></div>
-                  <button type="button" className="button" onClick={() => setEditing({ type })} aria-label={`Add ${type.name}`}><Plus size={14} aria-hidden />Add</button>
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={demoMode}
+                    title={demoMode ? 'Disabled in read-only demo mode' : undefined}
+                    onClick={() => setEditing({ type })}
+                    aria-label={`Add ${type.name}`}
+                  >
+                    <Plus size={14} aria-hidden />Add
+                  </button>
                 </li>
               ))}
             </ul>
           </section>
         );
       })}
-      {editing && <ConnectorDialog {...editing} onClose={() => setEditing(undefined)} />}
+      {!demoMode && editing && <ConnectorDialog {...editing} onClose={() => setEditing(undefined)} />}
     </main>
   );
 }
 
-function Connection({ connector, type, onEdit }: { connector: ConnectorInfo; type: ConnectorTypeInfo | undefined; onEdit(): void }) {
+function Connection({
+  connector,
+  type,
+  demoMode,
+  onEdit,
+}: {
+  connector: ConnectorInfo;
+  type: ConnectorTypeInfo | undefined;
+  demoMode: boolean;
+  onEdit(): void;
+}) {
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<string>();
   const attempt = (action: Promise<unknown>) => void action.then(() => setError(undefined), (e: Error) => setError(e.message));
@@ -91,10 +123,48 @@ function Connection({ connector, type, onEdit }: { connector: ConnectorInfo; typ
           </>
         ) : (
           <>
-            <label className="check"><input className="toggle" type="checkbox" checked={enabled} onChange={(e) => attempt(api.update(id, { enabled: e.target.checked }))} />On</label>
-            {!isPush && <button type="button" className="icon-button" disabled={!enabled || state === 'running'} onClick={() => attempt(api.sync(id))} aria-label={`Sync ${name}`} title="Sync now"><RefreshCw size={16} aria-hidden className={state === 'running' ? 'spinning' : undefined} /></button>}
-            <button type="button" className="icon-button" onClick={onEdit} aria-label={`Edit ${name}`} title="Edit"><Pencil size={16} aria-hidden /></button>
-            <button type="button" className="icon-button" onClick={() => setConfirming(true)} aria-label={`Remove ${name}`} title="Remove"><Trash2 size={16} aria-hidden /></button>
+            <label className="check" title={demoMode ? 'Disabled in read-only demo mode' : undefined}>
+              <input
+                className="toggle"
+                type="checkbox"
+                checked={enabled}
+                disabled={demoMode}
+                onChange={(e) => attempt(api.update(id, { enabled: e.target.checked }))}
+              />
+              On
+            </label>
+            {!isPush && (
+              <button
+                type="button"
+                className="icon-button"
+                disabled={demoMode || !enabled || state === 'running'}
+                onClick={() => attempt(api.sync(id))}
+                aria-label={`Sync ${name}`}
+                title={demoMode ? 'Disabled in read-only demo mode' : 'Sync now'}
+              >
+                <RefreshCw size={16} aria-hidden className={state === 'running' ? 'spinning' : undefined} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-button"
+              disabled={demoMode}
+              onClick={onEdit}
+              aria-label={`Edit ${name}`}
+              title={demoMode ? 'Disabled in read-only demo mode' : 'Edit'}
+            >
+              <Pencil size={16} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="icon-button"
+              disabled={demoMode}
+              onClick={() => setConfirming(true)}
+              aria-label={`Remove ${name}`}
+              title={demoMode ? 'Disabled in read-only demo mode' : 'Remove'}
+            >
+              <Trash2 size={16} aria-hidden />
+            </button>
           </>
         )}
       </div>

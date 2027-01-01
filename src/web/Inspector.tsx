@@ -29,12 +29,13 @@ interface Props {
   hasAccess: boolean;
   activeIncident?: Incident;
   isolated: boolean;
+  demoMode?: boolean;
   onIsolate(isolated: boolean): void;
   onQuestion(question: Question): void;
   onClose(): void;
 }
 
-export function Inspector({ entity, entities, index, highlight, connectors, hasAccess, activeIncident, isolated, onIsolate, onQuestion, onClose }: Props) {
+export function Inspector({ entity, entities, index, highlight, connectors, hasAccess, activeIncident, isolated, demoMode, onIsolate, onQuestion, onClose }: Props) {
   const Icon = KIND_ICONS[entity.kind];
   const panel = useRef<HTMLElement>(null);
   const [troubleshooting, setTroubleshooting] = useState(false);
@@ -93,7 +94,8 @@ export function Inspector({ entity, entities, index, highlight, connectors, hasA
             <button
               type="button"
               className="aside-action"
-              disabled={troubleshooting}
+              disabled={troubleshooting || demoMode}
+              title={demoMode ? 'Disabled in read-only demo mode' : undefined}
               onClick={() => void troubleshoot()}
             >
               {troubleshooting ? 'Starting troubleshooting…' : 'Troubleshoot with agent'}

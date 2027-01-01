@@ -1,0 +1,26 @@
+# Public read-only interactive demo sandbox (zero login, in-memory SQLite, zero outbound calls).
+# Place behind a TLS-terminating, rate-limiting reverse proxy before exposing publicly.
+services:
+  platform-visualizer-demo:
+    build:
+      context: ../..
+      args:
+        INSTALL_SSH_CLIENT: "false"
+    image: platform-visualizer:demo
+    ports:
+      - "127.0.0.1:4680:4680"
+    environment:
+      PV_DEMO_MODE: "true"
+      HOST: "0.0.0.0"
+      PORT: "4680"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256

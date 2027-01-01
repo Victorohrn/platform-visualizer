@@ -831,7 +831,7 @@ export const auditEventSchema = z.object({
   timestamp: z.string().min(1),
   actor: z.string().min(1),
   role: z.enum(MONITORING_ROLES),
-  authMode: z.enum(['loopback', 'password', 'proxy', 'token', 'system']).optional(),
+  authMode: z.enum(['loopback', 'password', 'proxy', 'demo', 'token', 'system']).optional(),
   clientIp: z.string().optional(),
   requestId: z.string().optional(),
   userAgent: z.string().optional(),

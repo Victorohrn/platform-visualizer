@@ -2,7 +2,7 @@ import { lookup as dnsLookup, type LookupAllOptions, type LookupOneOptions } fro
 import { constants as fsConstants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { BlockList, isIP } from 'node:net';
-import { isEnterpriseMode } from './crypto.ts';
+import { isDemoMode, isEnterpriseMode } from './crypto.ts';
 
 const METADATA_BLOCKLIST = new BlockList();
 METADATA_BLOCKLIST.addSubnet('169.254.0.0', 16, 'ipv4');
@@ -31,34 +31,34 @@ const LOOPBACK_HOSTNAMES = new Set(['localhost', 'localhost.localdomain', 'ip6-l
 const DEFAULT_MAX_LOCAL_FILE_BYTES = 20 * 1024 * 1024;
 
 export function isLoopbackEgressAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
-  if (isEnterpriseMode(env)) return false;
+  if (isDemoMode(env) || isEnterpriseMode(env)) return false;
   return env.PV_ALLOW_LOOPBACK_EGRESS?.trim().toLowerCase() === 'true';
 }
 
 export function isInsecureTlsAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
-  if (isEnterpriseMode(env)) return false;
+  if (isDemoMode(env) || isEnterpriseMode(env)) return false;
   if (env.PV_DISALLOW_INSECURE_TLS?.trim().toLowerCase() === 'true') return false;
   return env.PV_ALLOW_INSECURE_TLS?.trim().toLowerCase() === 'true';
 }
 
 export function isLocalHostAccessAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
-  if (isEnterpriseMode(env)) return false;
+  if (isDemoMode(env) || isEnterpriseMode(env)) return false;
   if (env.PV_DISALLOW_LOCAL_HOST_ACCESS?.trim().toLowerCase() === 'true') return false;
   return env.PV_ALLOW_LOCAL_HOST_ACCESS?.trim().toLowerCase() === 'true';
 }
 
 export function isExecKubeconfigDisallowed(env: NodeJS.ProcessEnv = process.env): boolean {
-  if (isEnterpriseMode(env)) return true;
+  if (isDemoMode(env) || isEnterpriseMode(env)) return true;
   return env.MONITORING_DISALLOW_EXEC_KUBECONFIG?.trim().toLowerCase() !== 'false';
 }
 
 export function isKubeconfigFileRefsDisallowed(env: NodeJS.ProcessEnv = process.env): boolean {
-  if (isEnterpriseMode(env)) return true;
+  if (isDemoMode(env) || isEnterpriseMode(env)) return true;
   return env.KUBECONFIG_DISALLOW_FILE_REFS?.trim().toLowerCase() !== 'false';
 }
 
 export function isDockerExecDisallowed(env: NodeJS.ProcessEnv = process.env): boolean {
-  if (isEnterpriseMode(env)) return true;
+  if (isDemoMode(env) || isEnterpriseMode(env)) return true;
   return env.PV_DISALLOW_DOCKER_EXEC?.trim().toLowerCase() === 'true';
 }
 
@@ -171,6 +171,9 @@ export function assertSafeHostname(
   options: { allowLoopback?: boolean; env?: NodeJS.ProcessEnv } = {},
 ): void {
   const env = options.env ?? process.env;
+  if (isDemoMode(env)) {
+    throw new Error('Outbound network egress is disabled in PV_DEMO_MODE=true.');
+  }
   const allowLoopback = options.allowLoopback ?? isLoopbackEgressAllowed(env);
   const cleaned = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!cleaned) {

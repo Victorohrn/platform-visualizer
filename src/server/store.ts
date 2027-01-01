@@ -254,16 +254,21 @@ export class Store {
         this.secretKeysByType.set(type, keys);
       }
     }
-    mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
-    try {
-      chmodSync(dataDirectory, 0o700);
-    } catch {
-      // Directory may be a root-owned mountpoint (e.g. Kubernetes PVC).
+    const inMemory = dataDirectory === ':memory:';
+    if (!inMemory) {
+      mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
+      try {
+        chmodSync(dataDirectory, 0o700);
+      } catch {
+        // Directory may be a root-owned mountpoint (e.g. Kubernetes PVC).
+      }
+      this.dbFile = join(dataDirectory, 'platform-visualizer.db');
+    } else {
+      this.dbFile = ':memory:';
     }
-    this.dbFile = join(dataDirectory, 'platform-visualizer.db');
     this.db = new DatabaseSync(this.dbFile);
     this.db.exec(`
-      PRAGMA journal_mode = WAL;
+      ${inMemory ? '' : 'PRAGMA journal_mode = WAL;'}
       PRAGMA secure_delete = ON;
       PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS connectors (
@@ -537,6 +542,7 @@ export class Store {
   }
 
   private hardenDbFiles(): void {
+    if (this.dbFile === ':memory:') return;
     for (const candidate of [this.dbFile, `${this.dbFile}-wal`, `${this.dbFile}-shm`]) {
       if (existsSync(candidate)) {
         try {

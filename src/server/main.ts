@@ -6,7 +6,8 @@ import { serve } from '@hono/node-server';
 import { createApp } from './app.ts';
 import { assertStartupRemediationAuthPolicy, parseAuthConfig, type AuthConfig } from './auth.ts';
 import { loadConnectors } from './connectors/index.ts';
-import { assertStartupCryptoPolicy, isEnterpriseMode } from './crypto.ts';
+import { assertStartupCryptoPolicy, assertStartupDemoPolicy, isDemoMode, isEnterpriseMode } from './crypto.ts';
+import { seedDemoState } from './demo.ts';
 import { LicenseManager, loadEeModule } from './license.ts';
 import { Platform } from './platform.ts';
 import { Store } from './store.ts';
@@ -20,7 +21,10 @@ const dataDirectory = resolve(process.env.DATA_DIR || join(root, 'data'));
 const webRoot = join(root, 'dist');
 
 let auth: AuthConfig;
+let demoMode = false;
 try {
+  assertStartupDemoPolicy(process.env);
+  demoMode = isDemoMode(process.env);
   auth = parseAuthConfig(process.env, host);
   assertStartupCryptoPolicy(process.env);
 } catch (error) {
@@ -57,7 +61,7 @@ const tlsOptions: https.ServerOptions | undefined =
       }
     : undefined;
 
-const store = new Store(dataDirectory);
+const store = new Store(demoMode ? ':memory:' : dataDirectory);
 try {
   assertStartupRemediationAuthPolicy(auth, store.getMonitoringConfig().remediationEnabled, process.env);
   const integrity = store.auditIntegrityStatus();
@@ -81,25 +85,38 @@ try {
   process.exit(1);
 }
 
-const platform = new Platform(store, await loadConnectors(dataDirectory), { auth });
-try {
-  const reconciled = platform.reconcileSecretsForPolicy();
-  if (reconciled.connectorsEncrypted > 0 || reconciled.pushTokensHashed > 0 || reconciled.advisorEncrypted) {
-    console.log(
-      JSON.stringify({
-        type: 'security_preflight',
-        event: 'secrets_reconciled',
-        ...reconciled,
-      }),
-    );
+const platform = new Platform(store, await loadConnectors(dataDirectory), { auth, demoMode });
+if (demoMode) {
+  const seeded = seedDemoState(store, platform);
+  console.log(
+    JSON.stringify({
+      type: 'demo_mode',
+      readOnly: true,
+      storage: 'memory',
+      ...seeded,
+    }),
+  );
+} else {
+  try {
+    const reconciled = platform.reconcileSecretsForPolicy();
+    if (reconciled.connectorsEncrypted > 0 || reconciled.pushTokensHashed > 0 || reconciled.advisorEncrypted) {
+      console.log(
+        JSON.stringify({
+          type: 'security_preflight',
+          event: 'secrets_reconciled',
+          ...reconciled,
+        }),
+      );
+    }
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    store.close();
+    process.exit(1);
   }
-} catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
-  store.close();
-  process.exit(1);
 }
+
 const eeModule = await loadEeModule();
-const license = new LicenseManager({ env: process.env, eeModule });
+const license = new LicenseManager({ env: process.env, eeModule, demoMode });
 const initialLicense = license.status();
 if (initialLicense.state !== 'community') {
   console.log(
@@ -115,7 +132,7 @@ if (initialLicense.state !== 'community') {
     }),
   );
 }
-const app = createApp(platform, { auth, license, webRoot: existsSync(webRoot) ? webRoot : undefined });
+const app = createApp(platform, { auth, license, demoMode, webRoot: existsSync(webRoot) ? webRoot : undefined });
 
 const scheme = tlsOptions ? 'https' : 'http';
 const server = serve(

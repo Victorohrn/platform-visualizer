@@ -89,9 +89,18 @@ interface Props {
   selectedId?: string;
   initialTab?: MonitorTab;
   license?: LicenseStatus;
+  demoMode?: boolean;
 }
 
-export function MonitoringPage({ incidents: propIncidents, entities, connectors, selectedId, initialTab, license }: Props) {
+export function MonitoringPage({
+  incidents: propIncidents,
+  entities,
+  connectors,
+  selectedId,
+  initialTab,
+  license,
+  demoMode = false,
+}: Props) {
   const [incidents, setIncidents] = useState<Incident[]>(propIncidents);
   const [playbooks, setPlaybooks] = useState<Playbook[]>([]);
   const [config, setConfig] = useState<MonitoringConfig>(DEFAULT_MONITORING_CONFIG);
@@ -165,8 +174,8 @@ export function MonitoringPage({ incidents: propIncidents, entities, connectors,
 
   const actorRole: MonitoringRole = actor?.role ?? 'viewer';
   const canReadAudit = monitoringActorHasRole(actor, 'auditor');
-  const canTrigger = monitoringActorHasRole(actor, 'operator');
-  const isAdmin = monitoringActorHasRole(actor, 'admin');
+  const canTrigger = !demoMode && monitoringActorHasRole(actor, 'operator');
+  const isAdmin = !demoMode && monitoringActorHasRole(actor, 'admin');
 
   const refreshAudit = useCallback(async () => {
     if (!canReadAudit) return;
@@ -413,7 +422,7 @@ export function MonitoringPage({ incidents: propIncidents, entities, connectors,
             type="button"
             className="button"
             disabled={scanning || !canTrigger}
-            title={!canTrigger ? 'Operator role required to run a scan' : undefined}
+            title={demoMode ? 'Disabled in read-only demo mode' : !canTrigger ? 'Operator role required to run a scan' : undefined}
             onClick={() => void runScan()}
           >
             <RefreshCw size={15} aria-hidden className={scanning ? 'spinning' : undefined} />
@@ -423,7 +432,7 @@ export function MonitoringPage({ incidents: propIncidents, entities, connectors,
             type="button"
             className="button primary"
             disabled={entities.size === 0 || !canTrigger}
-            title={!canTrigger ? 'Operator role required to troubleshoot entities' : undefined}
+            title={demoMode ? 'Disabled in read-only demo mode' : !canTrigger ? 'Operator role required to troubleshoot entities' : undefined}
             onClick={() => setTroubleshootOpen(true)}
           >
             <Wrench size={15} aria-hidden />
@@ -713,7 +722,7 @@ export function MonitoringPage({ incidents: propIncidents, entities, connectors,
               type="button"
               className="button primary"
               disabled={!isAdmin}
-              title={!isAdmin ? 'Admin role required to create playbooks' : undefined}
+              title={demoMode ? 'Disabled in read-only demo mode' : !isAdmin ? 'Admin role required to create playbooks' : undefined}
               onClick={() => setDialogState({ intent: 'create' })}
             >
               <Plus size={15} aria-hidden />
@@ -763,6 +772,7 @@ export function MonitoringPage({ incidents: propIncidents, entities, connectors,
             connectorsCount={connectors.length}
             canEdit={isAdmin}
             actorRole={actorRole}
+            demoMode={demoMode}
             onSaved={(saved) => {
               setConfig(saved);
               announce('Monitoring and safety settings saved.');

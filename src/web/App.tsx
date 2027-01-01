@@ -209,6 +209,7 @@ export function App() {
       )
     : undefined;
   const running = platform?.connectors.some((c) => c.state === 'running') ?? false;
+  const demoMode = platform?.demoMode ?? false;
 
   return (
     <div className="app">
@@ -239,7 +240,13 @@ export function App() {
           <div className="tools">
             <Search entities={topology.entities} onSelect={select} />
             <Filter entities={topology.entities} hidden={hiddenKinds} onChange={setHiddenKinds} />
-            <button type="button" className="button" disabled={running} onClick={() => void api.syncAll()}>
+            <button
+              type="button"
+              className="button"
+              disabled={running || demoMode}
+              title={demoMode ? 'Disabled in read-only demo mode' : undefined}
+              onClick={() => void api.syncAll()}
+            >
               <RefreshCw size={15} aria-hidden className={running ? 'spinning' : undefined} />
               <span className="wide-only">{running ? 'Syncing' : 'Sync now'}</span>
             </button>
@@ -251,6 +258,16 @@ export function App() {
         </div>
       </header>
       {offline && <p className="offline" role="alert">Lost contact with the server. Showing the last known state and trying again.</p>}
+      {demoMode && (
+        <div className="demo-banner" role="region" aria-label="Interactive Read-Only Demo">
+          <span className="tag needs">Interactive Read-Only Demo</span>
+          <span className="demo-banner-tips">
+            Click any node on the <a href="#map">Map</a> to try <strong>Dependencies</strong> and{' '}
+            <strong>If this fails</strong>, check <a href="#access">Access</a> for <strong>Who Has Access</strong>, or
+            inspect <a href={monitorHash()}>Monitor</a> for sample incidents &amp; RCA. Changes are disabled.
+          </span>
+        </div>
+      )}
       {platform?.license &&
         (platform.license.state === 'grace' ||
           platform.license.state === 'expired' ||
@@ -278,7 +295,7 @@ export function App() {
       {!platform ? (
         <main className="loading">{offline ? '' : 'Loading'}</main>
       ) : route.page === 'connectors' ? (
-        <ConnectorsPage connectors={platform.connectors} />
+        <ConnectorsPage connectors={platform.connectors} demoMode={demoMode} />
       ) : route.page === 'monitor' ? (
         <MonitoringPage
           incidents={platform.incidents}
@@ -287,9 +304,10 @@ export function App() {
           selectedId={route.id}
           initialTab={route.tab}
           license={platform.license}
+          demoMode={demoMode}
         />
       ) : route.page === 'advisor' ? (
-        <AdvisorPage entities={byId} access={platform.access} connectors={platform.connectors} />
+        <AdvisorPage entities={byId} access={platform.access} connectors={platform.connectors} demoMode={demoMode} />
       ) : route.page === 'access' ? (
         <AccessPage access={platform.access} index={accessIndex!} entities={byId} connectors={platform.connectors} view={route.view} id={route.id} />
       ) : platform.topology.entities.length === 0 ? (
@@ -308,6 +326,7 @@ export function App() {
               hasAccess={accessIndex!.resource.has(selected.id)}
               activeIncident={selectedIncident}
               isolated={isolated}
+              demoMode={demoMode}
               onIsolate={setIsolated}
               onQuestion={setQuestion}
               onClose={close}

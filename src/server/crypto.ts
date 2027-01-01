@@ -26,6 +26,7 @@ const RESERVED_INTERNAL_ENV_PREFIXES = [
   'PV_ENCRYPTION_KEY',
   'PV_ENTERPRISE_MODE',
   'PV_LICENSE_',
+  'PV_DEMO_',
   'PV_REQUIRE_',
   'PV_ALLOW_',
   'PV_DISALLOW_',
@@ -43,6 +44,21 @@ export function isEnterpriseMode(env: NodeJS.ProcessEnv = process.env): boolean 
   throw new Error(
     `PV_ENTERPRISE_MODE="${raw}" is invalid. Use "true" or "false" (never silently downgraded).`,
   );
+}
+
+export function isDemoMode(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.PV_DEMO_MODE?.trim();
+  if (!raw) return false;
+  const normalized = raw.toLowerCase();
+  if (normalized === 'true') return true;
+  if (normalized === 'false') return false;
+  throw new Error(`PV_DEMO_MODE="${raw}" is invalid. Use "true" or "false".`);
+}
+
+export function assertStartupDemoPolicy(env: NodeJS.ProcessEnv = process.env): void {
+  if (isDemoMode(env) && isEnterpriseMode(env)) {
+    throw new Error('PV_DEMO_MODE=true cannot be combined with PV_ENTERPRISE_MODE=true.');
+  }
 }
 
 export function secretStoragePolicy(env: NodeJS.ProcessEnv = process.env): SecretStoragePolicy {
@@ -126,6 +142,7 @@ export function loadAuditHmacKey(env: NodeJS.ProcessEnv = process.env): Buffer |
 }
 
 export function assertStartupCryptoPolicy(env: NodeJS.ProcessEnv = process.env): void {
+  assertStartupDemoPolicy(env);
   const keys = loadEncryptionKeys(env);
   const hmacKeys = loadAuditHmacKeys(env);
   if (isEnterpriseMode(env)) {

@@ -4,7 +4,7 @@ dist
 data
 assets
 docs
-examples
+scripts
 test
 deploy
 *.log

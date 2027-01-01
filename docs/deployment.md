@@ -221,3 +221,42 @@ The browser subscribes to live updates over Server-Sent Events at `GET /api/even
 | Cloudflare Access | `Cf-Access-Authenticated-User-Email` | Route through `cloudflared` on a private network so port `4680` is unreachable outside the tunnel |
 | nginx `auth_request` | Match `auth_request_set` header | Set `proxy_buffering off;` and `proxy_read_timeout 3600s;` on `/api/events` or the whole location |
 | Traefik `ForwardAuth` | Match `authResponseHeaders` header | Forward the user header in `authResponseHeaders`, pass `X-Forwarded-Host`, and keep `flushInterval` low for SSE |
+
+## Public read-only demo mode (`PV_DEMO_MODE=true`)
+
+Use `PV_DEMO_MODE=true` to host a public, unauthenticated interactive sandbox preloaded with `examples/company.yaml` (full topology, blast-radius simulation, IAM access audit, sample incidents/RCA, and sample advisor recommendations):
+
+- **Fail-fast mutual exclusion:** startup refuses to run if `PV_DEMO_MODE=true` is combined with `PV_ENTERPRISE_MODE=true`, `PLATFORM_PASSWORD`, `AUTH_MODE=proxy`, or `AUTH_PROXY_*` variables.
+- **Ephemeral in-memory state:** SQLite runs strictly in `:memory:` with zero disk writes (no persistent volume required).
+- **Strict read-only API:** every mutating `/api/*` request (`POST`, `PUT`, `PATCH`, `DELETE`, including `PUT /api/push/:id`) is rejected with HTTP `403` (`code: "demo_read_only"`).
+- **Zero outbound actions:** connector sync schedulers, manual syncs, remediation execution, local host access, and external AI calls are all disabled.
+- **Sanitized read responses:** `GET /api/connectors` omits connector config fields and errors.
+
+### Hardened Compose deployment for a public sandbox
+
+See [`deploy/docker/compose.demo.yaml`](../deploy/docker/compose.demo.yaml), or run a minimal read-only stack behind a TLS-terminating, rate-limiting reverse proxy (or Cloudflare Tunnel):
+
+```yaml
+services:
+  platform-visualizer-demo:
+    image: ghcr.io/victorohrn/platform-visualizer:latest
+    ports:
+      - "127.0.0.1:4680:4680"
+    environment:
+      PV_DEMO_MODE: "true"
+      HOST: "0.0.0.0"
+      PORT: "4680"
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+    restart: unless-stopped
+```
+
+For public internet exposure, put a reverse proxy (Caddy, nginx, Traefik, or Cloudflare) in front of `127.0.0.1:4680` with TLS, per-IP request rate limiting, and connection limits on `/api/events`. Because demo mode never makes outbound requests, you can also attach the container to an `internal: true` Docker network (or block egress with a Kubernetes `NetworkPolicy`).

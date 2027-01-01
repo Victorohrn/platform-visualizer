@@ -4,10 +4,11 @@ import {
   hasMonitoringRole,
   type MonitoringRole,
 } from '../shared/monitoring.ts';
-import { isEnterpriseMode } from './crypto.ts';
+import { assertStartupDemoPolicy, isDemoMode, isEnterpriseMode } from './crypto.ts';
 
 export type AuthConfig =
   | { mode: 'loopback' }
+  | { mode: 'demo' }
   | { mode: 'password'; password: string }
   | {
       mode: 'proxy';
@@ -173,6 +174,8 @@ export function assertStartupRemediationAuthPolicy(
 }
 
 export function parseAuthConfig(env: NodeJS.ProcessEnv, host: string): AuthConfig {
+  assertStartupDemoPolicy(env);
+  const demo = isDemoMode(env);
   const enterprise = isEnterpriseMode(env);
   const rawMode = env.AUTH_MODE?.trim().toLowerCase() || undefined;
   const password = env.PLATFORM_PASSWORD || undefined;
@@ -180,6 +183,15 @@ export function parseAuthConfig(env: NodeJS.ProcessEnv, host: string): AuthConfi
   const rawSharedSecret = env.AUTH_PROXY_SHARED_SECRET?.trim() || undefined;
   const rawSharedSecretHeader = env.AUTH_PROXY_SHARED_SECRET_HEADER?.trim() || undefined;
   const rawRoleMap = env.AUTH_PROXY_ROLE_MAP?.trim() || undefined;
+
+  if (demo) {
+    if (password || rawHeader || rawSharedSecret || (rawMode && rawMode !== 'demo')) {
+      throw new Error(
+        'PV_DEMO_MODE=true runs as an unauthenticated read-only public sandbox and cannot be combined with PLATFORM_PASSWORD, AUTH_PROXY_HEADER, AUTH_PROXY_SHARED_SECRET, or another AUTH_MODE.',
+      );
+    }
+    return { mode: 'demo' };
+  }
   const allowNoProxySecret =
     !enterprise && env.AUTH_PROXY_ALLOW_INSECURE_NO_SECRET?.trim().toLowerCase() === 'true';
   const allowSharedPasswordOffLoopback =
@@ -402,6 +414,14 @@ export function resolveActor(
         roles: ['admin', 'approver', 'operator', 'auditor', 'viewer'],
         authMode: 'loopback',
         verifiedIdentity: true,
+      };
+    case 'demo':
+      return {
+        actor: 'demo-visitor',
+        role: 'auditor',
+        roles: ['auditor', 'viewer'],
+        authMode: 'demo',
+        verifiedIdentity: false,
       };
     case 'password':
       return {

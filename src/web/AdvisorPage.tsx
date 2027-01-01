@@ -63,9 +63,10 @@ interface Props {
   entities: Map<string, Entity>;
   access: Access;
   connectors: ConnectorInfo[];
+  demoMode?: boolean;
 }
 
-export function AdvisorPage({ entities, access, connectors }: Props) {
+export function AdvisorPage({ entities, access, connectors, demoMode = false }: Props) {
   const [config, setConfig] = useState<AdvisorConfigInfo>();
   const [report, setReport] = useState<AdvisorReport | null>(null);
   const [detection, setDetection] = useState<PlatformDetection>();
@@ -121,7 +122,7 @@ export function AdvisorPage({ entities, access, connectors }: Props) {
   const identityById = useMemo(() => new Map(access.identities.map((identity) => [identity.id, identity])), [access.identities]);
   const scopeNameById = useMemo(() => new Map(access.scopes.map((scope) => [scope.id, scope.name])), [access.scopes]);
 
-  const canAnalyze = Boolean(config?.configured) && !analyzing && !loading && selectedFrameworks.length > 0 && pillars.length > 0;
+  const canAnalyze = !demoMode && Boolean(config?.configured) && !analyzing && !loading && selectedFrameworks.length > 0 && pillars.length > 0;
 
   const resetFilters = () => {
     setSeverityFilter('all');
@@ -198,12 +199,24 @@ export function AdvisorPage({ entities, access, connectors }: Props) {
         </div>
         <div className="advisor-actions">
           {(config?.configured || report) && (
-            <button type="button" className="button" disabled={loading} onClick={() => setConfiguring(true)}>
+            <button
+              type="button"
+              className="button"
+              disabled={loading || demoMode}
+              title={demoMode ? 'Disabled in read-only demo mode' : undefined}
+              onClick={() => setConfiguring(true)}
+            >
               <SlidersHorizontal size={15} aria-hidden />
               Configure AI
             </button>
           )}
-          <button type="button" className="button primary" disabled={!canAnalyze} onClick={() => void runAnalysis()}>
+          <button
+            type="button"
+            className="button primary"
+            disabled={!canAnalyze}
+            title={demoMode ? 'Disabled in read-only demo mode' : undefined}
+            onClick={() => void runAnalysis()}
+          >
             {analyzing ? (
               <RefreshCw size={15} aria-hidden className="spinning" />
             ) : (
@@ -219,6 +232,8 @@ export function AdvisorPage({ entities, access, connectors }: Props) {
           <span className={`advisor-dot${config?.configured ? ' ready' : ''}`} aria-hidden />
           {loading ? (
             'Checking AI configuration…'
+          ) : demoMode ? (
+            'Read-only demo mode — showing preloaded sample recommendations (external AI calls disabled).'
           ) : config?.configured ? (
             <>
               <strong>{AI_PROVIDERS[config.provider].label}</strong>
@@ -340,7 +355,8 @@ export function AdvisorPage({ entities, access, connectors }: Props) {
               <button
                 type="button"
                 className="button"
-                disabled={clearing || analyzing}
+                disabled={clearing || analyzing || demoMode}
+                title={demoMode ? 'Disabled in read-only demo mode' : undefined}
                 onClick={() => void clearReport()}
               >
                 <Trash2 size={14} aria-hidden />

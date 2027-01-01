@@ -57,7 +57,7 @@ export function LicenseStatusCard({ license }: { license: LicenseStatus }) {
         </h2>
         <div className="advisor-tags">
           <span className={`tag ${license.edition === 'enterprise' ? 'up' : ''}`}>{editionLabel} edition</span>
-          <span className={`tag ${stateMeta.tone}`}>{stateMeta.label}</span>
+          {license.state !== 'community' && <span className={`tag ${stateMeta.tone}`}>{stateMeta.label}</span>}
         </div>
       </div>
 
@@ -187,12 +187,14 @@ export function MonitoringSettingsCard({
   connectorsCount,
   canEdit,
   actorRole,
+  demoMode = false,
   onSaved,
 }: {
   config: MonitoringConfig;
   connectorsCount: number;
   canEdit: boolean;
   actorRole: MonitoringRole;
+  demoMode?: boolean;
   onSaved(config: MonitoringConfig): void;
 }) {
   const [enabled, setEnabled] = useState(config.enabled);
@@ -320,7 +322,9 @@ export function MonitoringSettingsCard({
 
       {!canEdit && (
         <p className="warning">
-          Admin role required to edit monitoring settings (current role: {actorRole}). Showing read-only configuration.
+          {demoMode
+            ? 'Read-only demo mode: monitoring and remediation settings are locked.'
+            : `Admin role required to edit monitoring settings (current role: ${actorRole}). Showing read-only configuration.`}
         </p>
       )}
 

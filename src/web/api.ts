@@ -68,7 +68,8 @@ export interface MonitoringActor {
   actor: string;
   role: MonitoringRole;
   roles?: readonly MonitoringRole[];
-  authMode: 'loopback' | 'password' | 'proxy' | 'token' | 'system';
+  authMode: 'loopback' | 'password' | 'proxy' | 'demo' | 'token' | 'system';
+  demoMode?: boolean;
 }
 
 export function monitoringActorHasRole(actor: MonitoringActor | undefined, required: MonitoringRole): boolean {
@@ -151,6 +152,7 @@ export interface Platform {
   connectors: ConnectorInfo[];
   incidents: Incident[];
   license?: LicenseStatus;
+  demoMode: boolean;
 }
 
 const oldIfSame = <T,>(old: T | undefined, next: T): T => (old && JSON.stringify(old) === JSON.stringify(next) ? old : next);
@@ -187,6 +189,7 @@ export function usePlatform(): { platform: Platform | undefined; offline: boolea
       connectors,
       incidents: oldIfSame(old?.incidents, incidents),
       license: oldIfSame(old?.license, license),
+      demoMode: Boolean(actor?.demoMode || license?.demoMode),
     }));
     setOffline(false);
   }, []);

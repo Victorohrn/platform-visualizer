@@ -17,6 +17,7 @@ import { messageOf, snapshotSchema, type Config, type ConnectorDefinition, type 
 import {
   assertAllowedEnvSecretRef,
   hashPushToken,
+  isDemoMode,
   isEncryptedSecret,
   isEnvReference,
   isHashedPushToken,
@@ -24,6 +25,7 @@ import {
   secretStoragePolicy,
   verifyHashedPushToken,
 } from './crypto.ts';
+import { DEMO_READ_ONLY_ERROR } from './demo.ts';
 import { isLocalHostAccessAllowed } from './egress.ts';
 import type { K8sClientFactory } from './monitoring/agent.ts';
 import {
@@ -96,6 +98,7 @@ export class ConflictError extends Error {}
 
 export interface PlatformOptions {
   auth?: AuthConfig;
+  demoMode?: boolean;
   advisorFetch?: typeof fetch;
   monitoring?: {
     fetch?: typeof fetch;
@@ -112,6 +115,7 @@ interface Run {
 
 export class Platform {
   readonly events = new EventEmitter();
+  readonly demoMode: boolean;
   private readonly runs = new Map<string, Run>();
   private readonly store: Store;
   private readonly advisor: Advisor;
@@ -127,6 +131,7 @@ export class Platform {
   constructor(store: Store, types: Map<string, ConnectorDefinition>, options: PlatformOptions = {}) {
     this.store = store;
     this.types = types;
+    this.demoMode = options.demoMode ?? isDemoMode();
     for (const [type, def] of types) {
       this.store.registerSecretKeys(
         type,
@@ -162,6 +167,9 @@ export class Platform {
 
   start() {
     this.stopping = false;
+    if (this.demoMode) {
+      return;
+    }
     this.monitor.start();
     this.syncDue();
     this.timer = setInterval(() => this.syncDue(), SCHEDULER_TICK_MS);
@@ -231,6 +239,7 @@ export class Platform {
   }
 
   async analyzeWithAdvisor(request: AnalyzeRequest) {
+    if (this.demoMode) throw new ForbiddenError(DEMO_READ_ONLY_ERROR);
     try {
       return await this.advisor.analyze(request);
     } catch (error) {
@@ -353,6 +362,7 @@ export class Platform {
   }
 
   async scanMonitoring(actor?: ActorContext) {
+    if (this.demoMode) throw new ForbiddenError(DEMO_READ_ONLY_ERROR);
     try {
       return await this.monitor.scan(actor);
     } catch (error) {
@@ -365,6 +375,7 @@ export class Platform {
   }
 
   async triggerTroubleshooting(input: TriggerTroubleshootingInput, actor?: ActorContext) {
+    if (this.demoMode) throw new ForbiddenError(DEMO_READ_ONLY_ERROR);
     try {
       return await this.monitor.triggerTroubleshooting(input, actor);
     } catch (error) {
@@ -373,6 +384,7 @@ export class Platform {
   }
 
   async approveRemediation(incidentId: string, input: ApproveRemediationInput, actor?: ActorContext) {
+    if (this.demoMode) throw new ForbiddenError(DEMO_READ_ONLY_ERROR);
     try {
       return await this.monitor.approveRemediation(incidentId, input, actor);
     } catch (error) {
@@ -433,7 +445,7 @@ export class Platform {
   }
 
   async suggestions(): Promise<ConnectorSuggestion[]> {
-    if (!isLocalHostAccessAllowed()) {
+    if (this.demoMode || !isLocalHostAccessAllowed()) {
       return [];
     }
     const now = Date.now();
@@ -597,7 +609,7 @@ export class Platform {
   }
 
   sync(id: string): Promise<void> {
-    if (this.stopping) return Promise.resolve();
+    if (this.stopping || this.demoMode) return Promise.resolve();
     const running = this.runs.get(id);
     if (running) return running.done;
     const connector = this.store.get(id);

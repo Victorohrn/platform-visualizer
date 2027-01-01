@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { AI_PROVIDERS, type AiProviderId, type StoredAdvisorConfig } from '../shared/advisor.ts';
-import { assertAllowedEnvSecretRef, isEnterpriseMode } from './crypto.ts';
+import { assertAllowedEnvSecretRef, isDemoMode, isEnterpriseMode } from './crypto.ts';
 import { assertSafeHostname } from './egress.ts';
 import { HttpError, request } from './io.ts';
 
@@ -157,6 +157,7 @@ const MAX_AI_RESPONSE_BYTES = 512 * 1024;
 const LOOPBACK_AI_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
 export function isAiDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (isDemoMode(env)) return true;
   return env.AI_DISABLED?.trim().toLowerCase() === 'true';
 }
 
@@ -177,6 +178,9 @@ function parseAllowedAiOrigins(env: NodeJS.ProcessEnv = process.env): Set<string
 }
 
 export function assertSafeAiUrl(rawUrl: string, env: NodeJS.ProcessEnv = process.env): void {
+  if (isDemoMode(env)) {
+    throw new AiError('External AI calls are disabled in PV_DEMO_MODE=true.');
+  }
   if (isAiDisabled(env)) {
     throw new AiError('AI features are disabled by AI_DISABLED=true.');
   }
