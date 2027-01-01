@@ -2,6 +2,7 @@
 // Licensed under the Platform Visualizer Commercial License (see ee/LICENSE).
 
 import type { Access } from '../src/shared/access.ts';
+import { COMPLIANCE_FRAMEWORKS, type ComplianceFramework } from '../src/shared/ee.ts';
 import type { LicenseStatus } from '../src/shared/license.ts';
 import {
   KINDS,
@@ -24,8 +25,7 @@ import {
   type SinglePointOfFailure,
 } from './analysis.ts';
 
-export const COMPLIANCE_FRAMEWORKS = ['all', 'nis2', 'iso27001', 'soc2'] as const;
-export type ComplianceFramework = (typeof COMPLIANCE_FRAMEWORKS)[number];
+export { COMPLIANCE_FRAMEWORKS, type ComplianceFramework };
 export type SpecificComplianceFramework = Exclude<ComplianceFramework, 'all'>;
 
 export const COMPLIANCE_EVIDENCE_DISCLAIMER =
@@ -173,6 +173,41 @@ function selectFrameworks(framework: ComplianceFramework): SpecificComplianceFra
   }
 }
 
+/** For controls that only see Platform Visualizer itself, so nobody reads them as organization-wide evidence. */
+function selfPostureEvidence(subject: string, evidence: string): string {
+  return `Scope: Platform Visualizer's own ${subject} only, not organization-wide verification. ${evidence}`;
+}
+
+export type AuthPosture = 'configured' | 'local_only' | 'demo' | 'unconfigured';
+
+export function authPosture(authMode: string): AuthPosture {
+  switch (authMode) {
+    case 'proxy':
+    case 'password':
+      return 'configured';
+    case 'loopback':
+      return 'local_only';
+    case 'demo':
+      return 'demo';
+    default:
+      return 'unconfigured';
+  }
+}
+
+const DEMO_EVIDENCE_GAP =
+  'Demo mode serves synthetic topology and access data, which is not production audit evidence. Connect live sources and export again.';
+
+/** Synthetic data cannot support a positive readiness claim. */
+function withoutDemoClaims(
+  controls: ComplianceControlAssessment[],
+  demoMode: boolean,
+): ComplianceControlAssessment[] {
+  if (!demoMode) return controls;
+  return controls.map((control) =>
+    control.status === 'observed' ? { ...control, status: 'attention_needed', gap: DEMO_EVIDENCE_GAP } : control,
+  );
+}
+
 function summarizeControls(
   controls: readonly ComplianceControlAssessment[],
 ): ComplianceFrameworkAssessment['summary'] {
@@ -271,16 +306,12 @@ function evaluateAuditIntegrityControl(facts: FrameworkEvaluationFacts): {
   gap?: string;
 } {
   const totalChecked = facts.auditIntegrity.checked + facts.auditIntegrity.denialsChecked;
-  const chainSummary = `Audit chain valid=${facts.auditIntegrity.valid} (${facts.auditIntegrity.checked} entries), denials chain valid=${facts.auditIntegrity.denialsValid} (${facts.auditIntegrity.denialsChecked} entries), HMAC keyed=${facts.auditHmacKeyed}.`;
+  const chainSummary = selfPostureEvidence(
+    'audit log',
+    `Audit chain valid=${facts.auditIntegrity.valid} (${facts.auditIntegrity.checked} entries), denials chain valid=${facts.auditIntegrity.denialsValid} (${facts.auditIntegrity.denialsChecked} entries), HMAC keyed=${facts.auditHmacKeyed}.`,
+  );
 
-  if (totalChecked === 0) {
-    return {
-      status: 'not_configured',
-      evidence: `No audit or authorization-denial entries have been recorded yet. ${chainSummary}`,
-      gap: 'Enable authentication and generate auditable activity so tamper-evident audit chains can be verified.',
-    };
-  }
-
+  // Checked before the empty case: a wiped log also has zero entries.
   if (!facts.auditIntegrityValid) {
     return {
       status: 'attention_needed',
@@ -289,11 +320,19 @@ function evaluateAuditIntegrityControl(facts: FrameworkEvaluationFacts): {
     };
   }
 
+  if (totalChecked === 0) {
+    return {
+      status: 'not_configured',
+      evidence: `${chainSummary} No audit or authorization-denial entries have been recorded yet.`,
+      gap: 'Enable authentication and generate auditable activity so tamper-evident audit chains can be verified.',
+    };
+  }
+
   if (!facts.auditHmacKeyed) {
     return {
       status: 'attention_needed',
       evidence: chainSummary,
-      gap: 'Configure an encryption/HMAC key (PV_ENCRYPTION_KEY or dedicated audit HMAC key) so the audit chain is cryptographically keyed.',
+      gap: 'Configure AUDIT_HMAC_KEY for tamper-evident HMAC audit chaining.',
     };
   }
 
@@ -308,24 +347,26 @@ function evaluateCryptographyControl(facts: FrameworkEvaluationFacts): {
   evidence: string;
   gap?: string;
 } {
-  const evidence = `Encryption at rest=${facts.posture.encryptionAtRest}, HMAC-keyed audit chain=${facts.auditHmacKeyed}.`;
+  const evidence = selfPostureEvidence(
+    'stored credentials and audit log',
+    `Encryption at rest=${facts.posture.encryptionAtRest}, HMAC-keyed audit chain=${facts.auditHmacKeyed}.`,
+  );
 
   if (!facts.posture.encryptionAtRest && !facts.auditHmacKeyed) {
     return {
       status: 'not_configured',
       evidence,
-      gap: 'Configure PV_ENCRYPTION_KEY to enable AES-256-GCM credential encryption at rest and HMAC-keyed audit chains.',
+      gap: 'Configure PV_ENCRYPTION_KEY for AES-256-GCM encryption at rest and AUDIT_HMAC_KEY for tamper-evident HMAC audit chaining.',
     };
   }
 
   if (!facts.posture.encryptionAtRest || !facts.auditHmacKeyed) {
-    const missing = !facts.posture.encryptionAtRest
-      ? 'credential encryption at rest'
-      : 'HMAC-keyed audit chain signing';
     return {
       status: 'attention_needed',
       evidence,
-      gap: `Enable ${missing} to complete cryptographic protection of stored secrets and audit trails.`,
+      gap: !facts.posture.encryptionAtRest
+        ? 'Configure PV_ENCRYPTION_KEY for AES-256-GCM encryption at rest.'
+        : 'Configure AUDIT_HMAC_KEY for tamper-evident HMAC audit chaining.',
     };
   }
 
@@ -409,7 +450,7 @@ function evaluateFramework(
                 evidence: `Discovered ${facts.internalEntities} internal asset(s) across ${facts.posture.connectorCount} connector(s); ${facts.internetExposedCount} internet-exposed entity/entities, 0 critical exposure paths, 0 down assets.`,
               };
 
-      const controls: ComplianceControlAssessment[] = [
+      const controls = withoutDemoClaims([
         riskVisibility,
         {
           id: 'NIS2-Art21-2b',
@@ -431,7 +472,7 @@ function evaluateFramework(
           title: 'Access control policies and least-privilege entitlement hygiene',
           ...accessEval,
         },
-      ];
+      ], facts.posture.demoMode);
 
       return {
         framework: 'nis2',
@@ -476,7 +517,7 @@ function evaluateFramework(
                 evidence: `Catalogued ${facts.internalEntities} live internal asset(s) across ${facts.posture.connectorCount} connector(s) with 0 down assets.`,
               };
 
-      const controls: ComplianceControlAssessment[] = [
+      const controls = withoutDemoClaims([
         assetInventoryControl,
         {
           id: 'ISO27001-A.5.15',
@@ -503,7 +544,7 @@ function evaluateFramework(
           title: 'Use of cryptography',
           ...cryptoEval,
         },
-      ];
+      ], facts.posture.demoMode);
 
       return {
         framework: 'iso27001',
@@ -515,26 +556,30 @@ function evaluateFramework(
     }
 
     case 'soc2': {
-      const authUnconfigured =
-        facts.posture.demoMode ||
-        facts.posture.authMode === 'none' ||
-        facts.posture.authMode === 'unknown';
+      const auth = facts.posture.demoMode ? 'demo' : authPosture(facts.posture.authMode);
+      const postureEvidence = selfPostureEvidence(
+        'login and hardening',
+        `authMode=${facts.posture.authMode}, enterpriseMode=${facts.posture.enterpriseMode}, encryptionAtRest=${facts.posture.encryptionAtRest}, demoMode=${facts.posture.demoMode}.`,
+      );
 
-      const logicalAccessPosture: ComplianceControlAssessment = authUnconfigured
+      const logicalAccessPosture: ComplianceControlAssessment = auth === 'demo' || auth === 'unconfigured'
         ? {
             id: 'SOC2-CC6.1',
             title: 'Logical access security and hardened platform posture',
             status: 'not_configured',
-            evidence: `authMode=${facts.posture.authMode}, enterpriseMode=${facts.posture.enterpriseMode}, encryptionAtRest=${facts.posture.encryptionAtRest}, demoMode=${facts.posture.demoMode}.`,
+            evidence: postureEvidence,
             gap: 'Enable authenticated access (auth proxy or strong password auth), disable demo mode, and enable enterprise mode with encryption at rest.',
           }
-        : !facts.posture.enterpriseMode || !facts.posture.encryptionAtRest
+        : auth === 'local_only' || !facts.posture.enterpriseMode || !facts.posture.encryptionAtRest
           ? {
               id: 'SOC2-CC6.1',
               title: 'Logical access security and hardened platform posture',
               status: 'attention_needed',
-              evidence: `authMode=${facts.posture.authMode}, enterpriseMode=${facts.posture.enterpriseMode}, encryptionAtRest=${facts.posture.encryptionAtRest}.`,
+              evidence: postureEvidence,
               gap: [
+                auth === 'local_only'
+                  ? 'Loopback mode is local-only and has no login. Configure an auth proxy or password.'
+                  : null,
                 !facts.posture.enterpriseMode ? 'Enable PV_ENTERPRISE_MODE=true for production hardening.' : null,
                 !facts.posture.encryptionAtRest ? 'Configure PV_ENCRYPTION_KEY for credential encryption at rest.' : null,
               ]
@@ -545,10 +590,10 @@ function evaluateFramework(
               id: 'SOC2-CC6.1',
               title: 'Logical access security and hardened platform posture',
               status: 'observed',
-              evidence: `authMode=${facts.posture.authMode}, enterpriseMode=true, encryptionAtRest=true, demoMode=false.`,
+              evidence: postureEvidence,
             };
 
-      const controls: ComplianceControlAssessment[] = [
+      const controls = withoutDemoClaims([
         logicalAccessPosture,
         {
           id: 'SOC2-CC6.3',
@@ -570,7 +615,7 @@ function evaluateFramework(
           title: 'Availability and recovery resilience (Dependency SPOF analysis)',
           ...resilienceEval,
         },
-      ];
+      ], facts.posture.demoMode);
 
       return {
         framework: 'soc2',

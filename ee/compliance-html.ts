@@ -4,10 +4,11 @@
 import type { Severity } from '../src/shared/access.ts';
 import { KINDS, LAYER_NAMES, RELATIONS, type Status } from '../src/shared/model.ts';
 import type { CriticalTargetReason, ExposureReason } from './analysis.ts';
-import type {
-  ComplianceControlStatus,
-  ComplianceExportBundle,
-  ComplianceFramework,
+import {
+  authPosture,
+  type ComplianceControlStatus,
+  type ComplianceExportBundle,
+  type ComplianceFramework,
 } from './compliance.ts';
 
 export const COMPLIANCE_HTML_CSP =
@@ -53,6 +54,24 @@ function controlStatusMeta(status: ComplianceControlStatus): { label: string; ba
       return { label: 'NOT CONFIGURED', badgeClass: 'badge-muted' };
     default: {
       const _exhaustive: never = status;
+      return _exhaustive;
+    }
+  }
+}
+
+function authModeMeta(authMode: string): { label: string; badgeClass: string } {
+  const posture = authPosture(authMode);
+  switch (posture) {
+    case 'configured':
+      return { label: 'CONFIGURED', badgeClass: 'badge-ok' };
+    case 'local_only':
+      return { label: 'LOCAL ONLY', badgeClass: 'badge-warn' };
+    case 'demo':
+      return { label: 'DEMO', badgeClass: 'badge-warn' };
+    case 'unconfigured':
+      return { label: 'UNCONFIGURED', badgeClass: 'badge-warn' };
+    default: {
+      const _exhaustive: never = posture;
       return _exhaustive;
     }
   }
@@ -440,13 +459,13 @@ function renderSpofSection(bundle: ComplianceExportBundle): string {
   <tbody>
     ${singlePointsOfFailure
       .map((spof) => {
-        const affectedPreview = spof.affectedEntities
-          .slice(0, 8)
+        const shown = spof.affectedEntities.slice(0, 8);
+        const affectedPreview = shown
           .map((item) => `${escapeHtml(item.name)} (${escapeHtml(item.impact)})`)
           .join(', ');
         const remainder =
-          spof.affectedEntities.length > 8
-            ? ` <span class="muted">+${spof.affectedEntities.length - 8} more</span>`
+          spof.blastRadius > shown.length
+            ? ` <span class="muted">+${spof.blastRadius - shown.length} more</span>`
             : '';
         return `<tr>
   <td><strong>${escapeHtml(spof.name)}</strong><div class="mono muted">${escapeHtml(spof.id)}</div></td>
@@ -706,6 +725,7 @@ function renderAssetInventorySection(bundle: ComplianceExportBundle): string {
  */
 export function renderComplianceReportHtml(bundle: ComplianceExportBundle): string {
   const { summary, auditIntegrity, posture } = bundle;
+  const authMeta = authModeMeta(posture.authMode);
   const auditOverallOk = auditIntegrity.valid && auditIntegrity.denialsValid;
 
   return `<!DOCTYPE html>
@@ -809,7 +829,7 @@ export function renderComplianceReportHtml(bundle: ComplianceExportBundle): stri
           <tr>
             <td>Authentication Mode</td>
             <td class="mono">${escapeHtml(posture.authMode)}</td>
-            <td>${renderBadge(posture.authMode === 'none' || posture.authMode === 'unknown' ? 'UNCONFIGURED' : 'CONFIGURED', posture.authMode === 'none' || posture.authMode === 'unknown' ? 'badge-warn' : 'badge-ok')}</td>
+            <td>${renderBadge(authMeta.label, authMeta.badgeClass)}</td>
           </tr>
           <tr>
             <td>Demo Mode</td>

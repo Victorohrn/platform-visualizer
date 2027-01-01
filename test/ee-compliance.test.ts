@@ -228,12 +228,130 @@ describe('ee/analysis helpers', () => {
 
     assert.equal(exposed.get('ing-edge'), 'both');
     assert.equal(exposed.get('dns-public'), 'perimeter_kind');
-    assert.equal(exposed.get('app-gateway'), 'external_link');
+    assert.equal(exposed.has('app-gateway'), false, 'an outbound call to a partner API exposes nothing');
     assert.equal(exposed.has('net-internet'), false);
     assert.equal(exposed.has('ext-partner'), false);
     assert.equal(exposed.has('app-orders'), false);
     assert.equal(exposed.has('db-orders'), false);
-    assert.equal(exposed.size, 3);
+    assert.equal(exposed.size, 2);
+  });
+
+  test('detectInternetExposure counts external hosts only when a public one connects in', () => {
+    const reasonFor = (peer: Partial<Entity> & Pick<Entity, 'kind' | 'name'>, direction: 'in' | 'out') => {
+      const topology: Topology = {
+        entities: [makeEntity({ id: 'app', kind: 'app', name: 'App' }), makeEntity({ id: 'peer', ...peer })],
+        links: [
+          direction === 'in'
+            ? makeLink({ id: 'l', from: 'peer', to: 'app', relation: 'connects_to' })
+            : makeLink({ id: 'l', from: 'app', to: 'peer', relation: 'connects_to' }),
+        ],
+      };
+      return detectInternetExposure(topology).get('app');
+    };
+
+    assert.equal(reasonFor({ kind: 'internet', name: 'Internet' }, 'in'), 'external_link');
+    assert.equal(reasonFor({ kind: 'internet', name: 'Internet' }, 'out'), 'external_link');
+
+    for (const name of ['10.0.0.7', '203.0.113.9', 'api.partner.example']) {
+      assert.equal(reasonFor({ kind: 'external', name }, 'out'), undefined, `outbound to ${name}`);
+    }
+    for (const name of ['203.0.113.9', '203.0.113.9:443', '172.32.0.1', '2001:db8::1', 'api.partner.example', 'internal.example']) {
+      assert.equal(reasonFor({ kind: 'external', name }, 'in'), 'external_link', `inbound from ${name}`);
+    }
+    for (const name of [
+      '10.0.0.7', '10.0.0.7:5432', '10.0.0.0/8', '172.16.3.4', '172.31.255.1', '192.168.1.1', '127.0.0.1', '169.254.1.1',
+      'fd12::1', 'fe80::1', 'fe80::1%eth0', '::1', '[::1]', '::ffff:10.0.0.7',
+      'localhost', 'nas.local', 'db.corp.internal', 'DB.Corp.Internal.', 'printer.lan',
+    ]) {
+      assert.equal(reasonFor({ kind: 'external', name }, 'in'), undefined, `inbound from ${name}`);
+    }
+
+    assert.equal(reasonFor({ kind: 'external', name: 'Partner', addresses: ['10.0.0.7', 'fd12::1'] }, 'in'), undefined);
+    assert.equal(
+      reasonFor({ kind: 'external', name: 'Partner', addresses: ['10.0.0.7', '203.0.113.9'] }, 'in'),
+      'external_link',
+      'one public address is enough',
+    );
+  });
+
+  test('detectSinglePointsOfFailure caps the listed entities at 25 and keeps exact counts', () => {
+    const hard = Array.from({ length: 20 }, (_, i) => `hard-${String(i).padStart(2, '0')}`);
+    const soft = Array.from({ length: 30 }, (_, i) => `a-soft-${String(i).padStart(2, '0')}`);
+    const topology: Topology = {
+      entities: [
+        makeEntity({ id: 'db', kind: 'database', name: 'Shared DB' }),
+        ...[...soft, ...hard].reverse().map((id) => makeEntity({ id, kind: 'app', name: id })),
+      ],
+      links: [
+        ...hard.map((id) => makeLink({ id: `l-${id}`, from: id, to: 'db', relation: 'depends_on' })),
+        ...soft.map((id) =>
+          makeLink({ id: `l-${id}`, from: id, to: 'db', relation: 'connects_to', evidence: 'observed' }),
+        ),
+      ],
+    };
+    const [spof] = detectSinglePointsOfFailure(topology);
+    assert.ok(spof);
+    assert.deepEqual([spof.downCount, spof.atRiskCount, spof.blastRadius], [20, 30, 50]);
+    assert.deepEqual(spof.affectedEntities.map((e) => e.id), [...hard, ...soft.slice(0, 5)]);
+
+    const html = renderComplianceReportHtml(
+      buildComplianceExport({
+        generatedAt: '2027-01-01T12:00:00.000Z',
+        license: makeLicense(),
+        topology,
+        access: makeSampleAccess(),
+        auditIntegrity: { valid: true, checked: 1, keyed: true, denialsValid: true, denialsChecked: 0 },
+      }),
+    );
+    assert.ok(html.includes('+42 more'), 'the report counts entities beyond the cap');
+  });
+
+  test('detectCriticalPaths stays fast on a large dense graph and bounds path length', () => {
+    const size = 3_000;
+    const entities = Array.from({ length: size }, (_, i) => makeEntity({ id: `n${i}`, kind: 'ingress', name: `n${i}` }));
+    const links = entities.flatMap((_, i) =>
+      Array.from({ length: 20 }, (_, j) =>
+        makeLink({ id: `l${i}-${j}`, from: `n${i}`, to: `n${(i + j + 1) % size}`, relation: 'routes_to' }),
+      ),
+    );
+    // Reachable from nothing, so without a work limit every entrypoint would walk the whole graph.
+    entities.push(makeEntity({ id: 'lonely-db', kind: 'database', name: 'Lonely DB' }));
+    const exposed = new Map(entities.slice(0, size).map((e) => [e.id, 'perimeter_kind' as const]));
+    const started = performance.now();
+    assert.deepEqual(detectCriticalPaths({ entities, links }, exposed, []), []);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 2_000, `took ${Math.round(elapsed)} ms`);
+
+    const chain = Array.from({ length: 40 }, (_, i) => makeEntity({ id: `c${i}`, kind: 'database', name: `c${i}` }));
+    const chainLinks = chain
+      .slice(1)
+      .map((e, i) => makeLink({ id: `cl${i}`, from: `c${i}`, to: e.id, relation: 'depends_on' }));
+    const chainPaths = detectCriticalPaths(
+      { entities: chain, links: chainLinks },
+      new Map([['c0', 'external_link' as const]]),
+      [],
+      100,
+    );
+    assert.equal(chainPaths.length, 25);
+    assert.equal(Math.max(...chainPaths.map((p) => p.hops)), 25);
+  });
+
+  test('detectCriticalPaths keeps the heaviest targets of an entrypoint when it reaches the cap', () => {
+    const dbs = Array.from({ length: 10 }, (_, i) => makeEntity({ id: `db${i}`, kind: 'database', name: `db${i}` }));
+    const topology: Topology = {
+      entities: [
+        makeEntity({ id: 'ing', kind: 'ingress', name: 'ing' }),
+        makeEntity({ id: 'app', kind: 'app', name: 'app' }),
+        ...dbs,
+      ],
+      links: [
+        ...dbs.slice(0, 9).map((db) => makeLink({ id: db.id, from: 'ing', to: db.id, relation: 'connects_to', evidence: 'observed' })),
+        makeLink({ id: 'ing-app', from: 'ing', to: 'app', relation: 'routes_to' }),
+        makeLink({ id: 'app-db9', from: 'app', to: 'db9', relation: 'depends_on' }),
+      ],
+    };
+    const paths = detectCriticalPaths(topology, detectInternetExposure(topology), detectSinglePointsOfFailure(topology), 1);
+    assert.deepEqual(paths.map((p) => p.targetId), ['db9']);
   });
 
   test('detectSinglePointsOfFailure computes accurate blast radius, respects redundancy, and excludes outside kinds', () => {
@@ -423,7 +541,7 @@ describe('ee/compliance bundle builder', () => {
     assert.equal(bundle.framework, 'all');
     assert.equal(bundle.disclaimer, COMPLIANCE_EVIDENCE_DISCLAIMER);
     assert.match(bundle.disclaimer, /not a legal compliance certification/i);
-    assert.equal(bundle.summary.internetExposedEntities, 3);
+    assert.equal(bundle.summary.internetExposedEntities, 2);
     assert.equal(bundle.summary.spofCount, 4);
     assert.equal(bundle.summary.excessiveAccessFindings, bundle.accessAudit.severitySummary.total);
     assert.equal(bundle.summary.highSeverityAccessFindings, bundle.accessAudit.severitySummary.high);
@@ -634,6 +752,118 @@ describe('ee/compliance bundle builder', () => {
       for (const control of fw.controls) {
         assert.equal(control.status, 'observed');
         assert.equal(control.gap, undefined);
+      }
+    }
+  });
+});
+
+describe('ee/compliance honesty', () => {
+  const hardened: CompliancePosture = {
+    enterpriseMode: true,
+    authMode: 'proxy',
+    encryptionAtRest: true,
+    auditHmacKeyed: true,
+    demoMode: false,
+    connectorCount: 2,
+    accessCoverageCount: 1,
+  };
+  const intact = { valid: true, checked: 10, keyed: true, denialsValid: true, denialsChecked: 2 };
+  const exportWith = (
+    posture: Partial<CompliancePosture> = {},
+    auditIntegrity: Partial<ComplianceExportInput['auditIntegrity']> = {},
+  ) =>
+    buildComplianceExport({
+      generatedAt: '2027-01-01T12:00:00.000Z',
+      license: makeLicense(),
+      topology: {
+        entities: [
+          makeEntity({ id: 'app', kind: 'app', name: 'App' }),
+          makeEntity({ id: 'vm-1', kind: 'vm', name: 'VM 1' }),
+          makeEntity({ id: 'vm-2', kind: 'vm', name: 'VM 2' }),
+        ],
+        links: [
+          makeLink({ id: 'l1', from: 'app', to: 'vm-1', relation: 'runs_on', redundant: 'pool' }),
+          makeLink({ id: 'l2', from: 'app', to: 'vm-2', relation: 'runs_on', redundant: 'pool' }),
+        ],
+      },
+      access: { sources: ['k8s'], identities: [], scopes: [], grants: [] },
+      auditIntegrity: { ...intact, ...auditIntegrity },
+      posture: { ...hardened, ...posture },
+    });
+  const controlsOf = (bundle: ReturnType<typeof exportWith>) => bundle.frameworks.flatMap((f) => f.controls);
+  const control = (bundle: ReturnType<typeof exportWith>, id: string) => {
+    const found = controlsOf(bundle).find((c) => c.id === id);
+    assert.ok(found, id);
+    return found;
+  };
+  const AUDIT_CONTROLS = ['NIS2-Art21-2b', 'ISO27001-A.8.15', 'SOC2-CC7.2'];
+  const CRYPTO_CONTROLS = ['NIS2-Art21-2h', 'ISO27001-A.8.24'];
+
+  test('a broken audit chain needs attention even when it holds zero entries', () => {
+    for (const broken of [{ valid: false }, { denialsValid: false }]) {
+      const bundle = exportWith({}, { checked: 0, denialsChecked: 0, ...broken });
+      for (const id of AUDIT_CONTROLS) {
+        assert.equal(control(bundle, id).status, 'attention_needed');
+        assert.match(control(bundle, id).gap ?? '', /verification failed/);
+      }
+    }
+    assert.equal(control(exportWith({}, { checked: 0, denialsChecked: 0 }), 'NIS2-Art21-2b').status, 'not_configured');
+  });
+
+  test('remediation names AUDIT_HMAC_KEY for HMAC chaining and PV_ENCRYPTION_KEY for encryption at rest', () => {
+    const noHmac = exportWith({ auditHmacKeyed: false }, { keyed: false });
+    for (const id of [...AUDIT_CONTROLS, ...CRYPTO_CONTROLS]) {
+      assert.match(control(noHmac, id).gap ?? '', /AUDIT_HMAC_KEY/);
+      assert.doesNotMatch(control(noHmac, id).gap ?? '', /PV_ENCRYPTION_KEY/);
+    }
+    const noEncryption = exportWith({ encryptionAtRest: false });
+    for (const id of CRYPTO_CONTROLS) {
+      assert.match(control(noEncryption, id).gap ?? '', /PV_ENCRYPTION_KEY for AES-256-GCM/);
+      assert.doesNotMatch(control(noEncryption, id).gap ?? '', /AUDIT_HMAC_KEY/);
+    }
+    const neither = exportWith({ encryptionAtRest: false, auditHmacKeyed: false }, { keyed: false });
+    assert.match(
+      control(neither, 'NIS2-Art21-2h').gap ?? '',
+      /PV_ENCRYPTION_KEY for AES-256-GCM encryption at rest and AUDIT_HMAC_KEY for tamper-evident HMAC/,
+    );
+  });
+
+  test('only proxy and password authentication count as configured', () => {
+    const authRow = (authMode: string) =>
+      /<td>Authentication Mode<\/td>[\s\S]*?<\/tr>/.exec(renderComplianceReportHtml(exportWith({ authMode })))![0];
+    for (const [authMode, label, tone] of [
+      ['proxy', 'CONFIGURED', 'badge-ok'],
+      ['password', 'CONFIGURED', 'badge-ok'],
+      ['loopback', 'LOCAL ONLY', 'badge-warn'],
+      ['demo', 'DEMO', 'badge-warn'],
+      ['none', 'UNCONFIGURED', 'badge-warn'],
+      ['something-new', 'UNCONFIGURED', 'badge-warn'],
+    ] as const) {
+      assert.ok(authRow(authMode).includes(`<span class="badge ${tone}">${label}</span>`), authMode);
+    }
+
+    assert.equal(control(exportWith({ authMode: 'proxy' }), 'SOC2-CC6.1').status, 'observed');
+    const loopback = control(exportWith({ authMode: 'loopback' }), 'SOC2-CC6.1');
+    assert.equal(loopback.status, 'attention_needed');
+    assert.match(loopback.gap ?? '', /local-only/);
+  });
+
+  test('demo mode never reports an observed control', () => {
+    assert.ok(exportWith().frameworks.every((f) => f.summary.observed > 0), 'the same facts are observed outside demo mode');
+    const demo = exportWith({ demoMode: true });
+    for (const framework of demo.frameworks) assert.equal(framework.summary.observed, 0);
+    assert.equal(control(demo, 'NIS2-Art21-2c').status, 'attention_needed');
+    assert.match(control(demo, 'NIS2-Art21-2c').gap ?? '', /synthetic.*not production audit evidence/);
+  });
+
+  test('controls that only see Platform Visualizer say so in every status', () => {
+    for (const bundle of [
+      exportWith(),
+      exportWith({ encryptionAtRest: false, auditHmacKeyed: false }, { keyed: false, checked: 0, denialsChecked: 0 }),
+      exportWith({}, { valid: false }),
+    ]) {
+      for (const id of [...AUDIT_CONTROLS, ...CRYPTO_CONTROLS, 'SOC2-CC6.1']) {
+        assert.match(control(bundle, id).evidence, /Platform Visualizer's own .* not organization-wide verification/, id);
       }
     }
   });

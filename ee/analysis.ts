@@ -16,9 +16,9 @@ import {
 import {
   indexLinks,
   simulateFailure,
-  trace,
   type Impact,
 } from '../src/shared/analysis.ts';
+import { classify, normalizeAddress, splitHostPort } from '../src/server/net.ts';
 import type { Entity, Kind, Link, Relation, Topology } from '../src/shared/model.ts';
 
 export const PERIMETER_KINDS: ReadonlySet<Kind> = new Set([
@@ -55,6 +55,7 @@ export interface SinglePointOfFailure {
   downCount: number;
   atRiskCount: number;
   blastRadius: number;
+  /** At most MAX_AFFECTED_ENTITIES, worst first. The counts above always cover every affected entity. */
   affectedEntities: SpofAffectedEntity[];
 }
 
@@ -135,9 +136,25 @@ export interface AccessAuditSummary {
   excessiveGrants: ExcessiveGrantSummary[];
 }
 
+const PRIVATE_HOSTNAME = /(^|\.)(localhost|local|internal|lan)$/;
+
+function isPrivateHost(value: string): boolean {
+  const host = normalizeAddress(value.replace(/\/\d+$/, ''));
+  const addressClass = classify(host);
+  if (addressClass !== 'hostname') return addressClass !== 'public';
+  const withPort = splitHostPort(host);
+  return withPort ? isPrivateHost(withPort.address) : PRIVATE_HOSTNAME.test(host);
+}
+
+function isPrivateExternal(entity: Entity): boolean {
+  const hosts = entity.addresses.length > 0 ? entity.addresses : [entity.name];
+  return hosts.every(isPrivateHost);
+}
+
 /**
- * Identifies non-outside entities exposed to the internet either because they are
- * perimeter infrastructure kinds or because they link directly to/from outside kinds.
+ * Identifies non-outside entities exposed to the internet: perimeter infrastructure kinds, anything
+ * linked to the internet itself, and anything a publicly addressed external host connects in to.
+ * An outbound connection to an external host exposes nothing.
  */
 export function detectInternetExposure(topology: Topology): Map<string, ExposureReason> {
   const entityById = new Map(topology.entities.map((entity) => [entity.id, entity]));
@@ -147,10 +164,11 @@ export function detectInternetExposure(topology: Topology): Map<string, Exposure
     const fromEntity = entityById.get(link.from);
     const toEntity = entityById.get(link.to);
     if (!fromEntity || !toEntity) continue;
-    if (OUTSIDE_KINDS.has(toEntity.kind) && !OUTSIDE_KINDS.has(fromEntity.kind)) {
+    if (toEntity.kind === 'internet' && !OUTSIDE_KINDS.has(fromEntity.kind)) {
       externallyLinked.add(fromEntity.id);
     }
-    if (OUTSIDE_KINDS.has(fromEntity.kind) && !OUTSIDE_KINDS.has(toEntity.kind)) {
+    if (OUTSIDE_KINDS.has(toEntity.kind)) continue;
+    if (fromEntity.kind === 'internet' || (fromEntity.kind === 'external' && !isPrivateExternal(fromEntity))) {
       externallyLinked.add(toEntity.id);
     }
   }
@@ -168,6 +186,8 @@ export function detectInternetExposure(topology: Topology): Map<string, Exposure
 
   return exposed;
 }
+
+const MAX_AFFECTED_ENTITIES = 25;
 
 /**
  * Simulates failure of each non-outside entity with dependents and returns those
@@ -219,7 +239,7 @@ export function detectSinglePointsOfFailure(topology: Topology): SinglePointOfFa
         downCount,
         atRiskCount,
         blastRadius: downCount + atRiskCount,
-        affectedEntities,
+        affectedEntities: affectedEntities.slice(0, MAX_AFFECTED_ENTITIES),
       });
     }
   }
@@ -236,10 +256,14 @@ export function detectSinglePointsOfFailure(topology: Topology): SinglePointOfFa
 }
 
 const DEFAULT_MAX_CRITICAL_PATHS = 25;
+const MAX_PATH_HOPS = 25;
+/** Shared by all entrypoints of one call, so many entrypoints into one large graph stay cheap. */
+const MAX_LINKS_EXPLORED = 100_000;
 
 /**
- * Finds deterministic, deduplicated shortest dependency paths (BFS) from
- * internet-exposed entrypoints to critical targets (SPOFs, databases, storage).
+ * Finds deterministic shortest dependency paths (BFS) from internet-exposed entrypoints to
+ * critical targets (SPOFs, databases, storage). Entrypoints are searched most exposed first, and the
+ * search stops at maxPaths, so a capped result favours the most exposed entrypoints.
  */
 export function detectCriticalPaths(
   topology: Topology,
@@ -309,99 +333,83 @@ export function detectCriticalPaths(
       a.entity.id.localeCompare(b.entity.id),
   );
 
-  const seenPairs = new Set<string>();
+  const compareTargets = (aId: string, bId: string): number => {
+    const isDataStore = (id: string) => Number(CRITICAL_TARGET_KINDS.has(entityById.get(id)!.kind));
+    return (
+      (spofById.get(bId)?.downCount ?? 0) - (spofById.get(aId)?.downCount ?? 0) ||
+      isDataStore(bId) - isDataStore(aId)
+    );
+  };
+
   const paths: CriticalPath[] = [];
+  let linksExplored = 0;
 
   for (const { entity: entrypoint, reason: exposureReason } of entrypoints) {
-    const reachableDepths = trace(graphIndex, entrypoint.id, 'dependencies');
-    const reachableTargets: string[] = [];
-    for (const targetId of reachableDepths.keys()) {
-      if (targetReasonsById.has(targetId)) reachableTargets.push(targetId);
-    }
-    if (reachableTargets.length === 0) continue;
+    if (paths.length >= maxPaths || linksExplored >= MAX_LINKS_EXPLORED) break;
 
     // BFS shortest-path parent tree along sorted outgoing dependencies.
-    const parent = new Map<string, { prevId: string; relation: Relation }>();
-    const visited = new Set<string>([entrypoint.id]);
+    const reached = new Map<string, { hops: number; via?: { prevId: string; relation: Relation } }>([
+      [entrypoint.id, { hops: 0 }],
+    ]);
     const queue: string[] = [entrypoint.id];
+    const targets: string[] = [];
 
-    for (let i = 0; i < queue.length; i++) {
+    for (let i = 0; i < queue.length && linksExplored < MAX_LINKS_EXPLORED; i++) {
       const current = queue[i]!;
+      const hops = reached.get(current)!.hops + 1;
+      if (hops > MAX_PATH_HOPS) break;
       for (const link of sortedDeps.get(current) ?? []) {
-        if (visited.has(link.to)) continue;
-        visited.add(link.to);
-        parent.set(link.to, { prevId: current, relation: link.relation });
+        linksExplored++;
+        if (reached.has(link.to)) continue;
+        reached.set(link.to, { hops, via: { prevId: current, relation: link.relation } });
         queue.push(link.to);
+        if (targetReasonsById.has(link.to)) targets.push(link.to);
       }
     }
 
-    for (const targetId of reachableTargets) {
-      const pairKey = `${entrypoint.id}->${targetId}`;
-      if (seenPairs.has(pairKey)) continue;
-      if (!parent.has(targetId)) continue;
+    // The sort is stable, so targets of equal weight stay nearest first.
+    targets.sort(compareTargets);
 
-      const targetEntity = entityById.get(targetId);
-      const targetReasons = targetReasonsById.get(targetId);
-      if (!targetEntity || !targetReasons) continue;
-
-      const nodeIds: string[] = [];
+    for (const targetId of targets.slice(0, maxPaths - paths.length)) {
+      const targetEntity = entityById.get(targetId)!;
+      const path: CriticalPathNode[] = [];
       const relations: Relation[] = [];
-      let cursor = targetId;
-      while (cursor !== entrypoint.id) {
-        nodeIds.push(cursor);
-        const step = parent.get(cursor);
-        if (!step) break;
-        relations.push(step.relation);
-        cursor = step.prevId;
+      for (let cursor: string | undefined = targetId; cursor !== undefined; ) {
+        const node = entityById.get(cursor)!;
+        path.unshift({ id: node.id, name: node.name, kind: node.kind });
+        const via: { prevId: string; relation: Relation } | undefined = reached.get(cursor)!.via;
+        if (via) relations.unshift(via.relation);
+        cursor = via?.prevId;
       }
-      if (cursor !== entrypoint.id) continue;
-      nodeIds.push(entrypoint.id);
-      nodeIds.reverse();
-      relations.reverse();
 
-      const pathNodes: CriticalPathNode[] = [];
-      for (const id of nodeIds) {
-        const nodeEntity = entityById.get(id);
-        if (!nodeEntity) continue;
-        pathNodes.push({ id: nodeEntity.id, name: nodeEntity.name, kind: nodeEntity.kind });
-      }
-      if (pathNodes.length !== nodeIds.length) continue;
-
-      seenPairs.add(pairKey);
       paths.push({
         entrypointId: entrypoint.id,
         entrypointName: entrypoint.name,
         entrypointKind: entrypoint.kind,
         exposureReason,
-        targetId: targetEntity.id,
+        targetId,
         targetName: targetEntity.name,
         targetKind: targetEntity.kind,
-        targetReasons: [...targetReasons],
+        targetReasons: [...targetReasonsById.get(targetId)!],
         hops: relations.length,
-        path: pathNodes,
+        path,
         relations,
       });
     }
   }
 
-  paths.sort((a, b) => {
-    const aSpofDown = spofById.get(a.targetId)?.downCount ?? 0;
-    const bSpofDown = spofById.get(b.targetId)?.downCount ?? 0;
-    const aDataStore = CRITICAL_TARGET_KINDS.has(a.targetKind) ? 1 : 0;
-    const bDataStore = CRITICAL_TARGET_KINDS.has(b.targetKind) ? 1 : 0;
-    return (
-      bSpofDown - aSpofDown ||
-      bDataStore - aDataStore ||
+  paths.sort(
+    (a, b) =>
+      compareTargets(a.targetId, b.targetId) ||
       EXPOSURE_PRIORITY[a.exposureReason] - EXPOSURE_PRIORITY[b.exposureReason] ||
       a.hops - b.hops ||
       a.entrypointName.localeCompare(b.entrypointName) ||
       a.targetName.localeCompare(b.targetName) ||
       a.entrypointId.localeCompare(b.entrypointId) ||
-      a.targetId.localeCompare(b.targetId)
-    );
-  });
+      a.targetId.localeCompare(b.targetId),
+  );
 
-  return paths.slice(0, maxPaths);
+  return paths;
 }
 
 /**
