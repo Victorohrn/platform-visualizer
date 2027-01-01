@@ -115,6 +115,7 @@ table { width: 100%; border-collapse: collapse; text-align: left; font-size: 1re
 th, td { padding: 12px 20px 12px 0; vertical-align: top; border-bottom: 1px solid var(--line); }
 thead th { padding-top: 0; font: 600 0.9375rem/1.3 var(--condensed); color: var(--ink-2); border-bottom-color: var(--line-strong); }
 tbody th { font: 600 1.0625rem/1.3 var(--condensed); }
+.providers th:first-child { width: 42%; }
 .connectors th:first-child { width: 24%; }
 .connectors td:last-child { width: 32%; color: var(--ink-2); padding-right: 0; }
 
