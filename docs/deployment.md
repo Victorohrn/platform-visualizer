@@ -25,7 +25,11 @@ Build the image from the repository root:
 
 ```sh
 docker build -t platform-visualizer:local .
+# Or build a pure MIT Community image without the commercial ee/ directory:
+docker build --build-arg INCLUDE_EE=false -t platform-visualizer:community .
 ```
+
+The default image (`INCLUDE_EE=true`) runs in Community edition until a signed offline license is supplied via `PV_LICENSE_KEY` or `PV_LICENSE_FILE` (verified locally with Ed25519, zero phone-home). Core security controls (`PV_ENTERPRISE_MODE`, OIDC proxy RBAC, AES-256-GCM encryption, and HMAC audit chaining) are MIT-licensed and always available in both builds. See [ee/README.md](../ee/README.md) for commercial feature keys and grace-period behavior.
 
 The container listens on `0.0.0.0:4680`, writes data to `/data`, and runs as user `node` (UID `1000`, GID `1000`). Start it with a named volume and a password:
 

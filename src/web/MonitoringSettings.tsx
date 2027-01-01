@@ -1,5 +1,6 @@
 import { useEffect, useId, useState, type SubmitEvent } from 'react';
-import { History, RefreshCw, ScrollText, ShieldCheck, Sparkles } from 'lucide-react';
+import { Award, History, RefreshCw, ScrollText, ShieldCheck, Sparkles } from 'lucide-react';
+import type { LicenseState, LicenseStatus, LicenseTier } from '../shared/license.ts';
 import type { Entity } from '../shared/model.ts';
 import {
   DEFAULT_MONITORING_CONFIG,
@@ -28,6 +29,117 @@ const AUDIT_OUTCOME_META: Record<AuditOutcome, { label: string; tone: string }> 
   denied: { label: 'Denied', tone: 'at-risk' },
   failed: { label: 'Failed', tone: 'down' },
 };
+
+const LICENSE_STATE_META: Record<LicenseState, { label: string; tone: string }> = {
+  community: { label: 'Community', tone: '' },
+  active: { label: 'Active', tone: 'up' },
+  grace: { label: 'Grace period', tone: 'at-risk' },
+  expired: { label: 'Expired', tone: 'down' },
+  invalid: { label: 'Invalid', tone: 'down' },
+};
+
+const LICENSE_TIER_LABELS: Record<LicenseTier, string> = {
+  community: 'Community',
+  team: 'Team',
+  enterprise: 'Enterprise',
+  msp: 'MSP',
+};
+
+export function LicenseStatusCard({ license }: { license: LicenseStatus }) {
+  const stateMeta = LICENSE_STATE_META[license.state];
+  const editionLabel = license.edition === 'enterprise' ? 'Enterprise' : 'Community';
+
+  return (
+    <div className="monitor-settings-card license-card" aria-label="License and edition">
+      <div className="monitor-settings-head">
+        <h2>
+          <Award size={16} aria-hidden /> Edition &amp; license
+        </h2>
+        <div className="advisor-tags">
+          <span className={`tag ${license.edition === 'enterprise' ? 'up' : ''}`}>{editionLabel} edition</span>
+          <span className={`tag ${stateMeta.tone}`}>{stateMeta.label}</span>
+        </div>
+      </div>
+
+      {license.reason && (
+        <p className={license.state === 'grace' ? 'warning' : 'error'} role="status">
+          {license.reason}
+        </p>
+      )}
+
+      <dl className="license-meta">
+        <div>
+          <dt>Tier</dt>
+          <dd>{LICENSE_TIER_LABELS[license.tier]}</dd>
+        </div>
+        {license.org && (
+          <div>
+            <dt>Organization</dt>
+            <dd>{license.org}</dd>
+          </div>
+        )}
+        {license.licenseId && (
+          <div>
+            <dt>License ID</dt>
+            <dd>
+              <code>{license.licenseId}</code>
+            </dd>
+          </div>
+        )}
+        {license.expiresAt && (
+          <div>
+            <dt>Expires</dt>
+            <dd>
+              {formatTimestamp(license.expiresAt)}
+              {license.daysRemaining !== undefined && license.state === 'active' && (
+                <span className="quiet"> ({license.daysRemaining}d left)</span>
+              )}
+              {license.graceDaysRemaining !== undefined && license.state === 'grace' && (
+                <span className="warning"> ({license.graceDaysRemaining}d grace left)</span>
+              )}
+            </dd>
+          </div>
+        )}
+        {license.maxWorkspaces !== undefined && (
+          <div>
+            <dt>Max workspaces</dt>
+            <dd>{license.maxWorkspaces}</dd>
+          </div>
+        )}
+        <div>
+          <dt>Commercial module</dt>
+          <dd>{license.eeModuleLoaded ? 'Installed (ee/)' : 'Not included (MIT Community build)'}</dd>
+        </div>
+      </dl>
+
+      <div className="advisor-block">
+        <span className="advisor-label">Commercial features</span>
+        <ul className="license-features">
+          {license.catalog.map((feature) => (
+            <li key={feature.key} className="license-feature-row">
+              <div>
+                <strong>{feature.label}</strong>
+                <small>{feature.description}</small>
+              </div>
+              <div className="advisor-tags">
+                <span className="tag low">{LICENSE_TIER_LABELS[feature.minTier]}+</span>
+                <span className={`tag ${feature.enabled ? 'up' : ''}`}>
+                  {feature.enabled ? 'Enabled' : 'Locked'}
+                </span>
+              </div>
+            </li>
+          ))}
+        </ul>
+      </div>
+
+      <p className="quiet">
+        Licenses are verified offline with Ed25519 via <code>PV_LICENSE_KEY</code> or <code>PV_LICENSE_FILE</code>{' '}
+        (zero phone-home). Core topology, IAM access auditing, monitoring, and <code>PV_ENTERPRISE_MODE</code>{' '}
+        security controls are always MIT-licensed.
+      </p>
+    </div>
+  );
+}
 
 function formatDiffLines(change: EntityChange): string[] {
   const before = change.before ?? {};

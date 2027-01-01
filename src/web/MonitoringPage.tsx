@@ -11,6 +11,7 @@ import {
   UserCheck,
   Wrench,
 } from 'lucide-react';
+import type { LicenseStatus } from '../shared/license.ts';
 import type { ConnectorInfo, Entity } from '../shared/model.ts';
 import {
   DEFAULT_MONITORING_CONFIG,
@@ -31,7 +32,7 @@ import {
 } from './api.ts';
 import { KIND_ICONS } from './icons.tsx';
 import { IncidentCard } from './IncidentCard.tsx';
-import { AuditLogCard, MonitoringSettingsCard, TopologyChangesCard } from './MonitoringSettings.tsx';
+import { AuditLogCard, LicenseStatusCard, MonitoringSettingsCard, TopologyChangesCard } from './MonitoringSettings.tsx';
 import { mapHash, monitorHash } from './parts.tsx';
 import { PlaybookCard } from './PlaybookCard.tsx';
 import { PlaybookDialog, type PlaybookDialogIntent } from './PlaybookDialog.tsx';
@@ -86,9 +87,11 @@ interface Props {
   entities: Map<string, Entity>;
   connectors: ConnectorInfo[];
   selectedId?: string;
+  initialTab?: MonitorTab;
+  license?: LicenseStatus;
 }
 
-export function MonitoringPage({ incidents: propIncidents, entities, connectors, selectedId }: Props) {
+export function MonitoringPage({ incidents: propIncidents, entities, connectors, selectedId, initialTab, license }: Props) {
   const [incidents, setIncidents] = useState<Incident[]>(propIncidents);
   const [playbooks, setPlaybooks] = useState<Playbook[]>([]);
   const [config, setConfig] = useState<MonitoringConfig>(DEFAULT_MONITORING_CONFIG);
@@ -98,7 +101,7 @@ export function MonitoringPage({ incidents: propIncidents, entities, connectors,
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
 
-  const [tab, setTab] = useState<MonitorTab>('incidents');
+  const [tab, setTab] = useState<MonitorTab>(initialTab ?? 'incidents');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [search, setSearch] = useState('');
   const [expandOverrides, setExpandOverrides] = useState<Record<string, boolean>>(() =>
@@ -149,6 +152,10 @@ export function MonitoringPage({ incidents: propIncidents, entities, connectors,
       active = false;
     };
   }, [loadSupportingData]);
+
+  useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
 
   useEffect(() => {
     if (!selectedId) return;
@@ -750,6 +757,7 @@ export function MonitoringPage({ incidents: propIncidents, entities, connectors,
           aria-labelledby="monitor-tab-settings"
           className="monitor-panel"
         >
+          {license && <LicenseStatusCard license={license} />}
           <MonitoringSettingsCard
             config={config}
             connectorsCount={connectors.length}

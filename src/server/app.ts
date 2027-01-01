@@ -20,6 +20,11 @@ import {
 import { actorHasRole, resolveActor, type ActorContext, type AuthConfig } from './auth.ts';
 import { messageOf } from './connectors/contract.ts';
 import { inventorySnapshot } from './connectors/inventory.ts';
+import {
+  LicenseFeatureError,
+  LicenseManager,
+  requireLicenseFeature,
+} from './license.ts';
 import { redactText, sha256Hex } from './monitoring/redact.ts';
 import { ConflictError, ForbiddenError, InputError, NotFoundError, type Platform } from './platform.ts';
 import { IncidentConflictError } from './store.ts';
@@ -27,6 +32,7 @@ import { IncidentConflictError } from './store.ts';
 export interface AppOptions {
   auth?: AuthConfig;
   webRoot?: string;
+  license?: LicenseManager;
   authRateLimit?: {
     maxFailures?: number;
     windowMs?: number;
@@ -251,7 +257,11 @@ function sanitizeIncidentForViewer(incident: Incident): Incident {
   };
 }
 
-export function createApp(platform: Platform, { auth = { mode: 'loopback' }, webRoot, authRateLimit }: AppOptions) {
+export function createApp(
+  platform: Platform,
+  { auth = { mode: 'loopback' }, webRoot, license, authRateLimit }: AppOptions,
+) {
+  const licenseManager = license ?? new LicenseManager();
   const app = new Hono<{
     Variables: { actor: ActorContext; requestId: string; clientIp: string; socketIp: string; userAgent?: string };
   }>();
@@ -304,6 +314,20 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
       return c.json({ error: message }, status);
     }
     if (error instanceof InputError) return c.json({ error: error.message }, 400);
+    if (error instanceof LicenseFeatureError) {
+      return c.json(
+        {
+          error: error.message,
+          code: 'license_required',
+          feature: error.feature,
+          licenseState: error.licenseState,
+          tier: error.tier,
+          edition: error.edition,
+          eeModuleLoaded: error.eeModuleLoaded,
+        },
+        403,
+      );
+    }
     if (error instanceof ForbiddenError) return c.json({ error: error.message }, 403);
     if (error instanceof NotFoundError) return c.json({ error: error.message }, 404);
     if (error instanceof ConflictError || error instanceof IncidentConflictError) {
@@ -596,6 +620,37 @@ export function createApp(platform: Platform, { auth = { mode: 'loopback' }, web
   app.get('/api/topology', (c) => {
     requireRole(c, 'viewer', 'topology.read', 'topology', 'default');
     return c.json(platform.topology());
+  });
+  app.get('/api/license', (c) => {
+    requireRole(c, 'viewer', 'license.read', 'license', 'current');
+    return c.json(licenseManager.status());
+  });
+  app.get('/api/ee/compliance-export', (c) => {
+    const actor = requireRole(c, 'auditor', 'ee.compliance_export.read', 'compliance_export', 'bundle');
+    const licenseStatus = requireLicenseFeature(licenseManager, 'compliance_export');
+    const ee = licenseManager.eeModule();
+    if (!ee?.buildComplianceExport) {
+      throw new ForbiddenError('Commercial compliance_export module is not available in this build.');
+    }
+    const bundle = ee.buildComplianceExport({
+      generatedAt: new Date().toISOString(),
+      license: licenseStatus,
+      topology: platform.topology(),
+      access: platform.access(),
+      auditIntegrity: platform.auditIntegrityStatus(),
+    });
+    if (actor.authMode !== 'loopback') {
+      platform.auditExternalAction(
+        actor,
+        'ee.compliance_export.read',
+        'compliance_export',
+        'bundle',
+        'allowed',
+        'Generated commercial compliance export bundle',
+        { licenseId: licenseStatus.licenseId, tier: licenseStatus.tier },
+      );
+    }
+    return c.json(bundle);
   });
   app.get('/api/access', (c) => {
     const actor = requireAnyRole(c, ['auditor', 'operator'], 'access.read', 'access', 'default');

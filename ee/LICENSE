@@ -1,0 +1,30 @@
+Platform Visualizer Commercial License (ee/ Directory)
+
+Copyright (c) Platform Visualizer contributors
+
+All files located within the `ee/` directory of this repository are licensed
+under the Platform Visualizer Commercial License, NOT the MIT License found in
+the repository root (`../LICENSE`).
+
+1. Scope
+   Only code inside `ee/` is governed by this Commercial License. All files
+   outside `ee/` remain licensed under the MIT License in `../LICENSE`,
+   including core infrastructure discovery, blast-radius analysis, IAM access
+   auditing, monitoring, `PV_ENTERPRISE_MODE`, OIDC proxy RBAC, AES-256-GCM
+   at-rest encryption, and HMAC audit log chaining.
+
+2. Grant of Rights
+   Use of commercial features in `ee/` in production requires a valid,
+   unexpired offline license key issued for your organization (`PV_LICENSE_KEY`
+   or `PV_LICENSE_FILE`). You may inspect and evaluate the source code in `ee/`
+   for security review and non-production testing.
+
+3. Community Distribution
+   You may delete the `ee/` directory (or build the container image with
+   `--build-arg INCLUDE_EE=false`) to produce a pure MIT-licensed Community
+   build with no commercial modules included.
+
+4. No Warranty
+   THE SOFTWARE IN THIS DIRECTORY IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+   KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.

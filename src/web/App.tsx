@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Monitor, Moon, RefreshCw, Sun } from 'lucide-react';
+import { Monitor, Moon, RefreshCw, ShieldCheck, Sun } from 'lucide-react';
 import { indexLinks, simulateFailure, trace } from '../shared/analysis.ts';
+import type { LicenseStatus, LicenseTier } from '../shared/license.ts';
 import type { Kind } from '../shared/model.ts';
 import { isActiveIncidentStatus } from '../shared/monitoring.ts';
 import { indexAccess } from './access-index.ts';
@@ -59,10 +60,55 @@ function ThemeSwitcher() {
   );
 }
 
+const TIER_LABELS: Record<LicenseTier, string> = {
+  community: 'Community',
+  team: 'Team',
+  enterprise: 'Enterprise',
+  msp: 'MSP',
+};
+
+function EditionBadge({ license }: { license: LicenseStatus }) {
+  const label = license.edition === 'enterprise' ? TIER_LABELS[license.tier] : 'Community';
+  const tone =
+    license.state === 'grace'
+      ? 'at-risk'
+      : license.state === 'expired' || license.state === 'invalid'
+        ? 'down'
+        : license.edition === 'enterprise'
+          ? 'up'
+          : '';
+  const suffix =
+    license.state === 'grace'
+      ? ' · Grace'
+      : license.state === 'expired'
+        ? ' · Expired'
+        : license.state === 'invalid'
+          ? ' · Invalid'
+          : '';
+  const titleParts = [
+    `${label} edition (${license.state})`,
+    license.org ? `Org: ${license.org}` : undefined,
+    license.expiresAt ? `Expires: ${license.expiresAt}` : undefined,
+    license.reason,
+  ].filter(Boolean);
+
+  return (
+    <a
+      className={`edition-pill${tone ? ` ${tone}` : ''}`}
+      href="#monitor/settings"
+      title={titleParts.join(' — ')}
+      aria-label={`Edition: ${label}${suffix}. View license status`}
+    >
+      {license.edition === 'enterprise' && <ShieldCheck size={13} aria-hidden />}
+      <span>{label}{suffix}</span>
+    </a>
+  );
+}
+
 type Route =
   | { page: 'map'; id?: string }
   | { page: 'access'; view: AccessView; id?: string }
-  | { page: 'monitor'; id?: string }
+  | { page: 'monitor'; id?: string; tab?: 'settings' }
   | { page: 'advisor' }
   | { page: 'connectors' };
 
@@ -70,7 +116,10 @@ function readRoute(): Route {
   const [page, ...rest] = location.hash.slice(1).split('/').map(decodeURIComponent);
   if (page === 'connectors') return { page };
   if (page === 'advisor') return { page };
-  if (page === 'monitor') return { page, id: rest[0] };
+  if (page === 'monitor') {
+    if (rest[0] === 'settings') return { page, tab: 'settings' };
+    return { page, id: rest[0] };
+  }
   if (page === 'access') return { page, view: rest[0] === 'resource' ? 'resource' : 'identity', id: rest[1] };
   return { page: 'map', id: rest[0] };
 }
@@ -196,16 +245,49 @@ export function App() {
             </button>
           </div>
         )}
-        <ThemeSwitcher />
+        <div className="topbar-end">
+          {platform?.license && <EditionBadge license={platform.license} />}
+          <ThemeSwitcher />
+        </div>
       </header>
       {offline && <p className="offline" role="alert">Lost contact with the server. Showing the last known state and trying again.</p>}
+      {platform?.license &&
+        (platform.license.state === 'grace' ||
+          platform.license.state === 'expired' ||
+          platform.license.state === 'invalid') && (
+          <div
+            className={`license-banner ${platform.license.state === 'grace' ? 'grace' : 'expired'}`}
+            role="status"
+          >
+            <span>
+              <strong>
+                {platform.license.state === 'grace'
+                  ? 'License grace period'
+                  : platform.license.state === 'expired'
+                    ? 'License expired'
+                    : 'Invalid license key'}
+                :
+              </strong>{' '}
+              {platform.license.reason ??
+                'Commercial features are unavailable. Core topology and monitoring remain accessible.'}
+            </span>
+            <a href="#monitor/settings">License status</a>
+          </div>
+        )}
 
       {!platform ? (
         <main className="loading">{offline ? '' : 'Loading'}</main>
       ) : route.page === 'connectors' ? (
         <ConnectorsPage connectors={platform.connectors} />
       ) : route.page === 'monitor' ? (
-        <MonitoringPage incidents={platform.incidents} entities={byId} connectors={platform.connectors} selectedId={route.id} />
+        <MonitoringPage
+          incidents={platform.incidents}
+          entities={byId}
+          connectors={platform.connectors}
+          selectedId={route.id}
+          initialTab={route.tab}
+          license={platform.license}
+        />
       ) : route.page === 'advisor' ? (
         <AdvisorPage entities={byId} access={platform.access} connectors={platform.connectors} />
       ) : route.page === 'access' ? (

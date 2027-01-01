@@ -106,6 +106,9 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform }}
+          # Set INCLUDE_EE=false for a pure MIT Community-only image build.
+          build-args: |
+            INCLUDE_EE=true
           push: false
           outputs: type=docker,dest=/tmp/platform-visualizer-${{ matrix.arch }}.tar
           tags: platform-visualizer:release-${{ matrix.arch }}

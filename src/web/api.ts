@@ -7,6 +7,7 @@ import type {
   AnalyzeRequest,
   PlatformDetection,
 } from '../shared/advisor.ts';
+import type { LicenseStatus } from '../shared/license.ts';
 import type { ConnectorInfo, ConnectorSuggestion, ConnectorTypeInfo, Topology } from '../shared/model.ts';
 import {
   hasMonitoringRole,
@@ -100,6 +101,7 @@ export async function loadMonitoringSupportingData(
 }
 
 export const api = {
+  license: () => call<LicenseStatus>('/license'),
   types: () => call<ConnectorTypeInfo[]>('/connector-types'),
   suggestions: () => call<ConnectorSuggestion[]>('/suggestions'),
   create: (draft: ConnectorDraft & { type: string }) => call<ConnectorInfo>('/connectors', 'POST', draft),
@@ -148,6 +150,7 @@ export interface Platform {
   access: Access;
   connectors: ConnectorInfo[];
   incidents: Incident[];
+  license?: LicenseStatus;
 }
 
 const oldIfSame = <T,>(old: T | undefined, next: T): T => (old && JSON.stringify(old) === JSON.stringify(next) ? old : next);
@@ -172,16 +175,18 @@ export function usePlatform(): { platform: Platform | undefined; offline: boolea
       actor === undefined ||
       monitoringActorHasRole(actor, 'auditor') ||
       monitoringActorHasRole(actor, 'operator');
-    const [access, connectors, incidents] = await Promise.all([
+    const [access, connectors, incidents, license] = await Promise.all([
       canReadAccess ? optionalCall<Access>('/access', EMPTY_ACCESS) : Promise.resolve(EMPTY_ACCESS),
       optionalCall<ConnectorInfo[]>('/connectors', []),
       optionalCall<Incident[]>('/monitoring/incidents', []),
+      optionalCall<LicenseStatus | undefined>('/license', undefined),
     ]);
     setPlatform((old) => ({
       topology: oldIfSame(old?.topology, topology),
       access: oldIfSame(old?.access, access),
       connectors,
       incidents: oldIfSame(old?.incidents, incidents),
+      license: oldIfSame(old?.license, license),
     }));
     setOffline(false);
   }, []);

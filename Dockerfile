@@ -10,6 +10,10 @@ RUN pnpm install --frozen-lockfile
 COPY index.html tsconfig.json vite.config.ts ./
 COPY public ./public
 COPY src ./src
+COPY ee ./ee
+COPY examples ./examples
+ARG INCLUDE_EE=true
+RUN if [ "$INCLUDE_EE" != "true" ]; then rm -rf ./ee && mkdir -p ./ee; fi
 RUN pnpm build && pnpm prune --prod
 
 FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS runtime
@@ -30,6 +34,8 @@ COPY --from=build --chown=root:root /app/node_modules ./node_modules
 COPY --from=build --chown=root:root /app/package.json ./package.json
 COPY --from=build --chown=root:root /app/src/server ./src/server
 COPY --from=build --chown=root:root /app/src/shared ./src/shared
+COPY --from=build --chown=root:root /app/ee ./ee
+COPY --from=build --chown=root:root /app/examples ./examples
 COPY --from=build --chown=root:root /app/dist ./dist
 
 ENV NODE_ENV=production \

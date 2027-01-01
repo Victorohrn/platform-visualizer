@@ -25,6 +25,7 @@ export interface AuditHmacKeyRing {
 const RESERVED_INTERNAL_ENV_PREFIXES = [
   'PV_ENCRYPTION_KEY',
   'PV_ENTERPRISE_MODE',
+  'PV_LICENSE_',
   'PV_REQUIRE_',
   'PV_ALLOW_',
   'PV_DISALLOW_',

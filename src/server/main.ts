@@ -7,6 +7,7 @@ import { createApp } from './app.ts';
 import { assertStartupRemediationAuthPolicy, parseAuthConfig, type AuthConfig } from './auth.ts';
 import { loadConnectors } from './connectors/index.ts';
 import { assertStartupCryptoPolicy, isEnterpriseMode } from './crypto.ts';
+import { LicenseManager, loadEeModule } from './license.ts';
 import { Platform } from './platform.ts';
 import { Store } from './store.ts';
 
@@ -97,7 +98,24 @@ try {
   store.close();
   process.exit(1);
 }
-const app = createApp(platform, { auth, webRoot: existsSync(webRoot) ? webRoot : undefined });
+const eeModule = await loadEeModule();
+const license = new LicenseManager({ env: process.env, eeModule });
+const initialLicense = license.status();
+if (initialLicense.state !== 'community') {
+  console.log(
+    JSON.stringify({
+      type: 'license_status',
+      edition: initialLicense.edition,
+      tier: initialLicense.tier,
+      state: initialLicense.state,
+      eeModuleLoaded: initialLicense.eeModuleLoaded,
+      ...(initialLicense.org ? { org: initialLicense.org } : {}),
+      ...(initialLicense.expiresAt ? { expiresAt: initialLicense.expiresAt } : {}),
+      ...(initialLicense.reason ? { reason: initialLicense.reason } : {}),
+    }),
+  );
+}
+const app = createApp(platform, { auth, license, webRoot: existsSync(webRoot) ? webRoot : undefined });
 
 const scheme = tlsOptions ? 'https' : 'http';
 const server = serve(
