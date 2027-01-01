@@ -57,9 +57,6 @@ pnpm capture failure    # only one of map, failure, access, evidence, drift
 
 ## Before the site goes live
 
-The pages in `legal/` are templates. They say so at the top, and stay out of search engines, for as long as `[TODO:` is in them. Someone with legal authority must fill in:
+Fill in `build/seller.ts`: the company, its address, a contact email, the governing law, the data protection authority, the hosting provider, and the date. While a `[TODO:` is left there, the pages in `legal/` say that they are templates and stay out of search engines.
 
-- the company entity
-- the contact email
-- the governing law
-- every other `[TODO:` that `grep -rn "\[TODO:" legal pricing` finds, such as refunds
+The texts name Polar as the reseller and Resend as the email provider, and set a 14-day refund, a 12-month retention, and a limit on liability. Have a lawyer read them, and change them if you choose otherwise

@@ -3,6 +3,7 @@ import { renderProof } from '../src/proof/render.ts';
 import { REPOSITORY, type SiteConfig } from './config.ts';
 import { icon, KIND_ICONS, sprite } from './icons.ts';
 import type { Page } from './pages.ts';
+import { fillSeller, isDraft } from './seller.ts';
 import { WINDOWS, type Scheme, type Shot } from './shots.ts';
 
 const fonts = [
@@ -122,9 +123,6 @@ function teamCheckout({ teamAnnualUrl, teamMonthlyUrl, contactUrl }: SiteConfig)
 const template =
   '<p class="notice"><strong>Template, not legal advice, not in force.</strong> A lawyer and the seller must complete and approve this page. Every <code>[TODO: …]</code> marks something that is still missing.</p>';
 
-/** A page that still needs somebody with legal authority. */
-export const isDraft = (source: string) => source.includes('[TODO:');
-
 /** Fills in {{name}} and {{name "argument" "argument"}}. */
 export function fill(html: string, config: SiteConfig): string {
   const values: Record<string, (...args: string[]) => string> = {
@@ -140,7 +138,7 @@ export function fill(html: string, config: SiteConfig): string {
     proof: () => sprite(Object.values(KIND_ICONS)) + renderProof((kind) => `icon-${KIND_ICONS[kind]}`),
     template: () => (isDraft(html) ? template : ''),
   };
-  return html.replace(/\{\{(\w+)((?:\s+"[^"]*")*)\}\}/g, (_, name: string, args: string) => {
+  return fillSeller(html).replace(/\{\{(\w+)((?:\s+"[^"]*")*)\}\}/g, (_, name: string, args: string) => {
     const value = values[name];
     if (!value) throw new Error(`Nothing to fill in for {{${name}}}`);
     return value(...Array.from(args.matchAll(/"([^"]*)"/g), (m) => m[1]!));

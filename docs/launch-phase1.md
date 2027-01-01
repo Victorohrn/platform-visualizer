@@ -32,9 +32,9 @@ To see the whole stack on `https://localhost:8443` with a throwaway key, run `ba
 
 ## 1. Fill in the legal pages
 
-`site/legal/` holds templates, not legal advice. Each `[TODO: ...]` marker needs an answer from you or your lawyer: the company entity, contact address, governing law, and refund terms.
+Replace the seven `[TODO: ...]` values in [`site/build/seller.ts`](../site/build/seller.ts). Then have a lawyer read the three pages in `site/legal/`. They are drafts, not legal advice. They promise a 14-day refund, a reply to Team customers within two business days as a goal, and deletion 12 months after the last license expires. They name Polar and Resend. Change them if you use Paddle or another email provider.
 
-**Check:** `grep -rn "\[TODO:" site/legal site/pricing` prints nothing. Commit the result before the next step, because the release tag must contain it.
+**Check:** `grep -n ": '\[TODO" site/build/seller.ts` prints nothing. Commit the result before the next step, because the release tag must contain it.
 
 ## 2. Create the production signing key
 
@@ -92,6 +92,8 @@ Do not put a caching or challenge proxy in front of `api`. The providers cannot 
 ## 4. Set up the merchant of record
 
 ### Polar
+
+Polar reviews the account, and asks for a live website and a verified support email. You can do steps 5 and 6 first and add the checkout links afterwards. Its acceptable use policy forbids selling human services and technical support, so ask in the review whether "priority support" may stay in the Team plan, and never sell custom connectors or an SLA through Polar.
 
 1. Create two products: Team monthly ($399) and Team annual ($3,990). Do not add a trial: a free one gets no key until the first payment, and a paid one gets a full-length key. An order that a discount code makes free does get a key.
 2. Create a checkout link for each, with `https://<DOMAIN>/thanks/` as the success URL.
@@ -178,6 +180,13 @@ Set an alert on `fulfillment_failed`: it means that somebody paid and has no key
 
 - **Renewals:** each paid renewal emails a new key, which the customer installs in place of the old one. A monthly customer does this every month, with 14 days of grace, so steer customers to the annual plan.
 - **Cancellations and refunds:** no further key is issued. A key that was already sent works until it expires, because the server never phones home.
+- **Personal data:** the privacy page promises deletion on request, and 12 months after the last license expires. Delete an order with `docker compose exec fulfillment node src/cli.ts delete <polar|paddle> <orderId>`. Once a month, list what is due, and delete old backups too:
+
+  ```sh
+  docker compose exec -T fulfillment node src/cli.ts list \
+    | jq -r 'select(.expiresAt and (.expiresAt[:19] + "Z" | fromdate) < now - 365 * 86400) | "\(.provider) \(.orderId)"'
+  ```
+
 - **Backup:** the ledger holds customer email addresses and every issued key. Stop the service so that the copy is consistent. Both providers retry what they could not deliver. Keep the copy outside the repository, readable only by you.
 
   ```sh

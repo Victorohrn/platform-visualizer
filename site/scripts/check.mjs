@@ -8,6 +8,7 @@ import { isDeepStrictEqual, promisify } from 'node:util';
 import { indexLinks, simulateFailure, trace } from '../../src/shared/analysis.ts';
 import { readConfig, REPOSITORY } from '../build/config.ts';
 import { fileOf, PAGES } from '../build/pages.ts';
+import { isDraft } from '../build/seller.ts';
 import { onExit, REPO, run, SITE, startBrowser, temporaryDirectory } from './lib.mjs';
 import { serve } from './serve.mjs';
 
@@ -215,6 +216,8 @@ async function links(url, config) {
     [...html].map(([path, text]) => [path, new Set(Array.from(text.matchAll(/\sid="([^"]+)"/g), (m) => m[1]))]),
   );
   const allowed = new Set([
+    'https://polar.sh/legal/checkout-buyer-terms',
+    'https://polar.sh/legal/privacy',
     config.demoUrl,
     config.contactUrl,
     config.supportUrl,
@@ -306,7 +309,7 @@ async function links(url, config) {
     PAGES.length,
     'every page has its own description',
   );
-  const draft = (page) => readFileSync(join(SITE, fileOf(page)), 'utf8').includes('[TODO:');
+  const draft = (page) => isDraft(readFileSync(join(SITE, fileOf(page)), 'utf8'));
   const sitemap = await (await fetch(`${url}/sitemap.xml`)).text();
   equal(
     'search engines',

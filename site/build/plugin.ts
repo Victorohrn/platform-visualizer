@@ -3,7 +3,8 @@ import { relative, resolve } from 'node:path';
 import type { Plugin } from 'vite';
 import type { SiteConfig } from './config.ts';
 import { fileOf, PAGES, type Page } from './pages.ts';
-import { fill, isDraft, layout } from './partials.ts';
+import { fill, layout } from './partials.ts';
+import { isDraft } from './seller.ts';
 
 const SITE = resolve(import.meta.dirname, '..');
 
