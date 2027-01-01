@@ -14,10 +14,11 @@ One map of your applications, servers and networks, and what depends on what. Co
 
 ## Start
 
-With Docker (single-user evaluation; generate a 16+ character password):
+With Docker (single-user evaluation). This makes up a password and keeps it in `.env`, which Compose reads and Git ignores. It does not replace a `.env` that is already there:
 
 ```sh
-PLATFORM_PASSWORD="$(openssl rand -base64 24)" docker compose up -d --build
+(umask 077 && set -C && echo "PLATFORM_PASSWORD=$(openssl rand -base64 24)" > .env)
+docker compose up -d --build
 ```
 
 Or from source (needs Node.js 24 or later and pnpm):
@@ -28,7 +29,9 @@ pnpm build
 pnpm start
 ```
 
-Open http://127.0.0.1:4680. The first page offers whatever it finds on this machine, and a made-up company to explore with.
+Open http://127.0.0.1:4680, choose **See all connectors**, and add the first one. To look around first, add **Inventory file**: its form holds a small example, or paste [`examples/company.yaml`](examples/company.yaml) into it for a whole made-up company.
+
+Reading the machine that it runs on is off by default. From source, on a machine you trust, set `PV_ALLOW_LOCAL_HOST_ACCESS=true`, and the first page offers what it finds there.
 
 ## Connectors
 
@@ -121,6 +124,8 @@ Everything outside [`ee/`](ee/) is MIT-licensed: the map, failure simulation, ac
 - **Drift alerts (`drift_alerts`):** Slack, Microsoft Teams, or signed webhook alerts for new internet exposure, new single points of failure, new excessive access, and entities that go down.
 
 License keys are verified offline. Without one, the default image runs as the Community edition. To leave `ee/` out of the image, build with `--build-arg INCLUDE_EE=false`. See [ee/README.md](ee/README.md).
+
+The website is in [`site/`](site), the service that turns a paid order into a license key is in [`services/license-fulfillment/`](services/license-fulfillment), and [docs/launch-phase1.md](docs/launch-phase1.md) is the runbook for putting them online.
 
 ## Development
 
