@@ -281,6 +281,7 @@ export class DriftAlertService {
         body: formatted.body,
         allowLoopback: isLoopbackEgressAllowed(this.env),
         allowPlainHttp: isInsecureTlsAllowed(this.env),
+        redactErrorBody: true,
       });
       outcome = { status: 'succeeded', httpStatus: reply.status };
     } catch (error) {
