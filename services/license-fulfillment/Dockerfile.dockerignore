@@ -1,0 +1,8 @@
+**
+!src/shared/**
+!src/server/license.ts
+!src/server/connectors/contract.ts
+!src/server/monitoring/redact.ts
+!services/license-fulfillment/package.json
+!services/license-fulfillment/pnpm-lock.yaml
+!services/license-fulfillment/src/**
