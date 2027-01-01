@@ -14,10 +14,11 @@ import {
   type EncryptionKeyRing,
 } from '../src/server/crypto.ts';
 import { assertSafeEgressUrl } from '../src/server/egress.ts';
+import { driftEventSubjects, fingerprintSubject, scrubDriftSnapshot } from './drift-detect.ts';
 import {
   DriftInputError,
   DriftNotFoundError,
-  MIN_INLINE_SIGNING_SECRET_LENGTH,
+  MIN_SIGNING_SECRET_LENGTH,
   driftChannelCreateSchema,
   driftChannelTypeSchema,
   driftChannelUpdateSchema,
@@ -39,6 +40,7 @@ import {
 const MAX_DELIVERY_HISTORY = 200;
 const MAX_PENDING_EVENTS_PER_CHANNEL = 50;
 const MIN_ERASURE_IDENTIFIER_LENGTH = 4;
+const MAX_ERASURE_LOG = 100;
 const MASK = '•••';
 
 const RESERVED_INTERNAL_ENV_PREFIXES = [
@@ -234,15 +236,10 @@ function createScrubber(identifier: string): (text: string) => string {
     text.trim().toLowerCase() === identifier.toLowerCase() ? '[ERASED]' : text.replace(pattern, '[ERASED]');
 }
 
-function scrubStrings(value: unknown, scrub: (text: string) => string): unknown {
-  if (typeof value === 'string') return scrub(value);
-  if (Array.isArray(value)) return value.map((item) => scrubStrings(item, scrub));
-  if (value && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [scrub(key), scrubStrings(item, scrub)]),
-    );
-  }
-  return value;
+/** Applies the erasures that ran while a delivery was in flight to what the delivery writes back. */
+export interface ErasureFilter {
+  scrub(text: string): string;
+  matchesFingerprint(fingerprint: string): boolean;
 }
 
 function tryExtractHostname(rawUrl: string): string | undefined {
@@ -259,6 +256,9 @@ export class DriftStore {
   private readonly env: NodeJS.ProcessEnv;
   private readonly assertEnvRef: EnvRefValidator;
   private tablesInitialized = false;
+  private epoch = 0;
+  /** In memory only, because an in-flight delivery cannot outlive the process either. */
+  private erasureLog: Array<{ epoch: number; needle: string }> = [];
 
   constructor(options: DriftStoreOptions) {
     this.db = options.db;
@@ -409,11 +409,12 @@ export class DriftStore {
     if (isDriftEnvReference(value)) {
       const varName = this.validateEnvRef(value, field, targetHost);
       if (field === 'webhookUrl') this.assertEnvWebhookUsable(varName);
+      else this.assertEnvSigningSecretUsable(varName);
       return value.trim();
     }
-    if (field === 'signingSecret' && value.trim().length < MIN_INLINE_SIGNING_SECRET_LENGTH) {
+    if (field === 'signingSecret' && value.trim().length < MIN_SIGNING_SECRET_LENGTH) {
       throw new DriftInputError(
-        `The signing secret must have at least ${MIN_INLINE_SIGNING_SECRET_LENGTH} characters.`,
+        `The signing secret must have at least ${MIN_SIGNING_SECRET_LENGTH} characters.`,
       );
     }
     if (field === 'webhookUrl') {
@@ -453,6 +454,18 @@ export class DriftStore {
       throw new DriftInputError(
         `Environment variable ${varName} for webhookUrl: ${maskUrlInText(message, resolved, true)}`,
         'EGRESS_BLOCKED',
+      );
+    }
+  }
+
+  private assertEnvSigningSecretUsable(varName: string): void {
+    const resolved = this.env[varName]?.trim();
+    if (!resolved) {
+      throw new DriftInputError(`Environment variable ${varName} for signingSecret is not set or empty.`);
+    }
+    if (resolved.length < MIN_SIGNING_SECRET_LENGTH) {
+      throw new DriftInputError(
+        `Environment variable ${varName} for signingSecret must have at least ${MIN_SIGNING_SECRET_LENGTH} characters.`,
       );
     }
   }
@@ -625,24 +638,33 @@ export class DriftStore {
       nextSecret = this.protectSecretField(id, 'signingSecret', parsed.signingSecret, targetHost);
     }
 
-    this.db
-      .prepare(
-        `UPDATE ee_drift_channels
-         SET name = ?, type = ?, webhook_url = ?, webhook_preview = ?, signing_secret = ?, enabled = ?, rules = ?, cooldown_minutes = ?, updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(
-        nextName,
-        nextType,
-        nextWebhook,
-        nextPreview,
-        nextSecret,
-        nextEnabled,
-        nextRules,
-        nextCooldown,
-        nowIso,
-        id,
-      );
+    this.atomically('ee_drift_update', () => {
+      this.db
+        .prepare(
+          `UPDATE ee_drift_channels
+           SET name = ?, type = ?, webhook_url = ?, webhook_preview = ?, signing_secret = ?, enabled = ?, rules = ?, cooldown_minutes = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextName,
+          nextType,
+          nextWebhook,
+          nextPreview,
+          nextSecret,
+          nextEnabled,
+          nextRules,
+          nextCooldown,
+          nowIso,
+          id,
+        );
+      if (nextEnabled === 0) {
+        this.db.prepare('DELETE FROM ee_drift_pending_events WHERE channel_id = ?').run(id);
+      } else if (parsed.rules) {
+        const rules = new Set(parsed.rules);
+        const unsubscribed = this.listPendingEvents(id).filter((event) => !rules.has(event.rule));
+        this.deletePendingEvents(id, unsubscribed.map((event) => event.fingerprint));
+      }
+    });
 
     return this.getChannelSummary(id)!;
   }
@@ -862,15 +884,15 @@ export class DriftStore {
     }
     this.ensureTables();
     const scrub = createScrubber(trimmed);
-    const scrubJson = (json: string): string => JSON.stringify(scrubStrings(JSON.parse(json), scrub));
+    const mentions = (text: string): boolean => scrub(text) !== text;
 
-    return this.atomically('ee_drift_erase', () => {
+    const rowsErased = this.atomically('ee_drift_erase', () => {
       let rowsChanged = 0;
 
       const baseline = this.getBaseline();
       if (baseline) {
         const before = JSON.stringify(baseline);
-        const after = scrubJson(before);
+        const after = JSON.stringify(scrubDriftSnapshot(baseline, scrub));
         if (after !== before) {
           this.db.prepare('UPDATE ee_drift_baseline SET snapshot_json = ? WHERE id = 1').run(after);
           rowsChanged += 1;
@@ -887,35 +909,51 @@ export class DriftStore {
       }
 
       const cooldowns = this.db.prepare('SELECT rowid, fingerprint FROM ee_drift_cooldowns').all() as Row[];
-      const updateCooldown = this.db.prepare(
-        'UPDATE OR REPLACE ee_drift_cooldowns SET fingerprint = ? WHERE rowid = ?',
-      );
+      const deleteCooldown = this.db.prepare('DELETE FROM ee_drift_cooldowns WHERE rowid = ?');
       for (const row of cooldowns) {
-        const fingerprint = scrub(String(row.fingerprint));
-        if (fingerprint === row.fingerprint) continue;
-        updateCooldown.run(fingerprint, row.rowid!);
+        if (!mentions(fingerprintSubject(String(row.fingerprint)))) continue;
+        deleteCooldown.run(row.rowid!);
         rowsChanged += 1;
       }
 
       const channels = this.db
         .prepare('SELECT DISTINCT channel_id FROM ee_drift_pending_events')
         .all() as Row[];
-      const updatePending = this.db.prepare(
-        `UPDATE OR REPLACE ee_drift_pending_events SET fingerprint = ?, event_json = ?
-         WHERE channel_id = ? AND fingerprint = ?`,
-      );
       for (const { channel_id: channelId } of channels) {
-        for (const event of this.listPendingEvents(String(channelId))) {
-          const before = JSON.stringify(event);
-          const after = scrubJson(before);
-          if (after === before) continue;
-          updatePending.run(scrub(event.fingerprint), after, channelId!, event.fingerprint);
-          rowsChanged += 1;
-        }
+        const erased = this.listPendingEvents(String(channelId)).filter((event) =>
+          driftEventSubjects(event).some(mentions),
+        );
+        this.deletePendingEvents(String(channelId), erased.map((event) => event.fingerprint));
+        rowsChanged += erased.length;
       }
 
       return rowsChanged;
     });
+    this.epoch += 1;
+    this.erasureLog = [...this.erasureLog, { epoch: this.epoch, needle: trimmed }].slice(-MAX_ERASURE_LOG);
+    return rowsErased;
+  }
+
+  /** Read it before an async delivery, and pass it to `erasuresSince` before you store the outcome. */
+  erasureEpoch(): number {
+    return this.epoch;
+  }
+
+  erasuresSince(startEpoch: number): ErasureFilter {
+    const missed = this.erasureLog.filter((entry) => entry.epoch > startEpoch);
+    if (missed.length < this.epoch - startEpoch) {
+      // The log dropped some of these erasures, so anything could name an erased identity.
+      return { scrub: () => '[ERASED]', matchesFingerprint: () => true };
+    }
+    const scrubbers = missed.map((entry) => createScrubber(entry.needle));
+    const scrub = (text: string): string => scrubbers.reduce((current, apply) => apply(current), text);
+    return {
+      scrub,
+      matchesFingerprint: (fingerprint) => {
+        const subject = fingerprintSubject(fingerprint);
+        return scrub(subject) !== subject;
+      },
+    };
   }
 
   /** Returns the number of deleted rows. */
@@ -930,7 +968,10 @@ export class DriftStore {
       const deliveries = this.db
         .prepare('DELETE FROM ee_drift_deliveries WHERE timestamp < ?')
         .run(new Date(cutoffMs).toISOString());
-      return Number(cooldowns.changes) + Number(deliveries.changes);
+      const pending = this.db
+        .prepare('DELETE FROM ee_drift_pending_events WHERE created_at < ?')
+        .run(new Date(cutoffMs).toISOString());
+      return Number(cooldowns.changes) + Number(deliveries.changes) + Number(pending.changes);
     });
   }
 

@@ -1523,3 +1523,249 @@ describe('ee/drift review findings: detection', () => {
     assert.deepEqual(detectTopologyDrift(both, staging), []);
   });
 });
+
+describe('ee/drift re-review findings', () => {
+  const ALICE = 'alice@corp.example';
+  const channelInput = {
+    name: 'Hook',
+    type: 'webhook' as const,
+    webhookUrl: 'https://hooks.example.com/x',
+    rules: ['entity_status_regression' as const, 'new_excessive_access' as const],
+  };
+  const aliceAccess: Access = {
+    identities: [{ id: ALICE, kind: 'user', name: ALICE, guest: true, memberOf: [], sources: ['k8s'] }],
+    scopes: [{ id: 'prod', kind: 'account', name: 'Production', wide: false, contains: [] }],
+    grants: [
+      { id: 'g-1', identity: ALICE, on: ['prod'], role: 'Owner', level: 'admin', secrets: true, source: 'k8s' },
+    ],
+    sources: ['k8s'],
+  };
+  const pendingFingerprints = (service: DriftAlertService, channelId: string): string[] =>
+    service.store.listPendingEvents(channelId).map((event) => event.fingerprint.split(':').slice(0, 2).join(':')).sort();
+  const dump = (db: DatabaseSync, table: string): string => JSON.stringify(db.prepare(`SELECT * FROM ${table}`).all());
+
+  it('keeps the baseline and unrelated events when the erased identifier is one of our own words', async () => {
+    const { service, sync } = makeService(async () => {
+      throw new Error('offline');
+    });
+    const channel = service.createChannel(channelInput);
+    await sync(statusTopology('up'));
+    await sync(statusTopology('down'), aliceAccess);
+    const baseline = service.store.getBaseline();
+    const events = service.store.listPendingEvents(channel.id);
+    assert.deepEqual(pendingFingerprints(service, channel.id), [
+      'entity_status_regression:svc-1',
+      `new_excessive_access:${ALICE}`,
+    ]);
+
+    for (const word of [
+      'rule', 'role', 'down', 'status', 'severity', 'high', 'from', 'admin', 'user', 'service', 'finding',
+      'access', 'name', 'exposed', 'Entity', 'entity_status_regression', 'new_excessive_access',
+    ]) {
+      service.eraseIdentityData(word);
+      assert.deepEqual(service.store.getBaseline(), baseline, word);
+      assert.deepEqual(service.store.listPendingEvents(channel.id), events, word);
+    }
+
+    // A thing that is really called "down" is erased, and its status is not.
+    await sync({ entities: [entity({ id: 'down', kind: 'service', name: 'down', status: 'down' })], links: [] });
+    assert.ok(service.eraseIdentityData('down') > 0);
+    assert.deepEqual(service.store.getBaseline()!.entityStatuses, {
+      '[ERASED]': { id: '[ERASED]', name: '[ERASED]', kind: 'service', status: 'down' },
+    });
+    assert.deepEqual(service.store.getBaseline()!.lastDefiniteStatus, { '[ERASED]': 'down' });
+  });
+
+  it('deletes pending events that name the identity only in a scope, a target, or a role', async () => {
+    const { db, service, sync } = makeService(async () => {
+      throw new Error('offline');
+    });
+    const channel = service.createChannel(channelInput);
+    // The finding of this grant reads "Full control of all of Bo Larsen".
+    const access: Access = {
+      ...aliceAccess,
+      identities: [{ ...aliceAccess.identities[0]!, guest: false }],
+      scopes: [{ id: 'scope-77', kind: 'account', name: 'Bo Larsen', wide: true, contains: [] }],
+      grants: [{ ...aliceAccess.grants[0]!, on: ['scope-77'], role: 'Deputy' }],
+    };
+    for (const identifier of ['Bo Larsen', 'scope-77', 'deputy', ALICE]) {
+      await sync(statusTopology('up'));
+      await sync(statusTopology('down'), access);
+      assert.equal(service.eraseIdentityData('control'), 0);
+      assert.equal(pendingFingerprints(service, channel.id).length, 2);
+      service.eraseIdentityData(identifier);
+      assert.equal(new RegExp(identifier, 'i').test(dump(db, 'ee_drift_baseline')), false, identifier);
+      assert.deepEqual(pendingFingerprints(service, channel.id), ['entity_status_regression:svc-1'], identifier);
+    }
+  });
+
+  it('does not restore an identity that is erased while its delivery is in flight', async () => {
+    for (const laterErasures of [0, 150]) {
+      let duringRequest = (): void => {};
+      const { db, service, sync } = makeService(async () => {
+        duringRequest();
+        return ok;
+      });
+      const channel = service.createChannel({ ...channelInput, rules: ['new_excessive_access'] });
+      await sync(statusTopology('up'));
+      duringRequest = () => {
+        duringRequest = () => {};
+        assert.ok(dump(db, 'ee_drift_pending_events').includes(ALICE));
+        assert.ok(service.eraseIdentityData(ALICE.toUpperCase()) >= 2);
+        assert.equal(pendingCount(db, channel.id), 0);
+        // More erasures than the log keeps must not bring the first one back.
+        for (let i = 0; i < laterErasures; i++) service.eraseIdentityData(`other-${i}@corp.example`);
+      };
+      const [delivery] = await sync(statusTopology('up'), aliceAccess);
+      assert.equal(delivery!.status, 'succeeded');
+      assert.ok(delivery!.summary.includes('[ERASED]'));
+      for (const table of ['baseline', 'deliveries', 'cooldowns', 'pending_events']) {
+        assert.equal(dump(db, `ee_drift_${table}`).includes('alice'), false, `${table} ${laterErasures}`);
+      }
+    }
+  });
+
+  it('still completes the other events of a delivery when one identity is erased in flight', async () => {
+    let duringRequest = (): void => {};
+    const { db, service, sync } = makeService(async () => {
+      duringRequest();
+      return ok;
+    });
+    const channel = service.createChannel(channelInput);
+    await sync(statusTopology('up'));
+    duringRequest = () => void service.eraseIdentityData(ALICE);
+    await sync(statusTopology('down'), aliceAccess);
+    assert.deepEqual(
+      db.prepare('SELECT fingerprint FROM ee_drift_cooldowns').all().map((row) => row.fingerprint),
+      ['entity_status_regression:svc-1'],
+    );
+    assert.equal(pendingCount(db, channel.id), 0);
+  });
+
+  it('queues later transitions while a delivery is stalled, and never sends two at once', async () => {
+    const releases: Array<() => void> = [];
+    let active = 0;
+    let maxActive = 0;
+    const { db, service, sync } = makeService(async () => {
+      maxActive = Math.max(maxActive, ++active);
+      await new Promise<void>((resolve) => releases.push(resolve));
+      active -= 1;
+      return ok;
+    });
+    const channel = service.createChannel({ ...channelInput, rules: ['entity_status_regression'] });
+    const topology = (a: Entity['status'], b: Entity['status']): Topology => ({
+      entities: [
+        entity({ id: 'a', kind: 'service', name: 'a', status: a }),
+        entity({ id: 'b', kind: 'service', name: 'b', status: b }),
+      ],
+      links: [],
+    });
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    await sync(topology('up', 'up'));
+    const first = sync(topology('down', 'up'));
+    await settle();
+    assert.equal(releases.length, 1);
+
+    const second = sync(topology('down', 'down'));
+    assert.deepEqual(pendingFingerprints(service, channel.id), [
+      'entity_status_regression:a',
+      'entity_status_regression:b',
+    ], 'queued before any await');
+    const third = sync(topology('down', 'up'));
+    await settle();
+    assert.equal(releases.length, 1);
+
+    releases[0]!();
+    assert.equal((await first).length, 1);
+    await settle();
+    releases[1]!();
+    assert.deepEqual((await second).map((d) => d.summary), ['Entity went down: b']);
+    assert.deepEqual(await third, []);
+    assert.equal(maxActive, 1);
+    assert.equal(pendingCount(db, channel.id), 0);
+  });
+
+  it('keeps the detection time of an event across retries', async () => {
+    const bodies: DriftDeliveryPayload[] = [];
+    let fail = true;
+    const { service, sync } = makeService(async (_url, options) => {
+      if (fail) throw new Error('offline');
+      bodies.push(JSON.parse(String(options?.body)) as DriftDeliveryPayload);
+      return ok;
+    });
+    service.createChannel(channelInput);
+    await sync(statusTopology('up'));
+    await sync(statusTopology('down'));
+    fail = false;
+    await sync(statusTopology('down'));
+    assert.equal(bodies[0]!.timestamp, '2026-06-01T03:00:00.000Z');
+    assert.equal(bodies[0]!.events[0]!.detectedAt, '2026-06-01T02:00:00.000Z');
+  });
+
+  it('drops pending events when a channel is disabled or leaves their rule', async () => {
+    const { service, sync } = makeService(async () => {
+      throw new Error('offline');
+    });
+    const channel = service.createChannel(channelInput);
+    const other = service.createChannel(channelInput);
+    await sync(statusTopology('up'));
+    await sync(statusTopology('down'), aliceAccess);
+
+    service.updateChannel(channel.id, { name: 'Renamed' });
+    assert.equal(pendingFingerprints(service, channel.id).length, 2);
+    service.updateChannel(channel.id, { rules: ['entity_status_regression'] });
+    assert.deepEqual(pendingFingerprints(service, channel.id), ['entity_status_regression:svc-1']);
+    service.updateChannel(channel.id, { enabled: false });
+    assert.deepEqual(pendingFingerprints(service, channel.id), []);
+    assert.equal(pendingFingerprints(service, other.id).length, 2);
+  });
+
+  it('prunes pending events older than the cutoff and counts them', async () => {
+    const { db, service, sync } = makeService(async () => {
+      throw new Error('offline');
+    });
+    const channel = service.createChannel(channelInput);
+    await sync(statusTopology('up'));
+    await sync(statusTopology('down'));
+    await sync(statusTopology('down'), aliceAccess);
+    db.exec('DELETE FROM ee_drift_deliveries');
+    assert.equal(service.pruneRetention('2026-06-01T02:30:00.000Z'), 1);
+    assert.deepEqual(pendingFingerprints(service, channel.id), [`new_excessive_access:${ALICE}`]);
+  });
+
+  it('requires 16 characters from an env signing secret when it is saved and when it is used', async () => {
+    const good = 'GOODSECRET-0123456789';
+    const env: NodeJS.ProcessEnv = { PV_GOOD: good, PV_SHORT: 'SHORTSECRET', PV_PADDED: `${' '.repeat(20)}PADDED` };
+    let requests = 0;
+    const { db, service } = makeService(async () => {
+      requests += 1;
+      return ok;
+    }, env);
+    const channel = service.createChannel({ ...channelInput, signingSecret: 'env:PV_GOOD' });
+    for (const name of ['PV_SHORT', 'PV_PADDED', 'PV_UNSET']) {
+      const safeInputError = (error: unknown): boolean => {
+        assert.ok(error instanceof DriftInputError, name);
+        assert.ok(error.message.includes(name));
+        assert.equal(/SHORTSECRET|PADDED$/.test(error.message.replaceAll(name, '')), false, error.message);
+        return true;
+      };
+      const signingSecret = `env:${name}`;
+      assert.throws(() => service.createChannel({ ...channelInput, signingSecret }), safeInputError);
+      assert.throws(() => service.updateChannel(channel.id, { signingSecret }), safeInputError);
+    }
+    assert.equal(service.listChannels().length, 1);
+    assert.equal(dump(db, 'ee_drift_channels').includes(good), false);
+    assert.equal((await service.testChannel(channel.id)).status, 'succeeded');
+
+    env.PV_GOOD = 'ROTATEDSHORT';
+    const short = await service.testChannel(channel.id);
+    assert.equal(short.status, 'blocked');
+    assert.match(short.error!, /PV_GOOD.*at least 16 characters/);
+    assert.equal(short.error!.includes('ROTATEDSHORT'), false);
+    delete env.PV_GOOD;
+    const unset = await service.testChannel(channel.id);
+    assert.equal(unset.status, 'failed');
+    assert.match(unset.error!, /PV_GOOD.*not set/);
+    assert.equal(requests, 1);
+  });
+});

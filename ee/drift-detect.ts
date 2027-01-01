@@ -2,7 +2,7 @@
 // Licensed under the Platform Visualizer Commercial License (see ee/LICENSE).
 
 import { randomUUID } from 'node:crypto';
-import { auditAccess, worst, type Access, type Finding, type Holding } from '../src/shared/access.ts';
+import { LEVELS, auditAccess, worst, type Access, type Finding, type Holding } from '../src/shared/access.ts';
 import type { Topology } from '../src/shared/model.ts';
 import {
   OUTSIDE_KINDS,
@@ -16,6 +16,7 @@ import {
   type DriftEntityStatusSnapshot,
   type DriftEvent,
   type DriftExposedEntitySnapshot,
+  type DriftRuleType,
   type DriftSnapshot,
   type DriftSpofSnapshot,
 } from './drift-types.ts';
@@ -25,6 +26,15 @@ export { OUTSIDE_KINDS, PERIMETER_KINDS };
 /** `auditAccess` lists place names in grant order in this title, so only the fixed part is stable. */
 function findingKey(title: string): string {
   return title.replace(/^(Full control of all) of .+$/s, '$1');
+}
+
+/** Every high-severity title of `auditAccess`, up to the place name that the last one ends with. */
+const FINDING_WORDING = 'Anyone can change this|Someone from outside decides who has access|Full control of all';
+
+function accessFingerprint(
+  finding: Pick<DriftAccessFindingSnapshot, 'identityId' | 'role' | 'level' | 'targetIds' | 'findingTitle'>,
+): string {
+  return `new_excessive_access:${finding.identityId}:${finding.role}:${finding.level}:${finding.targetIds.join(',')}:${findingKey(finding.findingTitle)}`;
 }
 
 function recordHighFindings(
@@ -37,7 +47,13 @@ function recordHighFindings(
   const targetIds = [...holding.grant.on].sort();
   for (const finding of findings) {
     if (finding.severity !== 'high') continue;
-    const fingerprint = `new_excessive_access:${holding.holder.id}:${holding.grant.role}:${holding.grant.level}:${targetIds.join(',')}:${findingKey(finding.title)}`;
+    const fingerprint = accessFingerprint({
+      identityId: holding.holder.id,
+      role: holding.grant.role,
+      level: holding.grant.level,
+      targetIds,
+      findingTitle: finding.title,
+    });
     if (out[fingerprint]) continue;
     out[fingerprint] = {
       fingerprint,
@@ -171,8 +187,97 @@ export function compareDriftEvents(a: DriftEvent, b: DriftEvent): number {
   return a.fingerprint.localeCompare(b.fingerprint);
 }
 
-export function detectTopologyDrift(previous: DriftSnapshot, current: DriftSnapshot): DriftEvent[] {
+/**
+ * Scrubs names, ids, and addresses. Kinds, levels, and statuses keep their value, so erasing a word
+ * such as "down" can never make the snapshot fail `driftSnapshotSchema`.
+ */
+export function scrubDriftSnapshot(snapshot: DriftSnapshot, scrub: (text: string) => string): DriftSnapshot {
+  const scrubEntries = <T>(entries: Record<string, T>, scrubEntry: (entry: T) => T): Record<string, T> =>
+    Object.fromEntries(Object.entries(entries).map(([id, entry]) => [scrub(id), scrubEntry(entry)]));
+  const scrubNamed = <T extends { id: string; name: string }>(entry: T): T => ({
+    ...entry,
+    id: scrub(entry.id),
+    name: scrub(entry.name),
+  });
+
+  // A change in the fixed wording would change the fingerprint and repeat the alert.
+  const scrubPlace = (title: string): string =>
+    title.replace(new RegExp(`^(${FINDING_WORDING})?(.*)$`, 's'), (_, wording = '', rest) => wording + scrub(rest));
+
+  return {
+    exposed: scrubEntries(snapshot.exposed, (entry) => ({
+      ...scrubNamed(entry),
+      addresses: entry.addresses.map(scrub),
+    })),
+    spofs: scrubEntries(snapshot.spofs, scrubNamed),
+    excessiveAccess: Object.fromEntries(
+      Object.values(snapshot.excessiveAccess).map((finding) => {
+        const scrubbed: DriftAccessFindingSnapshot = {
+          ...finding,
+          identityId: scrub(finding.identityId),
+          identityName: scrub(finding.identityName),
+          role: scrub(finding.role),
+          targetIds: finding.targetIds.map(scrub),
+          scopeNames: finding.scopeNames.map(scrub),
+          findingTitle: scrubPlace(finding.findingTitle),
+        };
+        const fingerprint = accessFingerprint(scrubbed);
+        return [fingerprint, { ...scrubbed, fingerprint }];
+      }),
+    ),
+    entityStatuses: scrubEntries(snapshot.entityStatuses, scrubNamed),
+    lastDefiniteStatus: scrubEntries(snapshot.lastDefiniteStatus, (status) => status),
+  };
+}
+
+/** The fixed words that `detectTopologyDrift` puts around the names in `detail`. */
+const DETAIL_WORDING: Record<DriftRuleType, RegExp> = {
+  new_internet_exposure: / became internet-exposed via .+$/,
+  new_spof: /^Failure of | would bring down \d+ dependent .+$/g,
+  new_excessive_access: new RegExp(
+    ` gained high-severity finding "(?:${FINDING_WORDING})?(?: of )?|" via role "|" \\((?:${LEVELS.join('|')})\\)(?: on )?`,
+    'g',
+  ),
+  entity_status_regression: / regressed from up to down\.$/,
+};
+
+/** Metadata that holds one of our own fixed values, never a name. */
+const FIXED_METADATA = new Set(['exposureReason', 'previousStatus', 'currentStatus', 'identityKind', 'level']);
+
+/** The part of a fingerprint that comes from the source, without the rule and the finding wording. */
+export function fingerprintSubject(fingerprint: string): string {
+  const rule = DRIFT_RULE_TYPES.find((name) => fingerprint.startsWith(`${name}:`));
+  return (rule ? fingerprint.slice(rule.length + 1) : fingerprint).replace(new RegExp(`:(?:${FINDING_WORDING})$`), '');
+}
+
+/**
+ * The texts of an event that can name a person or a thing. Wording that this file does not know
+ * stays in, so a changed template can only make an erasure match too much, never too little.
+ */
+export function driftEventSubjects(event: DriftEvent): string[] {
+  const metadata = event.metadata ?? {};
+  const kind = event.entityKind ?? metadata.identityKind;
+  return [
+    event.title.replace(/^(?:New [a-z ]+|Entity went down): /, ''),
+    event.detail.replace(` (${kind})`, '').replace(DETAIL_WORDING[event.rule], '\n'),
+    event.entityId ?? '',
+    event.entityName ?? '',
+    fingerprintSubject(
+      event.fingerprint.replace(`:${metadata.role}:${metadata.level}:`, () => `:${metadata.role}:`),
+    ),
+    ...Object.entries(metadata).flatMap(([key, value]) =>
+      typeof value === 'string' && !FIXED_METADATA.has(key) ? [value] : [],
+    ),
+  ];
+}
+
+export function detectTopologyDrift(
+  previous: DriftSnapshot,
+  current: DriftSnapshot,
+  now: Date = new Date(),
+): DriftEvent[] {
   const events: DriftEvent[] = [];
+  const detectedAt = now.toISOString();
 
   // 1. New internet exposure
   for (const [entityId, entry] of Object.entries(current.exposed)) {
@@ -188,6 +293,7 @@ export function detectTopologyDrift(previous: DriftSnapshot, current: DriftSnaps
       entityId: entry.id,
       entityName: entry.name,
       entityKind: entry.kind,
+      detectedAt,
       metadata: {
         exposureReason: entry.exposureReason,
         portsCount: entry.ports.length,
@@ -210,6 +316,7 @@ export function detectTopologyDrift(previous: DriftSnapshot, current: DriftSnaps
       entityId: entry.id,
       entityName: entry.name,
       entityKind: entry.kind,
+      detectedAt,
       metadata: {
         downCount: entry.downCount,
         atRiskCount: entry.atRiskCount,
@@ -229,6 +336,7 @@ export function detectTopologyDrift(previous: DriftSnapshot, current: DriftSnaps
       severity: 'high',
       title: `New excessive access: ${finding.identityName}`,
       detail: `${finding.identityName} (${finding.identityKind}) gained high-severity finding "${finding.findingTitle}" via role "${finding.role}" (${finding.level})${scopeText}.`,
+      detectedAt,
       metadata: {
         identityId: finding.identityId,
         identityName: finding.identityName,
@@ -255,6 +363,7 @@ export function detectTopologyDrift(previous: DriftSnapshot, current: DriftSnaps
         entityId: currentEntity.id,
         entityName: currentEntity.name,
         entityKind: currentEntity.kind,
+        detectedAt,
         metadata: {
           previousStatus,
           currentStatus: currentEntity.status,

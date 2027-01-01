@@ -16,7 +16,7 @@ import {
 import {
   OUTSIDE_KINDS,
   buildAccessAuditSummary,
-  detectCriticalPaths,
+  detectCriticalPathsWithMeta,
   detectInternetExposure,
   detectSinglePointsOfFailure,
   type AccessAuditSummary,
@@ -76,6 +76,7 @@ export interface ComplianceDependenciesSection {
   totalLinks: number;
   singlePointsOfFailure: SinglePointOfFailure[];
   criticalPaths: CriticalPath[];
+  criticalPathsTruncated: boolean;
 }
 
 export type ComplianceControlStatus = 'observed' | 'attention_needed' | 'not_configured';
@@ -142,6 +143,7 @@ interface FrameworkEvaluationFacts {
   spofCount: number;
   topSpof?: SinglePointOfFailure;
   criticalPathCount: number;
+  criticalPathsTruncated: boolean;
   accessCoverageCount: number;
   identityCount: number;
   grantCount: number;
@@ -376,6 +378,10 @@ function evaluateCryptographyControl(facts: FrameworkEvaluationFacts): {
   };
 }
 
+/** Zero paths from a search that was cut off is no evidence that zero paths exist. */
+const TRUNCATED_PATHS_GAP =
+  'The critical-path search hit its depth, link, or path cap, so more critical paths can exist. Review the dependencies of internet-exposed entrypoints by hand.';
+
 function evaluatePerimeterControl(facts: FrameworkEvaluationFacts): {
   status: ComplianceControlStatus;
   evidence: string;
@@ -391,11 +397,18 @@ function evaluatePerimeterControl(facts: FrameworkEvaluationFacts): {
 
   const evidence = `Observed ${facts.internetExposedCount} internet-exposed entity/entities and ${facts.criticalPathCount} critical dependency path(s) from exposed entrypoints to SPOFs, databases, or storage.`;
 
-  if (facts.criticalPathCount > 0) {
+  if (facts.criticalPathCount > 0 || facts.criticalPathsTruncated) {
     return {
       status: 'attention_needed',
       evidence,
-      gap: `Review network segmentation, WAF/ingress controls, and redundancy along the ${facts.criticalPathCount} critical path(s) from internet-exposed entrypoints.`,
+      gap: [
+        facts.criticalPathCount > 0
+          ? `Review network segmentation, WAF/ingress controls, and redundancy along the ${facts.criticalPathCount} critical path(s) from internet-exposed entrypoints.`
+          : null,
+        facts.criticalPathsTruncated ? TRUNCATED_PATHS_GAP : null,
+      ]
+        .filter((part): part is string => part !== null)
+        .join(' '),
     };
   }
 
@@ -426,7 +439,7 @@ function evaluateFramework(
               evidence: `0 internal assets discovered across ${facts.posture.connectorCount} configured connector(s).`,
               gap: 'Configure read-only infrastructure connectors to maintain a current asset and exposure inventory.',
             }
-          : facts.criticalPathCount > 0 || facts.downInternalEntities > 0
+          : facts.criticalPathCount > 0 || facts.criticalPathsTruncated || facts.downInternalEntities > 0
             ? {
                 id: 'NIS2-Art21-2a',
                 title: 'Risk analysis and information system security visibility',
@@ -436,6 +449,7 @@ function evaluateFramework(
                   facts.criticalPathCount > 0
                     ? `Mitigate ${facts.criticalPathCount} critical path(s) connecting internet-exposed entrypoints to SPOFs or data stores.`
                     : null,
+                  facts.criticalPathsTruncated ? TRUNCATED_PATHS_GAP : null,
                   facts.downInternalEntities > 0
                     ? `Investigate ${facts.downInternalEntities} internal asset(s) currently reporting down status.`
                     : null,
@@ -642,7 +656,11 @@ export function buildComplianceExport(input: ComplianceExportInput): ComplianceE
   const framework: ComplianceFramework = input.framework ?? 'all';
   const exposedMap = detectInternetExposure(input.topology);
   const singlePointsOfFailure = detectSinglePointsOfFailure(input.topology);
-  const criticalPaths = detectCriticalPaths(input.topology, exposedMap, singlePointsOfFailure);
+  const { paths: criticalPaths, truncated: criticalPathsTruncated } = detectCriticalPathsWithMeta(
+    input.topology,
+    exposedMap,
+    singlePointsOfFailure,
+  );
   const accessAudit = buildAccessAuditSummary(input.access, input.topology);
 
   const entitySourceSet = new Set<string>();
@@ -708,6 +726,7 @@ export function buildComplianceExport(input: ComplianceExportInput): ComplianceE
     spofCount: singlePointsOfFailure.length,
     ...(singlePointsOfFailure[0] !== undefined ? { topSpof: singlePointsOfFailure[0] } : {}),
     criticalPathCount: criticalPaths.length,
+    criticalPathsTruncated,
     accessCoverageCount: posture.accessCoverageCount,
     identityCount: input.access.identities.length,
     grantCount: input.access.grants.length,
@@ -755,6 +774,7 @@ export function buildComplianceExport(input: ComplianceExportInput): ComplianceE
       totalLinks: input.topology.links.length,
       singlePointsOfFailure,
       criticalPaths,
+      criticalPathsTruncated,
     },
     accessAudit,
     frameworks,

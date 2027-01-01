@@ -196,6 +196,8 @@ export interface ComplianceExportBundle {
     totalLinks: number;
     singlePointsOfFailure: ComplianceSpofEntry[];
     criticalPaths: ComplianceCriticalPath[];
+    /** The search hit a limit, so paths can be missing. An empty list is then not evidence of none. */
+    criticalPathsTruncated: boolean;
   };
   accessAudit?: ComplianceAccessAuditSummary;
   frameworks?: ComplianceFrameworkAssessment[];

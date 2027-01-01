@@ -260,18 +260,33 @@ const MAX_PATH_HOPS = 25;
 /** Shared by all entrypoints of one call, so many entrypoints into one large graph stay cheap. */
 const MAX_LINKS_EXPLORED = 100_000;
 
-/**
- * Finds deterministic shortest dependency paths (BFS) from internet-exposed entrypoints to
- * critical targets (SPOFs, databases, storage). Entrypoints are searched most exposed first, and the
- * search stops at maxPaths, so a capped result favours the most exposed entrypoints.
- */
+export interface CriticalPathSearch {
+  paths: CriticalPath[];
+  /** A limit stopped the search, so more paths can exist. No paths then does not mean none exist. */
+  truncated: boolean;
+}
+
 export function detectCriticalPaths(
   topology: Topology,
   exposedMap: ReadonlyMap<string, ExposureReason>,
   spofs: readonly SinglePointOfFailure[],
   maxPaths = DEFAULT_MAX_CRITICAL_PATHS,
 ): CriticalPath[] {
-  if (maxPaths <= 0 || exposedMap.size === 0) return [];
+  return detectCriticalPathsWithMeta(topology, exposedMap, spofs, maxPaths).paths;
+}
+
+/**
+ * Finds deterministic shortest dependency paths (BFS) from internet-exposed entrypoints to
+ * critical targets (SPOFs, databases, storage). Entrypoints are searched most exposed first, so a
+ * result capped at maxPaths favours the most exposed entrypoints.
+ */
+export function detectCriticalPathsWithMeta(
+  topology: Topology,
+  exposedMap: ReadonlyMap<string, ExposureReason>,
+  spofs: readonly SinglePointOfFailure[],
+  maxPaths = DEFAULT_MAX_CRITICAL_PATHS,
+): CriticalPathSearch {
+  if (exposedMap.size === 0) return { paths: [], truncated: false };
 
   const entityById = new Map(topology.entities.map((entity) => [entity.id, entity]));
   const spofById = new Map(spofs.map((spof) => [spof.id, spof]));
@@ -288,7 +303,7 @@ export function detectCriticalPaths(
     }
   }
 
-  if (targetReasonsById.size === 0) return [];
+  if (targetReasonsById.size === 0) return { paths: [], truncated: false };
 
   // Restrict dependency traversal to internal (non-outside) entities so paths stay concrete.
   const internalLinks: Link[] = topology.links.filter((link) => {
@@ -343,9 +358,11 @@ export function detectCriticalPaths(
 
   const paths: CriticalPath[] = [];
   let linksExplored = 0;
+  let truncated = false;
 
   for (const { entity: entrypoint, reason: exposureReason } of entrypoints) {
-    if (paths.length >= maxPaths || linksExplored >= MAX_LINKS_EXPLORED) break;
+    // With every slot taken, the search goes on only until it knows that one more path exists.
+    if (truncated && (paths.length >= maxPaths || linksExplored >= MAX_LINKS_EXPLORED)) break;
 
     // BFS shortest-path parent tree along sorted outgoing dependencies.
     const reached = new Map<string, { hops: number; via?: { prevId: string; relation: Relation } }>([
@@ -354,13 +371,20 @@ export function detectCriticalPaths(
     const queue: string[] = [entrypoint.id];
     const targets: string[] = [];
 
-    for (let i = 0; i < queue.length && linksExplored < MAX_LINKS_EXPLORED; i++) {
-      const current = queue[i]!;
+    search: for (const current of queue) {
       const hops = reached.get(current)!.hops + 1;
-      if (hops > MAX_PATH_HOPS) break;
-      for (const link of sortedDeps.get(current) ?? []) {
+      const links = sortedDeps.get(current) ?? [];
+      if (links.length > 0 && linksExplored >= MAX_LINKS_EXPLORED) {
+        truncated = true;
+        break;
+      }
+      for (const link of links) {
         linksExplored++;
         if (reached.has(link.to)) continue;
+        if (hops > MAX_PATH_HOPS) {
+          truncated = true;
+          break search;
+        }
         reached.set(link.to, { hops, via: { prevId: current, relation: link.relation } });
         queue.push(link.to);
         if (targetReasonsById.has(link.to)) targets.push(link.to);
@@ -370,7 +394,9 @@ export function detectCriticalPaths(
     // The sort is stable, so targets of equal weight stay nearest first.
     targets.sort(compareTargets);
 
-    for (const targetId of targets.slice(0, maxPaths - paths.length)) {
+    const slots = Math.max(0, maxPaths - paths.length);
+    if (targets.length > slots) truncated = true;
+    for (const targetId of targets.slice(0, slots)) {
       const targetEntity = entityById.get(targetId)!;
       const path: CriticalPathNode[] = [];
       const relations: Relation[] = [];
@@ -409,7 +435,7 @@ export function detectCriticalPaths(
       a.targetId.localeCompare(b.targetId),
   );
 
-  return paths;
+  return { paths, truncated };
 }
 
 /**

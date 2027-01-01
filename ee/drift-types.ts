@@ -18,7 +18,8 @@ export const driftRuleTypeSchema = z.enum(DRIFT_RULE_TYPES);
 export const driftChannelTypeSchema = z.enum(DRIFT_CHANNEL_TYPES);
 export const driftDeliveryStatusSchema = z.enum(DRIFT_DELIVERY_STATUSES);
 
-export const MIN_INLINE_SIGNING_SECRET_LENGTH = 16;
+/** Applies to an inline secret and to the value that an `env:` reference resolves to. */
+export const MIN_SIGNING_SECRET_LENGTH = 16;
 
 export const DRIFT_SEVERITIES = ['high', 'medium'] as const;
 export type DriftSeverity = (typeof DRIFT_SEVERITIES)[number];
@@ -83,6 +84,8 @@ export const driftEventSchema = z.object({
   entityId: z.string().optional(),
   entityName: z.string().optional(),
   entityKind: z.string().optional(),
+  /** When the change was seen. A retried delivery keeps it, unlike the payload's own timestamp. */
+  detectedAt: z.string().optional(),
   metadata: z.record(z.string(), driftMetadataValueSchema).optional(),
 });
 export type DriftEvent = z.infer<typeof driftEventSchema>;

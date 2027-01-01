@@ -3,6 +3,7 @@ import { describe, test } from 'node:test';
 import {
   buildAccessAuditSummary,
   detectCriticalPaths,
+  detectCriticalPathsWithMeta,
   detectInternetExposure,
   detectSinglePointsOfFailure,
 } from '../ee/analysis.ts';
@@ -334,6 +335,38 @@ describe('ee/analysis helpers', () => {
     );
     assert.equal(chainPaths.length, 25);
     assert.equal(Math.max(...chainPaths.map((p) => p.hops)), 25);
+  });
+
+  test('detectCriticalPathsWithMeta reports truncation only when a limit hid something', () => {
+    const search = (databases: number, maxPaths?: number, entrypoints = ['ing']) => {
+      const dbs = Array.from({ length: databases }, (_, i) => makeEntity({ id: `db${i}`, kind: 'database', name: `db${i}` }));
+      const entities = [...entrypoints.map((id) => makeEntity({ id, kind: 'ingress', name: id })), ...dbs];
+      const links = entrypoints.flatMap((from) =>
+        dbs.map((db) => makeLink({ id: `${from}-${db.id}`, from, to: db.id, relation: 'connects_to' })),
+      );
+      const exposed = new Map(entrypoints.map((id) => [id, 'perimeter_kind' as const]));
+      const { paths, truncated } = detectCriticalPathsWithMeta({ entities, links }, exposed, [], maxPaths);
+      return [paths.length, truncated];
+    };
+    assert.deepEqual(search(25), [25, false]);
+    assert.deepEqual(search(26), [25, true]);
+    assert.deepEqual(search(2, 2, ['ing-1', 'ing-2']), [2, true]);
+    assert.deepEqual(search(1, 2, ['ing-1', 'ing-2']), [2, false]);
+    assert.deepEqual(search(1, 0), [0, true]);
+    assert.deepEqual(search(0), [0, false]);
+
+    const hub = makeEntity({ id: 'hub', kind: 'ingress', name: 'hub' });
+    const spokes = Array.from({ length: 100_001 }, (_, i) => makeEntity({ id: `s${i}`, kind: 'service', name: 's' }));
+    const db = makeEntity({ id: 'db', kind: 'database', name: 'db' });
+    const wide: Topology = {
+      entities: [hub, ...spokes, db],
+      links: [
+        ...spokes.map((s) => makeLink({ id: s.id, from: 'hub', to: s.id, relation: 'routes_to' })),
+        makeLink({ id: 'last', from: spokes.at(-1)!.id, to: 'db', relation: 'depends_on' }),
+      ],
+    };
+    const result = detectCriticalPathsWithMeta(wide, new Map([['hub', 'perimeter_kind' as const]]), []);
+    assert.deepEqual(result, { paths: [], truncated: true });
   });
 
   test('detectCriticalPaths keeps the heaviest targets of an entrypoint when it reaches the cap', () => {
@@ -846,6 +879,50 @@ describe('ee/compliance honesty', () => {
     const loopback = control(exportWith({ authMode: 'loopback' }), 'SOC2-CC6.1');
     assert.equal(loopback.status, 'attention_needed');
     assert.match(loopback.gap ?? '', /local-only/);
+  });
+
+  test('a database beyond the search depth never counts as an observed boundary', () => {
+    // Observed connections do not make a hop a single point of failure, which would be a path itself.
+    const exportChain = (hops: number) => {
+      const chain = Array.from({ length: hops + 1 }, (_, i) =>
+        makeEntity({ id: `c${i}`, kind: i === hops ? 'database' : 'service', name: `c${i}` }),
+      );
+      return buildComplianceExport({
+        generatedAt: '2027-01-01T12:00:00.000Z',
+        license: makeLicense(),
+        topology: {
+          entities: [makeEntity({ id: 'net', kind: 'internet', name: 'Internet' }), ...chain],
+          links: [
+            makeLink({ id: 'in', from: 'net', to: 'c0', relation: 'routes_to' }),
+            ...chain.slice(1).map((e, i) =>
+              makeLink({ id: `l${i}`, from: `c${i}`, to: e.id, relation: 'connects_to', evidence: 'observed' }),
+            ),
+          ],
+        },
+        access: { sources: ['k8s'], identities: [], scopes: [], grants: [] },
+        auditIntegrity: intact,
+        posture: hardened,
+      });
+    };
+    const PATH_CONTROLS = ['SOC2-CC6.6', 'ISO27001-A.8.20', 'NIS2-Art21-2a'];
+
+    const hidden = exportChain(26);
+    assert.equal(hidden.dependencies.criticalPaths.length, 0);
+    assert.equal(hidden.dependencies.criticalPathsTruncated, true);
+    for (const id of PATH_CONTROLS) {
+      assert.equal(control(hidden, id).status, 'attention_needed', id);
+      assert.match(control(hidden, id).gap!, /critical-path search hit its depth, link, or path cap/);
+    }
+    assert.ok(renderComplianceReportHtml(hidden).includes('SEARCH INCOMPLETE'));
+
+    const visible = exportChain(25);
+    assert.equal(visible.dependencies.criticalPaths.length, 1);
+    assert.equal(visible.dependencies.criticalPathsTruncated, false);
+    assert.equal(renderComplianceReportHtml(visible).includes('SEARCH INCOMPLETE'), false);
+
+    const clean = exportWith();
+    assert.equal(clean.dependencies.criticalPathsTruncated, false);
+    for (const id of PATH_CONTROLS) assert.equal(control(clean, id).status, 'observed', id);
   });
 
   test('demo mode never reports an observed control', () => {

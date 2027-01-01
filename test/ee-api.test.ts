@@ -1442,6 +1442,67 @@ describe('EE server core', () => {
     });
   });
 
+  test('stop() during a stalled webhook keeps a drift event that came and went meanwhile', async (t) => {
+    t.mock.method(console, 'warn', () => undefined);
+    const loaded = await loadEeModule();
+    assert.ok(loaded);
+    let requests = 0;
+    const ee: Partial<LoadedEeModule> = {
+      createDriftAlertService: (options) =>
+        loaded.createDriftAlertService!({
+          ...(options as object),
+          env: {},
+          requestFn: () => {
+            requests += 1;
+            return new Promise(() => undefined);
+          },
+        }),
+    };
+    await withApp(t, { ee }, async ({ app, platform, store, connectorId }) => {
+      const created = await makeProxyRequest(app, '/api/ee/drift-alerts/channels', {
+        method: 'POST',
+        user: 'adm',
+        group: 'pv-admins',
+        body: {
+          name: 'Stalled',
+          type: 'webhook',
+          webhookUrl: 'https://hooks.example.com/stalled',
+          rules: ['entity_status_regression'],
+        },
+      });
+      assert.equal(created.status, 201);
+      const receive = (a: 'up' | 'down', b: 'up' | 'down') =>
+        platform.receive(connectorId, {
+          entities: [
+            { id: 'svc-a', kind: 'service', name: 'entity-a', status: a },
+            { id: 'svc-b', kind: 'service', name: 'entity-b', status: b },
+          ],
+          links: [],
+        });
+      const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+      receive('up', 'up');
+      receive('down', 'up');
+      await settle();
+      assert.equal(requests, 1, 'the alert for entity-a is stalled');
+      receive('down', 'down');
+      receive('down', 'up');
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      const stopping = platform.stop();
+      await settle();
+      t.mock.timers.tick(5_000);
+      await stopping;
+
+      const titles = store
+        .eeDatabase()
+        .prepare("SELECT event_json ->> '$.title' AS title FROM ee_drift_pending_events ORDER BY title")
+        .all()
+        .map((row) => row.title);
+      assert.deepEqual(titles, ['Entity went down: entity-a', 'Entity went down: entity-b']);
+      assert.equal(requests, 1);
+    });
+  });
+
   test('request() leaves the upstream body out of errors with redactErrorBody', async (t) => {
     const server = http.createServer((_, res) => res.writeHead(500).end(JSON.stringify({ message: 'upstream detail' })));
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

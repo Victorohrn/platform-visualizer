@@ -34,6 +34,7 @@ import {
 import {
   DriftForbiddenError,
   DriftNotFoundError,
+  MIN_SIGNING_SECRET_LENGTH,
   type DriftChannelCreateInput,
   type DriftChannelSummary,
   type DriftChannelUpdateInput,
@@ -119,6 +120,7 @@ export class DriftAlertService {
   private readonly now: () => Date;
   private readonly getOrganization: () => string;
   private readonly isFeatureEnabled: () => boolean;
+  private deliveryDrainChain: Promise<unknown> = Promise.resolve();
 
   constructor(options: DriftAlertServiceOptions) {
     this.env = options.env ?? process.env;
@@ -252,6 +254,11 @@ export class DriftAlertService {
       if (!envVal) {
         throw new Error(`Environment variable ${varName} for signingSecret is not set or empty.`);
       }
+      if (envVal.length < MIN_SIGNING_SECRET_LENGTH) {
+        throw new BlockedDeliveryError(
+          `Environment variable ${varName} for signingSecret must have at least ${MIN_SIGNING_SECRET_LENGTH} characters.`,
+        );
+      }
       resolvedSecret = envVal;
     }
     captured.signingSecret = resolvedSecret;
@@ -268,6 +275,7 @@ export class DriftAlertService {
     payload: DriftDeliveryPayload,
   ): Promise<DriftDelivery> {
     const captured: ResolvedSecrets = {};
+    const startEpoch = this.store.erasureEpoch();
     let outcome: Pick<DriftDelivery, 'status' | 'httpStatus' | 'error'>;
 
     try {
@@ -302,24 +310,33 @@ export class DriftAlertService {
       test: payload.test,
       eventCount: payload.events.length,
       rules: [...new Set(payload.events.map((event) => event.rule))],
-      summary: payload.summary,
+      summary: this.store.erasuresSince(startEpoch).scrub(payload.summary),
       ...outcome,
     };
     this.store.recordDelivery(delivery);
     return delivery;
   }
 
+  /**
+   * Queues the drift in the database before the first await, so a slow webhook or a shutdown cannot
+   * lose a transition. Only the sending waits for earlier calls.
+   */
   async onTopologyUpdated(topology: Topology, access: Access): Promise<DriftDelivery[]> {
     if (this.isDemo() || !this.isFeatureEnabled()) {
       return [];
     }
+    this.queueDrift(topology, access);
+    const drain = this.deliveryDrainChain.then(() => this.drainPendingEvents());
+    this.deliveryDrainChain = drain.catch(() => undefined);
+    return drain;
+  }
 
+  private queueDrift(topology: Topology, access: Access): void {
     const nowDate = this.now();
-    const nowIso = nowDate.toISOString();
     const nowMs = nowDate.getTime();
     const previous = this.store.getBaseline();
     const current = captureDriftSnapshot(topology, access, previous);
-    const events = previous ? detectTopologyDrift(previous, current) : [];
+    const events = previous ? detectTopologyDrift(previous, current, nowDate) : [];
 
     const candidates = this.store.listChannels().filter((channel) => channel.enabled);
     const queued = candidates.map((channel) => ({
@@ -332,12 +349,16 @@ export class DriftAlertService {
         nowMs,
       ),
     }));
-    this.store.commitDrift(current, queued, nowIso);
+    this.store.commitDrift(current, queued, nowDate.toISOString());
+  }
 
+  private async drainPendingEvents(): Promise<DriftDelivery[]> {
+    // The license can expire while this drain waits for an earlier one.
+    if (!this.isFeatureEnabled()) return [];
     const deliveries: DriftDelivery[] = [];
     const organization = this.getOrganization();
 
-    for (const { id } of candidates) {
+    for (const { id } of this.store.listChannels()) {
       // An admin can change, disable, or delete the channel while an earlier delivery is in flight.
       const channel = this.store.getChannelSummary(id);
       if (!channel?.enabled) continue;
@@ -348,20 +369,23 @@ export class DriftAlertService {
         .sort(compareDriftEvents);
       if (due.length === 0) continue;
 
+      const startEpoch = this.store.erasureEpoch();
+      const sentAt = this.now();
       const delivery = await this.deliverToChannel(channel, {
         schemaVersion: 'pv-drift-alert/v1',
         eventId: randomUUID(),
-        timestamp: nowIso,
+        timestamp: sentAt.toISOString(),
         organization,
         test: false,
         summary: buildDeliverySummary(due, false),
         events: due,
       });
       if (delivery.status === 'succeeded') {
+        const erasures = this.store.erasuresSince(startEpoch);
         this.store.completePendingEvents(
           id,
-          due.map((event) => event.fingerprint),
-          nowMs,
+          due.map((event) => event.fingerprint).filter((fingerprint) => !erasures.matchesFingerprint(fingerprint)),
+          sentAt.getTime(),
         );
       } else {
         this.store.trimPendingEvents(id);

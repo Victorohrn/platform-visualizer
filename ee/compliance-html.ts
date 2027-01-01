@@ -439,7 +439,7 @@ function renderFrameworkSections(bundle: ComplianceExportBundle): string {
 }
 
 function renderSpofSection(bundle: ComplianceExportBundle): string {
-  const { singlePointsOfFailure, criticalPaths } = bundle.dependencies;
+  const { singlePointsOfFailure, criticalPaths, criticalPathsTruncated } = bundle.dependencies;
 
   const spofTable =
     singlePointsOfFailure.length === 0
@@ -526,7 +526,7 @@ function renderSpofSection(bundle: ComplianceExportBundle): string {
   return `<h3>Single Points of Failure (${singlePointsOfFailure.length})</h3>
 ${spofTable}
 <h3>Critical Dependency Paths (${criticalPaths.length})</h3>
-${pathTable}`;
+${criticalPathsTruncated ? `<p>${renderBadge('SEARCH INCOMPLETE', 'badge-warn')} The critical-path search hit its depth, link, or path cap, so more critical paths can exist than this report lists.</p>\n` : ''}${pathTable}`;
 }
 
 function renderAccessAuditSection(bundle: ComplianceExportBundle): string {
@@ -765,7 +765,7 @@ export function renderComplianceReportHtml(bundle: ComplianceExportBundle): stri
         <div class="kpi-card">
           <div class="kpi-label">Internet Exposed</div>
           <div class="kpi-value">${summary.internetExposedEntities}</div>
-          <div class="kpi-sub">${bundle.dependencies.criticalPaths.length} critical paths</div>
+          <div class="kpi-sub">${bundle.dependencies.criticalPaths.length} critical paths${bundle.dependencies.criticalPathsTruncated ? ' (search incomplete)' : ''}</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">Single Points of Failure</div>

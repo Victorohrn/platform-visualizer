@@ -26,7 +26,7 @@ export interface RenderedComplianceHtml {
 }
 
 export interface DriftAlertServiceHandle extends DriftServiceLike {
-  /** Returns the number of scrubbed rows. */
+  /** Returns the number of scrubbed or deleted rows. */
   eraseIdentityData(identifier: string): number;
   /** Returns the number of deleted rows. */
   pruneRetention(cutoffIso: string): number;

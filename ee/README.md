@@ -42,7 +42,7 @@ compliance. Every bundle carries this disclaimer.
 | Section | Contents |
 | --- | --- |
 | Asset inventory | Each entity's name, kind, layer, group, status, internet exposure, and sources. Raw entity attributes and secret values are never exported. |
-| Dependencies | Single points of failure with their blast radius, and critical paths from internet-exposed entry points to single points of failure, databases, and storage. |
+| Dependencies | Single points of failure with their blast radius, and critical paths from internet-exposed entry points to single points of failure, databases, and storage. `criticalPathsTruncated` is `true` when the path search hit a limit, and the controls that use it then report `attention_needed`. |
 | Access audit | Excessive grants with severity and advice, wide scopes, and guest or external principals. |
 | Audit integrity | Result of verifying the HMAC-SHA256 audit chain and the denial log: valid or not, entries checked, and whether the chain is keyed. |
 | Framework readiness | For NIS2, ISO 27001, and SOC 2, each mapped control is `observed`, `attention_needed`, or `not_configured`, with its evidence and any gap. |
@@ -74,7 +74,7 @@ previous snapshot. The first sync records the baseline and sends nothing.
 
 | Rule | Fires when |
 | --- | --- |
-| `new_internet_exposure` | An entity becomes internet-exposed: it is a perimeter kind, or it is linked to an external or internet entity. |
+| `new_internet_exposure` | An entity becomes internet-exposed: it is a perimeter kind (ingress, load balancer, tunnel, or DNS record), it has a direct link to or from an `internet` entity, or a public external host links in to it. Outbound links to external hosts and links from private external hosts do not count. |
 | `new_spof` | An entity becomes a single point of failure. |
 | `new_excessive_access` | An identity gains a new high-severity access finding. |
 | `entity_status_regression` | An entity goes from up to down, including `up` to `unknown` to `down`. |
@@ -82,6 +82,14 @@ previous snapshot. The first sync records the baseline and sends nothing.
 Each channel subscribes to one or more rules. Its cooldown (1 to 1440 minutes,
 default 60) suppresses repeat alerts for the same rule and target. The cooldown
 starts only after a successful delivery, and a failed delivery is retried.
+
+Each event is saved as pending before it is sent, so a slow webhook or a restart
+does not lose it. It is retried after later syncs until it is delivered, the
+channel is disabled, deleted, or no longer subscribes to its rule, or the event
+is older than `ENTITY_CHANGE_RETENTION_DAYS`. Each channel keeps at most its 50
+newest undelivered events after a failed delivery. `detectedAt` on an event is
+the time of detection, which a retry keeps. The `timestamp` of the payload is
+the time of sending.
 
 ### Channels
 
@@ -93,8 +101,9 @@ starts only after a successful delivery, and a failed delivery is retried.
 
 ### Verify a signed webhook
 
-A `webhook` channel with a signing secret (at least 16 characters, or an
-`env:PV_*` reference) sends two headers:
+A `webhook` channel with a signing secret sends two headers. The secret needs at
+least 16 characters. For an `env:PV_*` reference, this applies to the value of
+the variable, which is checked when you save the channel and before each delivery.
 
 - `X-PV-Timestamp`: Unix time in seconds.
 - `X-PV-Signature-256`: `sha256=<hex>`, the HMAC-SHA256 of

@@ -374,15 +374,10 @@ export function createApp(
 
   if (activeDriftService) {
     eeStorage.registerSecretHooks(activeDriftService);
-    let driftEvalChain: Promise<void> = Promise.resolve();
-    platform.onTopologySynced((topology, access) => {
+    // Called directly, because the service saves the drift before it waits for an earlier delivery.
+    platform.onTopologySynced(async (topology, access) => {
       if (isDemo || !licenseManager.hasFeature('drift_alerts')) return;
-      const evaluation = driftEvalChain.then(async () => {
-        await activeDriftService.onTopologyUpdated(topology, access);
-      });
-      // The platform logs the failure. The next evaluation runs regardless.
-      driftEvalChain = evaluation.catch(() => undefined);
-      return evaluation;
+      await activeDriftService.onTopologyUpdated(topology, access);
     });
   }
 
