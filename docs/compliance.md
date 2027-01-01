@@ -30,6 +30,29 @@ Platform Visualizer provides technical security controls aligned with major ente
 | **HIPAA Security Rule** | §164.312(a)(2)(i)/(iv) (unique IDs, encryption), §164.312(b) (audit controls), §164.312(e)(1) (transmission security), §164.316(b)(2) (retention via SIEM) | **ePHI Caveat:** Platform Visualizer is designed for infrastructure metadata, not ePHI. Keep `collectPodLogs: false` and `AI_DISABLED=true` if workloads process ePHI, execute BAAs with any external log/AI processors, and retain external audit logs for 6 years. |
 | **FedRAMP** | SC-8(1), SC-28(1), AU-9, AC-5, CM-7, SI-7 | **FIPS 140-3 Prerequisite:** Standard upstream Node.js images use non-FIPS OpenSSL. For FedRAMP or FIPS 140-3 mandates, rebuild from a FIPS-validated base image and run Node.js with `--force-fips`, enforce mTLS on every hop, use KMS-backed secrets (`PV_REQUIRE_MANAGED_SECRETS=true`), and complete an organizational ATO package. |
 
+## Optional Evidence Pack (`compliance_export`, Team+)
+
+Every control in the tables above is MIT-licensed and works without a license. This includes `PV_ENTERPRISE_MODE`, proxy RBAC, encryption at rest, the HMAC audit chain with `GET /api/monitoring/audit/verify`, and the IAM access audit.
+
+The commercial `compliance_export` feature collects what those controls already record into one JSON or HTML file for an auditor. It adds no security control, and no control depends on it.
+
+| | MIT core | Evidence Pack (Team+) |
+| --- | --- | --- |
+| Topology, single points of failure, internet exposure | Map and failure simulation | Asset inventory, single points of failure, critical paths |
+| IAM access audit | **Access** page, `GET /api/access` | Excessive grants, wide scopes, guest and external principals |
+| Audit log integrity | `GET /api/monitoring/audit/verify` | Verification result at export time |
+| Framework mapping | This document | Status, evidence, and gap per mapped control for NIS2, ISO 27001, and SOC 2 |
+
+**The bundle is point-in-time technical evidence for auditor review. It is not a legal compliance certification, an audit opinion, or a guarantee of compliance.** It covers only what the configured connectors report at the time of export. An `observed` control means that Platform Visualizer found supporting technical evidence, not that the control operates effectively over an audit period.
+
+An `auditor` or `admin` downloads it under **Monitor > Settings** or from the API:
+
+```sh
+curl -OJ "https://<host>/api/ee/compliance-export?format=html&framework=iso27001"
+```
+
+Each export is recorded as `ee.compliance.export` in the audit log. The file contains infrastructure names and the names of identities with excessive access, so apply your confidential-data handling and retention rules to downloaded copies. See [ee/README.md](../ee/README.md#compliance-evidence-pack-compliance_export) for the full contents and output security.
+
 ## Data Inventory & Classification
 
 | Data Category | Storage Location | Contains Personal Data? | Protection & Retention |
@@ -41,6 +64,7 @@ Platform Visualizer provides technical security controls aligned with major ente
 | Incidents, entity changes, states, streaks & remediation ledger | SQLite (`incidents`, `entity_changes`, `entity_states`, `failure_streaks`, `remediation_ledger`) | Minimal (operator usernames; pod logs off by default) | Centralized secret redaction; TTL pruning (`INCIDENT_RETENTION_DAYS`, default 365; `ENTITY_CHANGE_RETENTION_DAYS`, default 90; `remediation_ledger` 5,000-row cap); `POST /api/admin/erasure` scrubs text fields/object keys and consistently rekeys resolver-qualified entity IDs and canonical target keys across `entity_states`, `failure_streaks`, `entity_changes`, `remediation_ledger`, and terminal `incidents` (active incidents and SoD attribution fields `triggeredBy`/`approvedBy`/`resolvedBy`/`playbookUpdatedBy`/`configUpdatedBy` are retained to preserve change-control accountability under GDPR Art. 17(3)(b)/(e)) |
 | Playbooks & monitoring configuration | SQLite (`playbooks`, `monitoring_config`) | Minimal (`updatedBy` operator identifier) | Retained as SoD accountability metadata (`updatedBy` is not scrubbed by erasure so author-independence controls cannot be bypassed) |
 | AI Advisor reports | SQLite (`advisor_reports`) | Indirectly (recommendations referencing entities/identities) | TTL pruning (`ADVISOR_REPORT_RETENTION_DAYS`, default 90); clearable via `DELETE /api/advisor/report`; prose fields, `affectedEntities`, and `affectedIdentities` scrubbed via `POST /api/admin/erasure` |
+| Drift alert channels, baseline & delivery history (`drift_alerts`, Team+) | SQLite (`ee_drift_*`) | Possibly (names of identities with high-severity access findings) | Webhook URLs and signing secrets AES-256-GCM encrypted at rest (or `env:PV_*`) and never returned by the API; delivery history capped at 200 rows; alerts leave the system to the configured Slack, Teams, or webhook destination |
 | Security audit events | SQLite (`audit_log`, `audit_denials`) + `stdout` SIEM | Yes (operator usernames, client IPs, User-Agents) | HMAC-SHA256 chained with pre-write-verified signed checkpoint; local TTL (`AUDIT_RETENTION_DAYS`, default 365; enterprise minimum floor `AUDIT_MIN_RETENTION_DAYS` / `90`); **never mutated by erasure** (preserves forensic integrity under GDPR Art. 17(3)(b)/(e)) |
 
 ### AI Outbound Data Inventory

@@ -705,6 +705,8 @@ dialog form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; p
 .monitor-settings-card, .monitor-changes-card { display: grid; gap: 14px; padding: 18px 20px; }
 .monitor-settings-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .monitor-settings-head h2 { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 0; }
+.page section.monitor-settings-card { margin-top: 0; }
+.page .monitor-settings-head h2 { margin-bottom: 0; }
 .monitor-settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .monitor-cooldown-field { max-width: 260px; }
 .monitor-ai-note { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border-radius: 10px; background: var(--glass); border: 1px solid var(--line); color: var(--ink-2); font-size: 0.875rem; }
@@ -715,6 +717,8 @@ dialog form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; p
   padding: 10px 12px; border-radius: 10px; background: var(--glass-sunken); border: 1px solid var(--line);
   font-size: 0.875rem;
 }
+.settings-gate { display: flex; align-items: flex-start; gap: 8px; }
+.settings-gate svg { flex: none; margin-top: 3px; }
 .compliance-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 14px; }
 .compliance-framework-field { flex: 1 1 280px; min-width: 0; }
 .compliance-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }

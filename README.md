@@ -111,6 +111,17 @@ kubectl apply -k deploy/k8s/overlays/production
 
 See [docs/deployment.md](docs/deployment.md) for environment variables, the `production-mtls` native-mTLS overlay, the example nginx auth-proxy Ingress (`deploy/k8s/ingress-auth-proxy.yaml`), network isolation, SSE buffering, and configuration for `oauth2-proxy`, Authelia, Authentik, Cloudflare Access, nginx, and Traefik.
 
+## Open core and commercial features
+
+Everything outside [`ee/`](ee/) is MIT-licensed: the map, failure simulation, access audit, monitoring, and every security control, including `PV_ENTERPRISE_MODE`, proxy RBAC, encryption at rest, and the audit chain. None of it needs a license key.
+
+`ee/` holds optional features under a [commercial license](ee/LICENSE). Two are available, both for Team and higher tiers:
+
+- **Compliance evidence pack (`compliance_export`):** a point-in-time JSON or HTML report of assets, dependencies, access findings, and audit integrity, mapped to NIS2, ISO 27001, and SOC 2. It is evidence for an auditor, not a certification ([docs/compliance.md](docs/compliance.md)).
+- **Drift alerts (`drift_alerts`):** Slack, Microsoft Teams, or signed webhook alerts for new internet exposure, new single points of failure, new excessive access, and entities that go down.
+
+License keys are verified offline. Without one, the default image runs as the Community edition. To leave `ee/` out of the image, build with `--build-arg INCLUDE_EE=false`. See [ee/README.md](ee/README.md).
+
 ## Development
 
 ```sh

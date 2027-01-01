@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { FileDown, Search as SearchIcon, X } from 'lucide-react';
+import { Search as SearchIcon, ShieldCheck, X } from 'lucide-react';
 import { IDENTITY_KINDS, SEVERITIES, worst, type Access, type Finding, type Grant, type Holding, type Identity, type Level } from '../shared/access.ts';
 import type { ConnectorInfo, Entity } from '../shared/model.ts';
 import { count, find, rank, splitHolders, type AccessIndex, type Entry } from './access-index.ts';
@@ -52,8 +52,10 @@ export function AccessPage({ access, index, entities, connectors, view, id }: Pr
         <div className="audit-head">
           <h1>Access</h1>
           <a className="audit-export-link" href="#monitor/settings">
-            <FileDown size={14} aria-hidden />
-            <span>Compliance export</span>
+            <ShieldCheck size={14} aria-hidden />
+            <span>
+              Compliance export<span className="visually-hidden"> in monitoring settings</span>
+            </span>
           </a>
         </div>
         <Coverage connectors={connectors} covered={covered} />

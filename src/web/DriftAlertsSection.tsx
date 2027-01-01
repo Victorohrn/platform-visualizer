@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState, type SubmitEvent } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type SubmitEvent } from 'react';
 import {
   BellRing,
   CheckCircle2,
@@ -52,7 +52,7 @@ const DRIFT_RULES: readonly { key: DriftRuleType; label: string; description: st
   {
     key: 'entity_status_regression',
     label: 'Entity status regression',
-    description: 'Alert when a tracked entity degrades or transitions from healthy to down.',
+    description: 'Fires when a monitored entity transitions from up to down (including via unknown).',
   },
 ];
 
@@ -99,6 +99,10 @@ function channelTypeBadge(type: DriftChannelType): string {
   }
 }
 
+function channelTypeLabel(type: DriftChannelType): string {
+  return CHANNEL_TYPES.find((item) => item.value === type)?.label ?? type;
+}
+
 function channelTypePlaceholder(type: DriftChannelType): string {
   const found = CHANNEL_TYPES.find((item) => item.value === type);
   return found?.placeholder ?? 'https://... or env:PV_DRIFT_WEBHOOK';
@@ -110,6 +114,8 @@ const DELIVERY_STATUS_META: Record<DriftDeliveryStatus, { label: string; tone: s
   blocked: { label: 'Blocked', tone: 'at-risk' },
 };
 
+const MIN_SIGNING_SECRET_LENGTH = 16;
+
 function clampCooldown(value: number): number {
   if (!Number.isFinite(value)) return 60;
   return Math.max(1, Math.min(1440, Math.round(value)));
@@ -118,6 +124,7 @@ function clampCooldown(value: number): number {
 interface FormState {
   mode: 'create' | 'edit';
   editingId?: string;
+  savedType?: DriftChannelType;
   existingSigningSecret: boolean;
   name: string;
   type: DriftChannelType;
@@ -148,6 +155,7 @@ function formFromChannel(channel: DriftChannelSummary): FormState {
   return {
     mode: 'edit',
     editingId: channel.id,
+    savedType: channel.type,
     existingSigningSecret: channel.signingSecretConfigured,
     name: channel.name,
     type: channel.type,
@@ -168,10 +176,12 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
   const [deliveries, setDeliveries] = useState<DriftDelivery[]>([]);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string>();
+  const [loadError, setLoadError] = useState<string>();
+  const [actionError, setActionError] = useState<string>();
   const [notice, setNotice] = useState<string>();
 
   const [form, setForm] = useState<FormState | null>(null);
+  const [formSession, setFormSession] = useState(0);
   const [formError, setFormError] = useState<string>();
   const [saving, setSaving] = useState(false);
   const [busyChannelId, setBusyChannelId] = useState<string>();
@@ -183,11 +193,18 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
   const webhookId = useId();
   const secretId = useId();
   const cooldownId = useId();
+  const headingId = useId();
+  const formHeadingId = useId();
+  const readOnlyId = useId();
+
+  const addButton = useRef<HTMLButtonElement>(null);
+  const formOpener = useRef<HTMLButtonElement>(null);
+  const cancelledDeleteId = useRef<string>(undefined);
 
   const loadData = useCallback(async (isRefresh = false) => {
     if (isRefresh) setRefreshing(true);
     else setLoading(true);
-    setError(undefined);
+    setLoadError(undefined);
     try {
       const [channelsRes, deliveriesRes] = await Promise.all([
         api.ee.listDriftChannels(),
@@ -196,7 +213,7 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
       setChannels(channelsRes.channels);
       setDeliveries(deliveriesRes.deliveries);
     } catch (e) {
-      setError((e as Error).message);
+      setLoadError((e as Error).message);
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -208,7 +225,7 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
     void loadData(false);
   }, [isActive, loadData]);
 
-  const adminDisabledTitle = !canEdit ? 'Admin role required to manage drift alert channels' : undefined;
+  const readOnlyDescription = canEdit ? undefined : readOnlyId;
 
   if (!isActive) {
     const statusBadge = (() => {
@@ -232,9 +249,9 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
     })();
 
     return (
-      <div className="monitor-settings-card drift-alerts-card" aria-label="Drift alerts">
+      <section className="monitor-settings-card drift-alerts-card" aria-labelledby={headingId}>
         <div className="monitor-settings-head">
-          <h2>
+          <h2 id={headingId}>
             <BellRing size={16} aria-hidden /> Drift alerts
           </h2>
           <div className="advisor-tags">
@@ -275,9 +292,32 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
             ))}
           </ul>
         </div>
-      </div>
+      </section>
     );
   }
+
+  const openForm = (next: FormState, opener: HTMLButtonElement) => {
+    formOpener.current = opener;
+    setConfirmDeleteId(undefined);
+    setFormError(undefined);
+    setForm(next);
+    setFormSession((session) => session + 1);
+  };
+
+  const closeForm = () => {
+    setForm(null);
+    setFormError(undefined);
+    formOpener.current?.focus();
+  };
+
+  const changeFormType = (type: DriftChannelType) => {
+    setForm((current) => {
+      if (!current) return current;
+      const leavingWebhook = current.type === 'webhook' && type !== 'webhook';
+      return { ...current, type, ...(leavingWebhook ? { signingSecret: '', clearSigningSecret: false } : {}) };
+    });
+    setFormError(undefined);
+  };
 
   const toggleFormRule = (rule: DriftRuleType, checked: boolean) => {
     setForm((current) => {
@@ -306,6 +346,15 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
       setFormError('Webhook URL or env:VAR_NAME reference is required.');
       return;
     }
+    if (
+      form.type === 'webhook' &&
+      trimmedSecret &&
+      !trimmedSecret.startsWith('env:') &&
+      trimmedSecret.length < MIN_SIGNING_SECRET_LENGTH
+    ) {
+      setFormError(`Signing secret must be at least ${MIN_SIGNING_SECRET_LENGTH} characters, or an env:PV_* reference.`);
+      return;
+    }
     if (form.rules.length === 0) {
       setFormError('Select at least one drift rule.');
       return;
@@ -313,7 +362,7 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
 
     setSaving(true);
     setFormError(undefined);
-    setError(undefined);
+    setActionError(undefined);
     setNotice(undefined);
 
     try {
@@ -351,7 +400,7 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
         const updated = await api.ee.updateDriftChannel(form.editingId, patch);
         setNotice(`Updated drift alert channel "${updated.name}".`);
       }
-      setForm(null);
+      closeForm();
       await loadData(true);
       onAuditChanged?.();
     } catch (e) {
@@ -364,7 +413,7 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
   const handleToggleEnabled = async (channel: DriftChannelSummary, nextEnabled: boolean) => {
     if (!canEdit || busyChannelId) return;
     setBusyChannelId(channel.id);
-    setError(undefined);
+    setActionError(undefined);
     setNotice(undefined);
     try {
       const updated = await api.ee.updateDriftChannel(channel.id, { enabled: nextEnabled });
@@ -372,7 +421,7 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
       setNotice(`Channel "${updated.name}" ${updated.enabled ? 'enabled' : 'disabled'}.`);
       onAuditChanged?.();
     } catch (e) {
-      setError((e as Error).message);
+      setActionError((e as Error).message);
     } finally {
       setBusyChannelId(undefined);
     }
@@ -381,7 +430,7 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
   const handleTestChannel = async (channel: DriftChannelSummary) => {
     if (!canEdit || testingChannelId) return;
     setTestingChannelId(channel.id);
-    setError(undefined);
+    setActionError(undefined);
     setNotice(undefined);
     try {
       const { delivery } = await api.ee.testDriftChannel(channel.id);
@@ -390,14 +439,14 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
       if (delivery.status === 'succeeded') {
         setNotice(`Test alert sent to "${channel.name}"${httpPart}.`);
       } else {
-        setError(
+        setActionError(
           `Test delivery to "${channel.name}" ${statusMeta.label.toLowerCase()}${httpPart}: ${delivery.error ?? delivery.summary}`,
         );
       }
       await loadData(true);
       onAuditChanged?.();
     } catch (e) {
-      setError((e as Error).message);
+      setActionError((e as Error).message);
     } finally {
       setTestingChannelId(undefined);
     }
@@ -406,30 +455,34 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
   const handleDeleteChannel = async (channel: DriftChannelSummary) => {
     if (!canEdit || busyChannelId) return;
     setBusyChannelId(channel.id);
-    setError(undefined);
+    setActionError(undefined);
     setNotice(undefined);
     try {
       await api.ee.deleteDriftChannel(channel.id);
       setConfirmDeleteId(undefined);
       if (form?.editingId === channel.id) setForm(null);
       setNotice(`Deleted drift alert channel "${channel.name}".`);
+      addButton.current?.focus();
       await loadData(true);
       onAuditChanged?.();
     } catch (e) {
-      setError((e as Error).message);
+      setActionError((e as Error).message);
     } finally {
       setBusyChannelId(undefined);
     }
   };
 
+  const typeChanged = form?.savedType !== undefined && form.savedType !== form.type;
+
   return (
-    <div className="monitor-settings-card drift-alerts-card" aria-label="Drift alerts">
+    <section className="monitor-settings-card drift-alerts-card" aria-labelledby={headingId}>
       <div className="monitor-settings-head drift-alerts-head">
-        <h2>
+        <h2 id={headingId}>
           <BellRing size={16} aria-hidden /> Drift alerts
         </h2>
         <div className="drift-head-actions">
           <span className="tag up">Enabled</span>
+          {!canEdit && <span className="tag at-risk">Read-only</span>}
           <button
             type="button"
             className="button"
@@ -440,15 +493,12 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
             Refresh
           </button>
           <button
+            ref={addButton}
             type="button"
             className="button primary"
             disabled={!canEdit}
-            title={adminDisabledTitle}
-            onClick={() => {
-              setConfirmDeleteId(undefined);
-              setFormError(undefined);
-              setForm(createInitialForm());
-            }}
+            aria-describedby={readOnlyDescription}
+            onClick={(e) => openForm(createInitialForm(), e.currentTarget)}
           >
             <Plus size={15} aria-hidden />
             Add channel
@@ -462,9 +512,12 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
       </p>
 
       {!canEdit && (
-        <p className="warning" role="status">
-          Admin role required to create, edit, test, or delete drift alert channels (current role: {actorRole}). Showing
-          read-only channel summaries and delivery history.
+        <p id={readOnlyId} className="warning compliance-notice settings-gate">
+          <Lock size={14} aria-hidden />
+          <span>
+            Read-only: your role is {actorRole}. Creating, editing, enabling, testing, and deleting drift alert channels
+            requires the admin role.
+          </span>
         </p>
       )}
 
@@ -475,24 +528,27 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
         </p>
       )}
 
-      {error && (
+      {actionError && (
         <p className="error" role="alert">
-          {error}
+          {actionError}
+        </p>
+      )}
+
+      {loadError && (
+        <p className="error" role="alert">
+          Could not load drift alert channels and deliveries: {loadError}
         </p>
       )}
 
       {form && (
-        <form className="drift-form" onSubmit={handleSubmitForm} aria-label={form.mode === 'create' ? 'Add drift alert channel' : 'Edit drift alert channel'}>
+        <form key={formSession} className="drift-form" onSubmit={handleSubmitForm} aria-labelledby={formHeadingId}>
           <div className="drift-form-head">
-            <h3>{form.mode === 'create' ? 'New drift alert channel' : `Edit channel: ${form.name}`}</h3>
+            <h3 id={formHeadingId}>{form.mode === 'create' ? 'New drift alert channel' : `Edit channel: ${form.name}`}</h3>
             <button
               type="button"
               className="icon-button"
               aria-label="Close channel form"
-              onClick={() => {
-                setForm(null);
-                setFormError(undefined);
-              }}
+              onClick={closeForm}
             >
               <X size={16} aria-hidden />
             </button>
@@ -504,6 +560,7 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
               <input
                 id={nameId}
                 type="text"
+                autoFocus
                 required
                 placeholder="e.g. Security Ops Slack"
                 value={form.name}
@@ -519,15 +576,7 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
               <select
                 id={typeId}
                 value={form.type}
-                onChange={(e) => {
-                  const nextType = e.target.value as DriftChannelType;
-                  setForm({
-                    ...form,
-                    type: nextType,
-                    ...(nextType !== 'webhook' ? { clearSigningSecret: false } : {}),
-                  });
-                  setFormError(undefined);
-                }}
+                onChange={(e) => changeFormType(e.target.value as DriftChannelType)}
               >
                 {CHANNEL_TYPES.map((option) => (
                   <option key={option.value} value={option.value}>
@@ -541,7 +590,7 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
           <div className="field">
             <label htmlFor={webhookId}>
               Webhook URL
-              {form.mode === 'edit' && <span className="optional">leave blank to keep existing URL</span>}
+              {form.mode === 'edit' && !typeChanged && <span className="optional">leave blank to keep existing URL</span>}
             </label>
             <input
               id={webhookId}
@@ -549,16 +598,27 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
               spellCheck={false}
               required={form.mode === 'create'}
               placeholder={channelTypePlaceholder(form.type)}
+              aria-describedby={`${webhookId}-type ${webhookId}-hint`}
               value={form.webhookUrl}
               onChange={(e) => {
                 setForm({ ...form, webhookUrl: e.target.value });
                 setFormError(undefined);
               }}
             />
-            <small>
+            {/* Stays mounted so that screen readers announce the note when it appears. */}
+            <div id={`${webhookId}-type`} role="status">
+              {typeChanged && form.savedType && (
+                <p className="warning compliance-notice">
+                  Destination changed from {channelTypeLabel(form.savedType)} to {channelTypeLabel(form.type)}. Update
+                  the webhook URL to match. If you leave it blank, alerts still go to the saved{' '}
+                  {channelTypeLabel(form.savedType)} URL.
+                </p>
+              )}
+            </div>
+            <small id={`${webhookId}-hint`}>
               Supports <code>https://</code> webhook URLs or secret-free environment references like{' '}
               <code>env:PV_DRIFT_WEBHOOK</code>.
-              {form.mode === 'edit' ? ' Leaving this blank preserves the currently configured URL.' : ''}
+              {form.mode === 'edit' && !typeChanged ? ' Leaving this blank preserves the currently configured URL.' : ''}
             </small>
           </div>
 
@@ -568,7 +628,7 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
                 HMAC-SHA256 signing secret
                 <span className="optional">
                   {form.mode === 'edit' && form.existingSigningSecret
-                    ? 'configured — leave blank to keep'
+                    ? 'configured, leave blank to keep'
                     : 'optional'}
                 </span>
               </label>
@@ -577,13 +637,18 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
                 type="password"
                 autoComplete="new-password"
                 disabled={form.clearSigningSecret}
-                placeholder="Optional HMAC-SHA256 secret or env:PV_DRIFT_SECRET"
+                placeholder="env:PV_DRIFT_SECRET"
+                aria-describedby={`${secretId}-hint`}
                 value={form.signingSecret}
                 onChange={(e) => {
                   setForm({ ...form, signingSecret: e.target.value });
                   setFormError(undefined);
                 }}
               />
+              <small id={`${secretId}-hint`}>
+                Optional HMAC-SHA256 secret (min 16 characters, or <code>env:PV_*</code>) sent as{' '}
+                <code>X-PV-Signature-256</code> + <code>X-PV-Timestamp</code>.
+              </small>
               {form.mode === 'edit' && form.existingSigningSecret && (
                 <label className="check drift-clear-secret">
                   <input
@@ -634,10 +699,13 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
                 min={1}
                 max={1440}
                 step={1}
+                aria-describedby={`${cooldownId}-hint`}
                 value={form.cooldownMinutes}
                 onChange={(e) => setForm({ ...form, cooldownMinutes: Number(e.target.value) })}
               />
-              <small>Minimum minutes between repeated alerts for the same drift rule (1–1440).</small>
+              <small id={`${cooldownId}-hint`}>
+                Suppresses repeat alerts for the same drift rule and target within this window (1–1440 minutes).
+              </small>
             </div>
 
             <div className="field playbook-enabled-field">
@@ -667,10 +735,7 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
               type="button"
               className="button"
               disabled={saving}
-              onClick={() => {
-                setForm(null);
-                setFormError(undefined);
-              }}
+              onClick={closeForm}
             >
               Cancel
             </button>
@@ -716,7 +781,7 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
                         <span className={`tag${channel.enabled ? ' up' : ''}`}>
                           {channel.enabled ? 'Enabled' : 'Disabled'}
                         </span>
-                        {channel.signingSecretConfigured && (
+                        {channel.type === 'webhook' && channel.signingSecretConfigured && (
                           <span className="tag low">
                             <Shield size={11} aria-hidden />
                             HMAC signed
@@ -748,15 +813,14 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
                   </ul>
 
                   <div className="drift-channel-actions">
-                    <label
-                      className="check drift-toggle-label"
-                      title={adminDisabledTitle}
-                    >
+                    <label className="check drift-toggle-label">
                       <input
                         className="toggle"
                         type="checkbox"
                         checked={channel.enabled}
                         disabled={!canEdit || isBusy}
+                        aria-label={`${channel.enabled ? 'Disable' : 'Enable'} ${channel.name}`}
+                        aria-describedby={readOnlyDescription}
                         onChange={(e) => void handleToggleEnabled(channel, e.target.checked)}
                       />
                       <span>{channel.enabled ? 'Active' : 'Paused'}</span>
@@ -767,7 +831,8 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
                         type="button"
                         className="button"
                         disabled={!canEdit || isTesting || isBusy}
-                        title={adminDisabledTitle ?? 'Send a synthetic test drift alert to this channel'}
+                        aria-label={`${isTesting ? 'Sending test alert' : 'Send test alert'} to ${channel.name}`}
+                        aria-describedby={readOnlyDescription}
                         onClick={() => void handleTestChannel(channel)}
                       >
                         {isTesting ? (
@@ -782,12 +847,9 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
                         type="button"
                         className="button"
                         disabled={!canEdit || isBusy}
-                        title={adminDisabledTitle}
-                        onClick={() => {
-                          setConfirmDeleteId(undefined);
-                          setFormError(undefined);
-                          setForm(formFromChannel(channel));
-                        }}
+                        aria-label={`Edit ${channel.name}`}
+                        aria-describedby={readOnlyDescription}
+                        onClick={(e) => openForm(formFromChannel(channel), e.currentTarget)}
                       >
                         <Pencil size={14} aria-hidden />
                         Edit
@@ -799,7 +861,9 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
                           <button
                             type="button"
                             className="button danger"
+                            autoFocus
                             disabled={!canEdit || isBusy}
+                            aria-label={`Confirm delete ${channel.name}`}
                             onClick={() => void handleDeleteChannel(channel)}
                           >
                             Confirm delete
@@ -808,17 +872,27 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
                             type="button"
                             className="button"
                             disabled={isBusy}
-                            onClick={() => setConfirmDeleteId(undefined)}
+                            aria-label={`Cancel deleting ${channel.name}`}
+                            onClick={() => {
+                              cancelledDeleteId.current = channel.id;
+                              setConfirmDeleteId(undefined);
+                            }}
                           >
                             Cancel
                           </button>
                         </span>
                       ) : (
                         <button
+                          ref={(button) => {
+                            if (!button || cancelledDeleteId.current !== channel.id) return;
+                            cancelledDeleteId.current = undefined;
+                            button.focus();
+                          }}
                           type="button"
                           className="button"
                           disabled={!canEdit || isBusy}
-                          title={adminDisabledTitle}
+                          aria-label={`Delete ${channel.name}`}
+                          aria-describedby={readOnlyDescription}
                           onClick={() => setConfirmDeleteId(channel.id)}
                         >
                           <Trash2 size={14} aria-hidden />
@@ -913,6 +987,6 @@ export function DriftAlertsSection({ license, canEdit, actorRole, demoMode = fal
           </div>
         )}
       </div>
-    </div>
+    </section>
   );
 }

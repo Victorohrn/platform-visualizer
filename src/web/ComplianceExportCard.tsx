@@ -51,6 +51,8 @@ export function ComplianceExportCard({ license, canExport, demoMode = false }: P
   }>();
   const [error, setError] = useState<string>();
   const frameworkId = useId();
+  const headingId = useId();
+  const noticeId = useId();
 
   const hasFeature = Boolean(license?.features.includes('compliance_export'));
   const canDownload = hasFeature && canExport;
@@ -121,18 +123,12 @@ export function ComplianceExportCard({ license, canExport, demoMode = false }: P
     }
   };
 
-  const disabledReason = !hasFeature
-    ? demoMode
-      ? 'Disabled in the unlicensed public demo'
-      : 'Requires a Team+ license with compliance_export enabled'
-    : !canExport
-      ? 'Requires auditor or admin role'
-      : undefined;
+  const gateDescription = gateNotice ? noticeId : undefined;
 
   return (
-    <div className="monitor-settings-card compliance-card" aria-label="Compliance evidence pack">
+    <section className="monitor-settings-card compliance-card" aria-labelledby={headingId}>
       <div className="monitor-settings-head">
-        <h2>
+        <h2 id={headingId}>
           <ShieldCheck size={16} aria-hidden /> Compliance evidence pack
         </h2>
         <div className="advisor-tags">
@@ -150,8 +146,15 @@ export function ComplianceExportCard({ license, canExport, demoMode = false }: P
       </p>
 
       {gateNotice && (
-        <p className={gateNotice.tone === 'warning' ? 'warning compliance-notice' : 'compliance-notice'} role="status">
-          {gateNotice.message}
+        <p
+          id={noticeId}
+          className={`compliance-notice settings-gate${gateNotice.tone === 'warning' ? ' warning' : ''}`}
+          role="status"
+        >
+          <Lock size={14} aria-hidden />
+          <span>
+            <strong>Downloads are unavailable.</strong> {gateNotice.message}
+          </span>
         </p>
       )}
 
@@ -162,6 +165,7 @@ export function ComplianceExportCard({ license, canExport, demoMode = false }: P
             id={frameworkId}
             value={framework}
             disabled={!canDownload || Boolean(downloading)}
+            aria-describedby={gateDescription}
             onChange={(e) => {
               setFramework(e.target.value as ComplianceFramework);
               setLastExport(undefined);
@@ -180,7 +184,7 @@ export function ComplianceExportCard({ license, canExport, demoMode = false }: P
             type="button"
             className="button primary"
             disabled={!canDownload || Boolean(downloading)}
-            title={disabledReason}
+            aria-describedby={gateDescription}
             onClick={() => void handleDownload('json')}
           >
             {downloading === 'json' ? (
@@ -195,7 +199,7 @@ export function ComplianceExportCard({ license, canExport, demoMode = false }: P
             type="button"
             className="button"
             disabled={!canDownload || Boolean(downloading)}
-            title={disabledReason ?? 'Standalone print / PDF-ready HTML report'}
+            aria-describedby={gateDescription}
             onClick={() => void handleDownload('html')}
           >
             {downloading === 'html' ? (
@@ -228,6 +232,6 @@ export function ComplianceExportCard({ license, canExport, demoMode = false }: P
           {error}
         </p>
       )}
-    </div>
+    </section>
   );
 }
