@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
+import { z } from 'zod';
 import { createApp } from '../src/server/app.ts';
 import { AiError, generateAiJson } from '../src/server/ai.ts';
 import { Platform } from '../src/server/platform.ts';
@@ -146,6 +149,17 @@ test('Anthropic says that the model declined instead of blaming the JSON', async
   respond = () => Response.json({ stop_reason: 'refusal', content: [] });
   platform.saveAdvisorConfig({ provider: 'anthropic', model: 'claude', apiKey: 'claude-key' });
   await assert.rejects(platform.analyzeWithAdvisor({}), /declined this request/);
+});
+
+test('a real request to a provider gets the whole time limit, not the 30 seconds of connectors', async (t) => {
+  const server = createServer((_request, response) => response.end(JSON.stringify({ choices: [{ message: { content: '{}' } }] })));
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  t.after(() => server.close());
+  const timeout = t.mock.method(AbortSignal, 'timeout');
+  const { port } = server.address() as AddressInfo;
+  const config = { provider: 'openai_compatible', model: 'local', baseUrl: `http://127.0.0.1:${port}/v1`, deployment: '', apiVersion: '', apiKey: '' } as const;
+  await generateAiJson(config, { system: 'JSON', user: '' }, z.object({}));
+  assert.deepEqual(timeout.mock.calls.map((call) => call.arguments[0]), [180_000, 180_000]);
 });
 
 test('Gemini requests JSON, encodes model in URL, and passes API key via x-goog-api-key header', async () => {

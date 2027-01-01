@@ -314,6 +314,7 @@ export async function generateAiJson<T>(
         headers: { 'Content-Type': 'application/json', ...headers },
         body,
         signal,
+        timeoutMs,
         maxBytes: MAX_AI_RESPONSE_BYTES,
         allowLoopback: !enterprise && isLoopback,
         allowPlainHttp: !enterprise && (isLoopback || process.env.ALLOW_INSECURE_AI_HTTP === 'true'),

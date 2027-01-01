@@ -19,6 +19,7 @@ export interface RequestOptions {
   signal?: AbortSignal;
   socketPath?: string;
   maxBytes?: number;
+  timeoutMs?: number;
   allowLoopback?: boolean;
   allowPlainHttp?: boolean;
   /** Leave the upstream response body out of the error message. */
@@ -73,7 +74,8 @@ export async function request(url: string | URL, options: RequestOptions = {}): 
   }
   if (payload !== undefined) headers['content-length'] = String(Buffer.byteLength(payload));
 
-  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const timeout = AbortSignal.timeout(timeoutMs);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   const where = `${target.host || options.socketPath}${target.pathname}`;
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
@@ -84,7 +86,7 @@ export async function request(url: string | URL, options: RequestOptions = {}): 
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;
-      reject(timeout.aborted ? new Error(`No answer from ${where} within ${REQUEST_TIMEOUT_MS / 1000} seconds`) : error);
+      reject(timeout.aborted ? new Error(`No answer from ${where} within ${timeoutMs / 1000} seconds`) : error);
     };
     const send = target.protocol === 'https:' ? https.request : http.request;
     const outgoing = send(
