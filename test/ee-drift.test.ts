@@ -357,9 +357,9 @@ describe('ee/drift-store secrets, encryption, rotation, and env refs', () => {
     const rawRow = db
       .prepare('SELECT webhook_url, signing_secret FROM ee_drift_channels WHERE id = ?')
       .get(created.id) as { webhook_url: string; signing_secret: string };
-    assert.ok(rawRow.webhook_url.startsWith('enc:v1:'));
-    assert.ok(rawRow.signing_secret.startsWith('enc:v1:'));
-    assert.equal(rawRow.webhook_url.includes('hooks.slack.com'), false);
+    assert.match(rawRow.webhook_url, /^enc:v1:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+$/);
+    assert.match(rawRow.signing_secret, /^enc:v1:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+$/);
+    assert.equal(rawRow.webhook_url.includes('SECRET_SLACK_TOKEN'), false);
     assert.equal(rawRow.signing_secret.includes(rawSecret), false);
 
     // Update: undefined preserves secret, '' clears secret
@@ -1746,7 +1746,9 @@ describe('ee/drift re-review findings', () => {
       const safeInputError = (error: unknown): boolean => {
         assert.ok(error instanceof DriftInputError, name);
         assert.ok(error.message.includes(name));
-        assert.equal(/SHORTSECRET|PADDED$/.test(error.message.replaceAll(name, '')), false, error.message);
+        const stripped = error.message.replaceAll(name, '');
+        assert.equal(stripped.includes('SHORTSECRET'), false, error.message);
+        assert.equal(stripped.includes('PADDED'), false, error.message);
         return true;
       };
       const signingSecret = `env:${name}`;

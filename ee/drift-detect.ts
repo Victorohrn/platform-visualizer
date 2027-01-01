@@ -230,16 +230,28 @@ export function scrubDriftSnapshot(snapshot: DriftSnapshot, scrub: (text: string
   };
 }
 
-/** The fixed words that `detectTopologyDrift` puts around the names in `detail`. */
-const DETAIL_WORDING: Record<DriftRuleType, RegExp> = {
-  new_internet_exposure: / became internet-exposed via .+$/,
-  new_spof: /^Failure of | would bring down \d+ dependent .+$/g,
-  new_excessive_access: new RegExp(
-    ` gained high-severity finding "(?:${FINDING_WORDING})?(?: of )?|" via role "|" \\((?:${LEVELS.join('|')})\\)(?: on )?`,
-    'g',
-  ),
-  entity_status_regression: / regressed from up to down\.$/,
-};
+const ACCESS_DETAIL_WORDING = new RegExp(
+  ` gained high-severity finding "(?:${FINDING_WORDING})?(?: of )?|" via role "|" \\((?:${LEVELS.join('|')})\\)(?: on )?`,
+  'g',
+);
+
+/** Strips the fixed words that `detectTopologyDrift` puts around names in `detail`. */
+function stripDetailWording(rule: DriftRuleType, detail: string): string {
+  switch (rule) {
+    case 'new_internet_exposure':
+      return detail.replace(/ became internet-exposed via .+$/, '\n');
+    case 'new_spof':
+      return detail.replace(/^Failure of /, '\n').replace(/ would bring down \d+ dependent .+$/, '\n');
+    case 'new_excessive_access':
+      return detail.replace(ACCESS_DETAIL_WORDING, '\n');
+    case 'entity_status_regression':
+      return detail.replace(/ regressed from up to down\.$/, '\n');
+    default: {
+      const _exhaustive: never = rule;
+      return _exhaustive;
+    }
+  }
+}
 
 /** Metadata that holds one of our own fixed values, never a name. */
 const FIXED_METADATA = new Set(['exposureReason', 'previousStatus', 'currentStatus', 'identityKind', 'level']);
@@ -276,7 +288,7 @@ export function driftEventSubjects(event: DriftEvent): string[] {
       : event.fingerprint;
   return [
     event.title.replace(/^(?:New [a-z ]+|Entity went down): /, ''),
-    event.detail.replace(` (${kind})`, '').replace(DETAIL_WORDING[event.rule], '\n'),
+    stripDetailWording(event.rule, event.detail.replace(` (${kind})`, '')),
     event.entityId ?? '',
     event.entityName ?? '',
     stripFingerprintBoilerplate(fingerprintWithoutLevel),
