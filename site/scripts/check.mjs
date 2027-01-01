@@ -9,7 +9,7 @@ import { indexLinks, simulateFailure, trace } from '../../src/shared/analysis.ts
 import { readConfig, REPOSITORY } from '../build/config.ts';
 import { fileOf, PAGES } from '../build/pages.ts';
 import { isDraft } from '../build/seller.ts';
-import { onExit, REPO, run, SITE, startBrowser, temporaryDirectory } from './lib.mjs';
+import { onExit, REPO, run, SITE, startBrowser, temporaryDirectory, waitFor } from './lib.mjs';
 import { serve } from './serve.mjs';
 
 const execute = promisify(execFile);
@@ -600,9 +600,12 @@ async function withoutScripts(browser, url) {
   await tab.view({ width: 1440 });
   for (const page of PAGES) {
     await tab.send('Page.navigate', { url: `${url}${page.path}` });
-    await new Promise((done) => setTimeout(done, 250));
-    const { root } = await tab.send('DOM.getDocument', { depth: 0 });
-    const { outerHTML } = await tab.send('DOM.getOuterHTML', { nodeId: root.nodeId });
+    // While the page is still arriving, its root can be replaced between the two calls.
+    const outerHTML = await waitFor(async () => {
+      const { root } = await tab.send('DOM.getDocument', { depth: 0 });
+      const { outerHTML: html } = await tab.send('DOM.getOuterHTML', { nodeId: root.nodeId });
+      return html.includes('</footer>') && html;
+    }, `${page.path} without JavaScript`);
     expect(
       'without JavaScript',
       /<h1/.test(outerHTML) && /data-theme-toggle=""/.test(outerHTML) && / hidden=""/.test(outerHTML),
