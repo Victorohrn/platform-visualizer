@@ -1,0 +1,73 @@
+<section class="page-head">
+<div class="wrap split">
+<h1>Free to run. Pay for evidence and alerts.</h1>
+<p class="lead">Security controls are in every edition and are never behind a license.</p>
+</div>
+</section>
+
+<section class="wrap below" aria-label="Plans">
+<div class="plans">
+<section aria-labelledby="community">
+<h2 id="community">Community</h2>
+<p class="price">$0 <small>forever, MIT</small></p>
+<ul class="ticks">
+<li>The full map and all 14 connectors</li>
+<li>Failure simulation</li>
+<li>Access audit</li>
+<li>Monitoring and root cause analysis</li>
+<li>Every security control</li>
+</ul>
+<div class="actions"><a class="button" href="/docs/">Self-host Community (MIT)</a></div>
+</section>
+<section aria-labelledby="team">
+<h2 id="team">Team</h2>
+<p class="price">$399 <small>a month</small></p>
+<p class="price-alternative">or $3,990 a year. That saves $798, which is two months.</p>
+<ul class="ticks">
+<li>Everything in Community</li>
+<li>Compliance evidence pack for NIS2, ISO 27001 and SOC 2, as JSON and printable HTML</li>
+<li>Drift and exposure alerts to Slack, Microsoft Teams and HMAC-signed webhooks</li>
+<li>Priority support</li>
+<li>Offline license key</li>
+</ul>
+{{teamCheckout}}
+</section>
+<section aria-labelledby="enterprise">
+<h2 id="enterprise">Enterprise and MSP</h2>
+<p class="price"><small>from</small> $1,500 <small>a month</small></p>
+<ul class="ticks">
+<li>Everything in Team</li>
+<li>Custom connectors</li>
+<li>Service level agreement</li>
+<li>The signed image built with <code>INCLUDE_EE=true</code>, the same for every edition</li>
+</ul>
+<div class="roadmap"><p><strong>Roadmap, not available yet</strong></p><p>Separate workspaces per customer, and topology history.</p></div>
+<div class="actions"><a class="button" href="{{contactUrl}}">Talk to us</a></div>
+</section>
+</div>
+<p class="small after-plans">The evidence pack is evidence for an auditor, not a certification.</p>
+</section>
+
+<section class="section" aria-labelledby="questions">
+<div class="wrap split">
+<h2 id="questions" class="side">Questions</h2>
+<dl class="faq">
+<div><dt>What happens when a license expires?</dt>
+<dd><p>The evidence pack and the drift alerts keep working for a grace period, 14 days by default. Then those two turn off. Nothing else does. The map, failure simulation, access audit, monitoring and security controls never check for a license.</p></dd></div>
+<div><dt>What do I do when it renews?</dt>
+<dd><p>You install a new key. Each renewal sends one by email: every month for monthly billing, once a year for yearly. The server never fetches anything by itself, so this step is yours. <a href="/docs/license/#renew">How to replace a key</a></p></dd></div>
+<div><dt>Does it work without internet access?</dt>
+<dd><p>Yes. The key is checked against a public key inside the server. You need a connection to buy a license and to receive the email. The server does not. <a href="/docs/license/#air-gapped">Air-gapped hosts</a></p></dd></div>
+<div><dt>What does one Team license cover?</dt>
+<dd><p>One organization: the key is issued in its name. It sets no limit on servers, users or connectors. If you run it for customers, <a href="{{contactUrl}}">talk to us</a> about Enterprise and MSP.</p></dd></div>
+<div><dt>What does Community leave out?</dt>
+<dd><p>The evidence pack, the drift alerts and priority support. Nothing else is held back. There is no paid limit on servers, users or connectors.</p></dd></div>
+<div><dt>Can I get a refund?</dt>
+<dd><p><code>[TODO: refund policy]</code></p></dd></div>
+<div><dt>Who do I pay?</dt>
+<dd><p>A merchant of record: Polar or Paddle. <code>[TODO: confirm which one]</code> They are the seller on your invoice and handle the payment and the sales tax. Card details never reach us.</p></dd></div>
+<div><dt>Can I read the commercial code first?</dt>
+<dd><p>Yes. It is in the same public repository, under <code>ee/</code>. You may inspect it, and test it outside production, without a license. <a href="/legal/commercial-license/">The license in plain language</a></p></dd></div>
+</dl>
+</div>
+</section>

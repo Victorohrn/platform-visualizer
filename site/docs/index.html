@@ -1,0 +1,53 @@
+<section class="page-head">
+<div class="wrap split">
+<h1>Quickstart</h1>
+<p class="lead">You need Git and Docker with Compose. The first build downloads its packages, so it needs internet access.</p>
+</div>
+</section>
+
+<div class="wrap split doc">
+<nav class="toc side" aria-label="On this page">
+<ul>
+<li><a href="#start">Start it</a></li>
+<li><a href="#sign-in">Sign in</a></li>
+<li><a href="#connect">Connect the first system</a></li>
+<li><a href="#source">Run from source</a></li>
+<li><a href="#production">Put it in production</a></li>
+<li><a href="/docs/license/">Install a license key</a></li>
+</ul>
+</nav>
+<article class="prose">
+<h2 id="start">1. Start it</h2>
+<pre tabindex="0"><code>git clone https://github.com/Victorohrn/platform-visualizer.git
+cd platform-visualizer
+(umask 077 &amp;&amp; set -C &amp;&amp; echo "PLATFORM_PASSWORD=$(openssl rand -base64 24)" &gt; .env)
+docker compose up -d --build</code></pre>
+<p>The third line makes up a password and keeps it in <code>.env</code>, where Compose finds it each time. It stops if that file already exists: add the line yourself then. The last one builds the image from source. It runs as one container with one SQLite database, and listens only on this machine.</p>
+
+<h2 id="sign-in">2. Sign in</h2>
+<p>Read the password:</p>
+<pre tabindex="0"><code>cat .env</code></pre>
+<p>Open <a href="http://127.0.0.1:4680">http://127.0.0.1:4680</a>. Any user name works, together with the part after <code>PLATFORM_PASSWORD=</code>.</p>
+
+<h2 id="connect">3. Connect the first system</h2>
+<p>Choose <strong>See all connectors</strong>, and add one. Each form says which access the connector needs.</p>
+<p>To look around first, add <strong>Inventory file</strong>. Its form already holds a small example. For a whole made-up company, paste the contents of <a href="{{file "examples/company.yaml"}}"><code>examples/company.yaml</code></a> in its place.</p>
+<p>Then pick something on the map, and press <strong>If this fails</strong>.</p>
+<figure>{{shot "failure" "The failure view: the virtual machine app-01 is marked as failed. A panel lists the six things that go down and the two that are at risk."}}</figure>
+
+<h2 id="source">Run from source</h2>
+<p>This needs Node.js 24 or later and pnpm. It allows requests only from this machine, and asks for no password. Reading that machine itself is off by default. On one you trust, set <code>PV_ALLOW_LOCAL_HOST_ACCESS=true</code>, and the first page offers what it finds there.</p>
+<pre tabindex="0"><code>pnpm install
+pnpm build
+pnpm start</code></pre>
+
+<h2 id="production">Put it in production</h2>
+<p>One shared password is meant for one person who tries it out. For a team, run it behind a proxy that signs people in:</p>
+<ul>
+<li><a href="{{file "docs/deployment.md#behind-oauth2-proxy--nginx-production-compose"}}">Docker Compose with oauth2-proxy and nginx</a></li>
+<li><a href="{{file "docs/deployment.md#kubernetes"}}">Kubernetes with Kustomize overlays</a></li>
+<li><a href="{{file "docs/deployment.md"}}">Every setting and supported proxy</a></li>
+</ul>
+<p>To keep the commercial code out of the image, build it with <code>docker build --build-arg INCLUDE_EE=false .</code></p>
+</article>
+</div>

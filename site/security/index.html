@@ -1,0 +1,82 @@
+<section class="page-head">
+<div class="wrap split">
+<h1>Security and privacy</h1>
+<p class="lead">It runs on your side, reads what you point it at, and reports to nobody. This page says exactly what that means, and where it has exceptions.</p>
+</div>
+</section>
+
+<div class="wrap split doc">
+<nav class="toc side" aria-label="On this page">
+<ul>
+<li><a href="#contacts">What it contacts</a></li>
+<li><a href="#reads">What it reads</a></li>
+<li><a href="#exceptions">Exceptions to read-only</a></li>
+<li><a href="#stores">What it stores</a></li>
+<li><a href="#controls">Controls in every edition</a></li>
+<li><a href="#releases">How releases are signed</a></li>
+<li><a href="#misses">What it can miss</a></li>
+<li><a href="#website">This website</a></li>
+<li><a href="#report">Report a vulnerability</a></li>
+</ul>
+</nav>
+<article class="prose">
+<h2 id="contacts">What it contacts</h2>
+<p>The server makes outbound connections to three kinds of places, and you set up all of them:</p>
+<ul>
+<li>the systems you add as connectors, including their sign-in services</li>
+<li>Slack, Microsoft Teams or a webhook, if you add drift alerts</li>
+<li>an AI provider, if you add one. The reference Kubernetes and proxy setups turn AI off with <code>AI_DISABLED=true</code>.</li>
+</ul>
+<p>It sends no telemetry, usage reports or crash reports. It does not look for updates. A license key is an Ed25519 signature that the server checks by itself.</p>
+<p>In the browser, the interface talks only to your own server. Its fonts and scripts come from there too.</p>
+
+<h2 id="reads">What it reads</h2>
+<p>Connectors use read-only access by default, and each form states which access it needs. Two sources often hold passwords, so it keeps little of them:</p>
+<ul>
+<li>From environment variables: host names, ports and variable names. Never the values.</li>
+<li>From Terraform state: the names, types, cloud identifiers and addresses of resources, and what depends on what. Never the outputs, or other settings of a resource.</li>
+</ul>
+
+<h2 id="exceptions">Exceptions to read-only discovery</h2>
+<p>There are three. None is on until you turn it on.</p>
+<div class="table-box">
+<table>
+<thead><tr><th scope="col">Exception</th><th scope="col">What it does</th><th scope="col">When</th></tr></thead>
+<tbody>
+<tr><th scope="row">Docker live connections</th><td>Runs <code>cat /proc/net/tcp</code> inside your containers with <code>docker exec</code>, to see who talks to whom.</td><td>Only when you turn on live connections. Never in enterprise mode.</td></tr>
+<tr><th scope="row">Linux over SSH</th><td>Runs an inspection script that only reads. It can use <code>sudo -n ss</code> to name the programs behind connections.</td><td>Only when you add this connector. <code>sudo</code> is optional.</td></tr>
+<tr><th scope="row">Kubernetes remediation</th><td>Rolls back, restarts or scales workloads, or cordons a node.</td><td>Off by default. Give it a kubeconfig of its own. Enterprise mode requires one.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 id="stores">What it stores</h2>
+<p>One SQLite database on your disk holds the map, the access data, incidents, settings and the audit log. Names and email addresses of people who have access are part of the access data.</p>
+<p>Set <code>PV_ENCRYPTION_KEY</code> to encrypt connector secrets with AES-256-GCM. Or keep them out of the database altogether, and refer to environment variables. Secrets are never returned by the API.</p>
+
+<h2 id="controls">Controls in every edition</h2>
+<p>These are MIT-licensed and need no key.</p>
+<ul>
+<li>From source it listens on <code>127.0.0.1</code>. On any other address it refuses to start without authentication.</li>
+<li>Single sign-on through an authenticating proxy, with five roles. Somebody without a role sees nothing.</li>
+<li>Encryption at rest for secrets, with key rotation.</li>
+<li>An audit log in which each entry is chained to the last, so that changes show. Set <code>AUDIT_HMAC_KEY</code>, and nobody without that key can rebuild the chain.</li>
+<li>Cloud metadata addresses, loopback targets, plain HTTP and local files are blocked as connector targets by default.</li>
+<li><code>PV_ENTERPRISE_MODE=true</code>, which refuses to start unless all of this is configured.</li>
+</ul>
+<p><a href="{{file "docs/security-architecture.md"}}">The threat model and the trust boundaries</a></p>
+
+<h2 id="releases">How releases are signed</h2>
+<p>The release workflow scans each image before it is published, signs it with Cosign, and attaches an SBOM and SLSA build provenance. <a href="{{file "docs/deployment.md#kubernetes"}}">The commands to verify all three</a> are in the deployment guide.</p>
+
+<h2 id="misses">What it can miss</h2>
+<p>A map is only as complete as its sources. A connection that is short or rare can be missed. The access audit shows what was given, not what is used, and every cloud has corners it does not read. <a href="{{file "docs/access.md"}}">What the audit does not see</a></p>
+<p>It helps you collect evidence for NIS2, ISO 27001 and SOC 2. It does not make you compliant, and it is not a certification.</p>
+
+<h2 id="website">This website</h2>
+<p>No cookies, no analytics, and no requests to other domains. If you switch the theme, the choice is kept in your browser under the name <code>theme</code>. The map on the first page runs in your browser and sends nothing.</p>
+
+<h2 id="report">Report a vulnerability</h2>
+<p>Please do not open a public issue. <a href="https://github.com/Victorohrn/platform-visualizer/security/advisories/new">Report it privately on GitHub</a>. You should hear back within two business days. <a href="{{file "SECURITY.md"}}">The full policy</a></p>
+</article>
+</div>

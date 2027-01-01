@@ -1,0 +1,11 @@
+# Only what the build of the site needs.
+*
+!site
+!assets/icon.svg
+!public/theme-init.js
+!src/shared
+!src/web/layout.ts
+site/node_modules
+site/dist
+site/.env
+site/.env.*

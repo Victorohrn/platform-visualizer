@@ -1,0 +1,162 @@
+<section class="hero">
+<div class="wrap hero-row">
+<h1>What goes down if this server fails?</h1>
+<div class="hero-side">
+<p class="lead">Platform Visualizer maps your applications, servers and networks automatically, from the systems you already run. Built for hybrid IT teams and MSPs: see what fails together and who has access, and export evidence for NIS2, ISO 27001 and SOC 2.</p>
+{{mainActions}}
+<p class="small">The demo is read-only sample data. No sign-up.</p>
+<p class="small">Reads Proxmox, VMware, UniFi, Tailscale, Linux, Docker, Kubernetes, Cloudflare, AWS, Azure, Google Cloud and Terraform.</p>
+</div>
+</div>
+</section>
+
+<section id="proof" aria-labelledby="proof-title">
+<link rel="stylesheet" href="/src/proof/proof.css">
+{{proof}}
+<div class="wrap proof-source">
+<p class="small">This is the <a href="{{file "examples/company.yaml"}}">example company</a> that ships with the product. The answers come from <a href="{{file "src/shared/analysis.ts"}}">the product's own analysis code</a>, running in this page.</p>
+<noscript><p class="small">This page shows one answer. Turn on JavaScript to pick something else.</p></noscript>
+</div>
+<script type="module" src="/src/proof/main.ts"></script>
+</section>
+
+<section class="section" aria-labelledby="map">
+<div class="wrap">
+<div class="split head-split">
+<h2 id="map">One map that nobody has to draw</h2>
+<div class="prose">
+<p>A virtual machine that Proxmox, Tailscale and SSH all report is drawn once, with everything they know about it.</p>
+<p>Each link says how it is known: stated by the platform, found in configuration, or seen as a live connection. A connection that was only seen counts as a risk, never as a certain outage.</p>
+</div>
+</div>
+<figure class="wide">{{shot "map" "The map in Platform Visualizer: applications, servers, networks and outside hosts in four bands, with lines for what depends on what."}}</figure>
+</div>
+</section>
+
+<section class="section" aria-labelledby="access">
+<div class="wrap split">
+<div class="prose side">
+<h2 id="access">Who has access, and what looks like too much</h2>
+<p>Search a person to see everything they can reach, and through which group. Search a resource to see everyone who can reach it. The most excessive permissions come first.</p>
+<p>AWS, Azure, Google Cloud, Kubernetes, inventory files and the push API can report access. The audit shows what was given, not what is used.</p>
+<p><a href="{{file "docs/access.md"}}">What counts as excessive, and what is not seen</a></p>
+</div>
+<figure>{{shot "access" "The access audit: a list of users and service accounts, each with a high, medium or low rating and the reason for it."}}</figure>
+</div>
+</section>
+
+<section class="section" aria-labelledby="evidence">
+<div class="wrap split">
+<div class="prose side">
+<h2 id="evidence">Evidence you can hand to an auditor</h2>
+<p class="plan">In the Team plan</p>
+<p>One file with the asset inventory, single points of failure, excessive access and the state of the audit log, mapped to controls in NIS2, ISO 27001 and SOC 2. As JSON, or as HTML to print.</p>
+<p>Where something is missing, the report says so. It is evidence for an auditor, not a certification.</p>
+</div>
+<figure>{{shot "evidence" "An exported NIS2 evidence report: the scope and disclaimer, a summary in numbers, the state of the audit log, and the start of the control table."}}</figure>
+</div>
+</section>
+
+<section class="section" aria-labelledby="drift">
+<div class="wrap split">
+<div class="prose side">
+<h2 id="drift">A message when the answer changes</h2>
+<p class="plan">In the Team plan</p>
+<p>After each sync, the map is compared with the last one. Slack, Microsoft Teams or your own signed webhook hears about four things:</p>
+<ul class="plain-list">
+<li>something is newly exposed to the internet</li>
+<li>something became a single point of failure</li>
+<li>somebody gained access that is rated high-severity</li>
+<li>something that was up went down</li>
+</ul>
+</div>
+<figure>{{shot "drift" "Drift alert settings with three channels: Slack, Microsoft Teams, and a webhook with an HMAC signature."}}</figure>
+</div>
+</section>
+
+<section class="section" aria-labelledby="connectors">
+<div class="wrap split">
+<div class="prose side">
+<h2 id="connectors">It reads what you already run</h2>
+<p>Discovery is read-only by default. Each form in the product states which access the connector needs. There are <a href="/security/#exceptions">three exceptions</a>, and none is on until you turn it on. Reading the local machine, and sign-in helpers that run a program, are off until you allow them, and always off in enterprise mode.</p>
+<p>For anything else, <a href="{{file "docs/inventory.md"}}">write an inventory file or push data</a>, or <a href="{{file "docs/writing-connectors.md"}}">write a connector</a>.</p>
+</div>
+<div class="table-box">
+<table class="connectors">
+<thead><tr><th scope="col">Connector</th><th scope="col">What it finds</th><th scope="col">How it connects</th></tr></thead>
+<tbody>
+<tr><th scope="row">Linux server</th><td>Networks, listening programs, live connections, neighbours</td><td>Local, or your own SSH setup</td></tr>
+<tr><th scope="row">Docker</th><td>Containers, networks, compose dependencies, hosts in settings</td><td>Socket, SSH or TLS</td></tr>
+<tr><th scope="row">Kubernetes</th><td>Nodes, workloads, services, ingresses</td><td>Kubeconfig, including EKS, AKS and GKE sign-in helpers</td></tr>
+<tr><th scope="row">Proxmox VE</th><td>Nodes, VMs, LXC containers, bridges, VLANs</td><td>API token</td></tr>
+<tr><th scope="row">VMware vSphere</th><td>Clusters, hosts, VMs, port groups</td><td>Read-only account</td></tr>
+<tr><th scope="row">Tailscale</th><td>Devices, subnet routers</td><td>Local client or API</td></tr>
+<tr><th scope="row">UniFi Network</th><td>Gateways, switches, access points, clients</td><td>Local view-only account</td></tr>
+<tr><th scope="row">Cloudflare</th><td>DNS records, tunnels</td><td>API token</td></tr>
+<tr><th scope="row">AWS</th><td>VPCs, EC2, RDS, load balancers, Lambda</td><td>Access key, profile or role</td></tr>
+<tr><th scope="row">Azure</th><td>VNets, VMs, App Service, Container Apps, AKS, databases, storage</td><td>App registration or <code>az login</code></td></tr>
+<tr><th scope="row">Google Cloud</th><td>VPCs, Compute Engine, GKE, Cloud Run, Cloud SQL</td><td>Service account or <code>gcloud</code></td></tr>
+<tr><th scope="row">Terraform, OpenTofu</th><td>Resources and dependencies of any provider</td><td>State file</td></tr>
+<tr><th scope="row">Inventory file</th><td>Whatever you write down</td><td>YAML or JSON</td></tr>
+<tr><th scope="row">Push API</th><td>Whatever your scripts send</td><td>HTTP with a token</td></tr>
+</tbody>
+</table>
+</div>
+</div>
+</section>
+
+<section class="section inverse" aria-labelledby="offline">
+<div class="wrap">
+<div class="split head-split">
+<h2 id="offline">It contacts only what you connect it to</h2>
+<p class="prose">It runs on your own machine or cluster, and on a network without internet access. You do not have to take that on trust. Every line here points at the code that decides it.</p>
+</div>
+<dl class="claims">
+<div><dt>No telemetry</dt><dd>No usage reports, update checks or accounts. It talks to the systems you connect, and to the alert or AI endpoints you set up.</dd><dd class="proof-link"><a href="{{file "src/server/io.ts"}}">src/server/io.ts</a></dd></div>
+<div><dt>Licenses are checked offline</dt><dd>A key is an Ed25519 signature that the server checks by itself. There is no license server to reach.</dd><dd class="proof-link"><a href="{{file "src/server/license.ts"}}">src/server/license.ts</a></dd></div>
+<div><dt>Security is never a paid extra</dt><dd>Single sign-on through a proxy, roles, encryption at rest and the tamper-evident audit log are MIT, in every edition.</dd><dd class="proof-link"><a href="{{file "ee/README.md"}}">ee/README.md</a></dd></div>
+<div><dt>Releases are signed</dt><dd>The release workflow scans each image, signs it with Cosign, and attaches an SBOM and SLSA provenance.</dd><dd class="proof-link"><a href="{{file ".github/workflows/release.yml"}}">.github/workflows/release.yml</a></dd></div>
+</dl>
+<p><a href="/security/">Read the security and privacy promise</a></p>
+</div>
+</section>
+
+<section class="section" aria-labelledby="pricing">
+<div class="wrap">
+<div class="split head-split">
+<h2 id="pricing">The map is free. Evidence and alerts are not.</h2>
+<p class="prose">Community is the whole product, except two features for teams that answer to auditors and customers.</p>
+</div>
+<div class="plans">
+<section aria-labelledby="plan-community">
+<h3 id="plan-community">Community</h3>
+<p class="price">$0 <small>forever, MIT</small></p>
+<p>The full map, all 14 connectors, failure simulation, the access audit, monitoring with root cause analysis, and every security control.</p>
+<div class="actions"><a class="button" href="/docs/">Self-host Community (MIT)</a></div>
+</section>
+<section aria-labelledby="plan-team">
+<h3 id="plan-team">Team</h3>
+<p class="price">$399 <small>a month, or $3,990 a year</small></p>
+<p>Adds the compliance evidence pack, drift and exposure alerts, and priority support, with an offline license key. Paying yearly saves $798, which is two months.</p>
+{{teamCheckout}}
+</section>
+<section aria-labelledby="plan-enterprise">
+<h3 id="plan-enterprise">Enterprise and MSP</h3>
+<p class="price"><small>from</small> $1,500 <small>a month</small></p>
+<p>Adds custom connectors and an SLA. It runs on the same signed image as every other edition.</p>
+<div class="actions"><a class="button" href="{{contactUrl}}">Talk to us</a></div>
+</section>
+</div>
+<p class="after-plans"><a href="/pricing/">Compare the plans and read the questions</a></p>
+</div>
+</section>
+
+<section class="section closing" aria-labelledby="closing">
+<div class="wrap split head-split">
+<h2 id="closing">Fail a server. Nobody gets paged.</h2>
+<div>
+<p class="lead">The live demo holds the whole example company, with its map, access audit and two sample incidents.</p>
+{{mainActions}}
+</div>
+</div>
+</section>

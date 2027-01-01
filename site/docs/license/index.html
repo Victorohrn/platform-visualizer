@@ -1,0 +1,110 @@
+<section class="page-head">
+<div class="wrap split">
+<h1>Install a license key</h1>
+<p class="lead">Your key is one line of text that starts with <code>pvlic1.</code> The server checks it by itself, and contacts nobody to do so.</p>
+</div>
+</section>
+
+<div class="wrap split doc">
+<nav class="toc side" aria-label="On this page">
+<ul>
+<li><a href="#settings">Two settings</a></li>
+<li><a href="#compose">Docker Compose</a></li>
+<li><a href="#docker">Docker</a></li>
+<li><a href="#kubernetes">Kubernetes</a></li>
+<li><a href="#source">From source</a></li>
+<li><a href="#check">Check that it works</a></li>
+<li><a href="#renew">Replace a key</a></li>
+<li><a href="#air-gapped">Air-gapped hosts</a></li>
+<li><a href="#problems">When it does not work</a></li>
+</ul>
+</nav>
+<article class="prose">
+<h2 id="settings">Two settings</h2>
+<div class="table-box">
+<table>
+<thead><tr><th scope="col">Setting</th><th scope="col">Holds</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>PV_LICENSE_FILE</code></th><td>The path of a file with the key in it. Use this one when you can: the key stays out of process listings and shell history.</td></tr>
+<tr><th scope="row"><code>PV_LICENSE_KEY</code></th><td>The key itself. It is ignored when <code>PV_LICENSE_FILE</code> is set.</td></tr>
+</tbody>
+</table>
+</div>
+<p>The steps are the same for Team and for Enterprise. What a key turns on is written inside it.</p>
+
+<h2 id="compose">Docker Compose</h2>
+<p>Save the key as <code>pv-license.txt</code> next to <code>compose.yaml</code>. Git ignores a file with that name. The server runs as user 1000, which must be able to read the file. Then add <code>compose.override.yaml</code>, which Compose picks up by itself:</p>
+<pre tabindex="0"><code>services:
+  platform-visualizer:
+    environment:
+      PV_LICENSE_FILE: /run/license/pv-license.txt
+    volumes:
+      - ./pv-license.txt:/run/license/pv-license.txt:ro</code></pre>
+<p>Start it again. The password comes from the same <code>.env</code> as before:</p>
+<pre tabindex="0"><code>docker compose up -d</code></pre>
+
+<h2 id="docker">Docker</h2>
+<p>Add two options to the <a href="{{file "docs/deployment.md#docker"}}"><code>docker run</code> command</a> you already use:</p>
+<pre tabindex="0"><code>-e PV_LICENSE_FILE=/run/license/pv-license.txt
+-v "$PWD/pv-license.txt:/run/license/pv-license.txt:ro"</code></pre>
+
+<h2 id="kubernetes">Kubernetes</h2>
+<pre tabindex="0"><code>kubectl -n platform-visualizer create secret generic \
+  platform-visualizer-license --from-file=license=pv-license.txt</code></pre>
+<p>Add this patch to your Kustomize overlay, and apply the overlay:</p>
+<pre tabindex="0"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: platform-visualizer
+spec:
+  template:
+    spec:
+      containers:
+        - name: platform-visualizer
+          env:
+            - name: PV_LICENSE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: platform-visualizer-license
+                  key: license</code></pre>
+
+<h2 id="source">From source</h2>
+<pre tabindex="0"><code>PV_LICENSE_FILE="$PWD/pv-license.txt" pnpm start</code></pre>
+
+<h2 id="check">Check that it works</h2>
+<p>The badge in the top bar changes from <strong>Community</strong> to your plan. Select it to see the organization, the expiry date and the features. The evidence pack and the drift alerts are on the same page.</p>
+<p>The log says the same, in a line that starts with <code>{"type":"license_status"</code>.</p>
+
+<h2 id="renew">Replace a key</h2>
+<p>Each renewal emails you a new key. Put it in the same file, and restart the server. With Kubernetes, update the secret and restart the deployment.</p>
+<p>If you are late, the evidence pack and the drift alerts keep working for a grace period, 14 days by default, and the top bar says so. After that, those two turn off. The map, failure simulation, access audit and monitoring continue.</p>
+
+<h2 id="air-gapped">Air-gapped hosts</h2>
+<ol>
+<li><p>On a machine with internet access, build the image and save it to a file:</p>
+<pre tabindex="0"><code>docker build -t platform-visualizer:local .
+docker save platform-visualizer:local | gzip &gt; platform-visualizer.tar.gz</code></pre></li>
+<li><p>Carry that file, <code>compose.yaml</code>, <code>.env</code> and <code>pv-license.txt</code> across, and load the image:</p>
+<pre tabindex="0"><code>docker load &lt; platform-visualizer.tar.gz</code></pre></li>
+<li><p>Install the key as above, and start with <code>docker compose up -d --no-build</code>.</p></li>
+</ol>
+<p>The evidence pack contacts nobody. Drift alerts can go to an HTTPS webhook on your own network, with a certificate that the server trusts. Slack and Microsoft Teams are out of reach there, of course.</p>
+<p>The server must know the date: a clock that is wrong makes a valid key look expired, or not valid yet.</p>
+
+<h2 id="problems">When it does not work</h2>
+<div class="table-box">
+<table>
+<thead><tr><th scope="col">You see</th><th scope="col">Do this</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>PV_LICENSE_FILE could not be read.</code></th><td>Check the path inside the container, and that user 1000 may read the file.</td></tr>
+<tr><th scope="row"><code>License signature has an invalid length.</code> or <code>License signature verification failed.</code></th><td>The key was cut off or changed on the way. Copy the whole line again.</td></tr>
+<tr><th scope="row">A note that this is a Community build without <code>ee/</code></th><td>The image was built with <code>INCLUDE_EE=false</code>, or is a release from before these features. Build from source as in the <a href="/docs/">quickstart</a>.</td></tr>
+</tbody>
+</table>
+</div>
+<p>You can also check a key without starting the server, from a copy of the repository. This needs Node.js 24 and pnpm:</p>
+<pre tabindex="0"><code>pnpm install
+node scripts/sign-license.ts verify --file pv-license.txt</code></pre>
+<p>Still stuck? <a href="{{supportUrl}}">Contact support</a>. Do not put the key in a public issue.</p>
+</article>
+</div>

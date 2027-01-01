@@ -1,0 +1,1056 @@
+{
+ "entities": [
+  {
+   "id": "isp",
+   "kind": "internet",
+   "name": "Internet provider",
+   "status": "unknown",
+   "layer": "external",
+   "column": 1,
+   "row": 0
+  },
+  {
+   "id": "fw-01",
+   "kind": "firewall",
+   "name": "fw-01",
+   "status": "up",
+   "layer": "network",
+   "column": 5,
+   "row": 0
+  },
+  {
+   "id": "core-sw",
+   "kind": "switch",
+   "name": "core-sw-01",
+   "status": "up",
+   "layer": "network",
+   "column": 3,
+   "row": 0
+  },
+  {
+   "id": "lan-dmz",
+   "kind": "subnet",
+   "name": "DMZ",
+   "status": "unknown",
+   "layer": "network",
+   "column": 1,
+   "row": 0
+  },
+  {
+   "id": "lan-app",
+   "kind": "subnet",
+   "name": "Application network",
+   "status": "unknown",
+   "layer": "network",
+   "column": 2,
+   "row": 0
+  },
+  {
+   "id": "lan-data",
+   "kind": "subnet",
+   "name": "Data network",
+   "status": "unknown",
+   "layer": "network",
+   "column": 0,
+   "row": 0
+  },
+  {
+   "id": "vpn",
+   "kind": "vpn",
+   "name": "Staff VPN",
+   "status": "up",
+   "layer": "network",
+   "column": 4,
+   "row": 0
+  },
+  {
+   "id": "hv-01",
+   "kind": "hypervisor",
+   "name": "hv-01",
+   "status": "up",
+   "layer": "server",
+   "column": 3,
+   "row": 0
+  },
+  {
+   "id": "hv-02",
+   "kind": "hypervisor",
+   "name": "hv-02",
+   "status": "up",
+   "layer": "server",
+   "column": 3,
+   "row": 1
+  },
+  {
+   "id": "web-01",
+   "kind": "vm",
+   "name": "web-01",
+   "status": "up",
+   "layer": "server",
+   "column": 1,
+   "row": 0
+  },
+  {
+   "id": "web-02",
+   "kind": "vm",
+   "name": "web-02",
+   "status": "up",
+   "layer": "server",
+   "column": 2,
+   "row": 0
+  },
+  {
+   "id": "app-01",
+   "kind": "vm",
+   "name": "app-01",
+   "status": "up",
+   "layer": "server",
+   "column": 0,
+   "row": 1
+  },
+  {
+   "id": "app-02",
+   "kind": "vm",
+   "name": "app-02",
+   "status": "up",
+   "layer": "server",
+   "column": 1,
+   "row": 1
+  },
+  {
+   "id": "db-01",
+   "kind": "vm",
+   "name": "db-01",
+   "status": "up",
+   "layer": "server",
+   "column": 0,
+   "row": 0
+  },
+  {
+   "id": "util-01",
+   "kind": "vm",
+   "name": "util-01",
+   "status": "up",
+   "layer": "server",
+   "column": 2,
+   "row": 1
+  },
+  {
+   "id": "dns-shop",
+   "kind": "dns_record",
+   "name": "shop.example.com",
+   "group": "Shop",
+   "status": "up",
+   "layer": "application",
+   "column": 0,
+   "row": 1
+  },
+  {
+   "id": "dns-id",
+   "kind": "dns_record",
+   "name": "login.example.com",
+   "group": "Identity",
+   "status": "up",
+   "layer": "application",
+   "column": 0,
+   "row": 0
+  },
+  {
+   "id": "lb-shop",
+   "kind": "load_balancer",
+   "name": "Public load balancer",
+   "status": "up",
+   "layer": "application",
+   "column": 1,
+   "row": 0
+  },
+  {
+   "id": "storefront-1",
+   "kind": "container",
+   "name": "storefront-1",
+   "group": "Shop",
+   "status": "up",
+   "layer": "application",
+   "column": 2,
+   "row": 0
+  },
+  {
+   "id": "storefront-2",
+   "kind": "container",
+   "name": "storefront-2",
+   "group": "Shop",
+   "status": "up",
+   "layer": "application",
+   "column": 2,
+   "row": 1
+  },
+  {
+   "id": "orders-api",
+   "kind": "workload",
+   "name": "orders-api",
+   "group": "Shop",
+   "status": "up",
+   "layer": "application",
+   "column": 3,
+   "row": 1
+  },
+  {
+   "id": "identity",
+   "kind": "app",
+   "name": "Identity service",
+   "group": "Identity",
+   "status": "up",
+   "layer": "application",
+   "column": 3,
+   "row": 0
+  },
+  {
+   "id": "invoicing",
+   "kind": "app",
+   "name": "Invoicing",
+   "group": "Finance",
+   "status": "up",
+   "layer": "application",
+   "column": 3,
+   "row": 2
+  },
+  {
+   "id": "warehouse",
+   "kind": "app",
+   "name": "Warehouse sync",
+   "group": "Shop",
+   "status": "down",
+   "layer": "application",
+   "column": 2,
+   "row": 2
+  },
+  {
+   "id": "grafana",
+   "kind": "container",
+   "name": "grafana",
+   "group": "Operations",
+   "status": "up",
+   "layer": "application",
+   "column": 3,
+   "row": 3
+  },
+  {
+   "id": "prometheus",
+   "kind": "container",
+   "name": "prometheus",
+   "group": "Operations",
+   "status": "up",
+   "layer": "application",
+   "column": 4,
+   "row": 3
+  },
+  {
+   "id": "orders-db",
+   "kind": "database",
+   "name": "orders-db",
+   "group": "Shop",
+   "status": "up",
+   "layer": "application",
+   "column": 4,
+   "row": 0
+  },
+  {
+   "id": "cache",
+   "kind": "database",
+   "name": "session-cache",
+   "group": "Shop",
+   "status": "up",
+   "layer": "application",
+   "column": 4,
+   "row": 1
+  },
+  {
+   "id": "queue",
+   "kind": "service",
+   "name": "message-queue",
+   "group": "Shop",
+   "status": "up",
+   "layer": "application",
+   "column": 4,
+   "row": 2
+  },
+  {
+   "id": "external:api.payments.example",
+   "kind": "external",
+   "name": "api.payments.example",
+   "status": "unknown",
+   "layer": "external",
+   "column": 0,
+   "row": 0
+  }
+ ],
+ "links": [
+  {
+   "id": "fw-01 talks_to isp",
+   "from": "fw-01",
+   "to": "isp",
+   "relation": "depends_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "core-sw talks_to fw-01",
+   "from": "core-sw",
+   "to": "fw-01",
+   "relation": "depends_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "lan-dmz talks_to core-sw",
+   "from": "lan-dmz",
+   "to": "core-sw",
+   "relation": "routes_to",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "lan-app talks_to core-sw",
+   "from": "lan-app",
+   "to": "core-sw",
+   "relation": "routes_to",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "lan-data talks_to core-sw",
+   "from": "lan-data",
+   "to": "core-sw",
+   "relation": "routes_to",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "vpn talks_to fw-01",
+   "from": "vpn",
+   "to": "fw-01",
+   "relation": "depends_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "hv-01 attached_to lan-app",
+   "from": "hv-01",
+   "to": "lan-app",
+   "relation": "attached_to",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "hv-01 attached_to lan-data",
+   "from": "hv-01",
+   "to": "lan-data",
+   "relation": "attached_to",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "hv-02 attached_to lan-app",
+   "from": "hv-02",
+   "to": "lan-app",
+   "relation": "attached_to",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "hv-02 attached_to lan-data",
+   "from": "hv-02",
+   "to": "lan-data",
+   "relation": "attached_to",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "web-01 runs_on hv-01",
+   "from": "web-01",
+   "to": "hv-01",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "web-01 attached_to lan-dmz",
+   "from": "web-01",
+   "to": "lan-dmz",
+   "relation": "attached_to",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "web-01 attached_to lan-app",
+   "from": "web-01",
+   "to": "lan-app",
+   "relation": "attached_to",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "web-02 runs_on hv-02",
+   "from": "web-02",
+   "to": "hv-02",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "web-02 attached_to lan-dmz",
+   "from": "web-02",
+   "to": "lan-dmz",
+   "relation": "attached_to",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "web-02 attached_to lan-app",
+   "from": "web-02",
+   "to": "lan-app",
+   "relation": "attached_to",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "app-01 runs_on hv-01",
+   "from": "app-01",
+   "to": "hv-01",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "app-01 attached_to lan-app",
+   "from": "app-01",
+   "to": "lan-app",
+   "relation": "attached_to",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "app-01 attached_to lan-data",
+   "from": "app-01",
+   "to": "lan-data",
+   "relation": "attached_to",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "app-02 runs_on hv-02",
+   "from": "app-02",
+   "to": "hv-02",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "app-02 attached_to lan-app",
+   "from": "app-02",
+   "to": "lan-app",
+   "relation": "attached_to",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "app-02 attached_to lan-data",
+   "from": "app-02",
+   "to": "lan-data",
+   "relation": "attached_to",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "db-01 runs_on hv-01",
+   "from": "db-01",
+   "to": "hv-01",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "db-01 attached_to lan-data",
+   "from": "db-01",
+   "to": "lan-data",
+   "relation": "attached_to",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "util-01 runs_on hv-02",
+   "from": "util-01",
+   "to": "hv-02",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "util-01 attached_to lan-app",
+   "from": "util-01",
+   "to": "lan-app",
+   "relation": "attached_to",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "dns-shop talks_to lb-shop",
+   "from": "dns-shop",
+   "to": "lb-shop",
+   "relation": "routes_to",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "dns-id talks_to lb-shop",
+   "from": "dns-id",
+   "to": "lb-shop",
+   "relation": "routes_to",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "lb-shop attached_to lan-dmz",
+   "from": "lb-shop",
+   "to": "lan-dmz",
+   "relation": "attached_to",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "lb-shop talks_to storefront-1",
+   "from": "lb-shop",
+   "to": "storefront-1",
+   "relation": "routes_to",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "lb-shop talks_to storefront-2",
+   "from": "lb-shop",
+   "to": "storefront-2",
+   "relation": "routes_to",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "storefront-1 runs_on web-01",
+   "from": "storefront-1",
+   "to": "web-01",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "storefront-1 talks_to orders-api",
+   "from": "storefront-1",
+   "to": "orders-api",
+   "relation": "depends_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "storefront-1 talks_to identity",
+   "from": "storefront-1",
+   "to": "identity",
+   "relation": "depends_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "storefront-2 runs_on web-02",
+   "from": "storefront-2",
+   "to": "web-02",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "storefront-2 talks_to orders-api",
+   "from": "storefront-2",
+   "to": "orders-api",
+   "relation": "depends_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "storefront-2 talks_to identity",
+   "from": "storefront-2",
+   "to": "identity",
+   "relation": "depends_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "orders-api runs_on app-01",
+   "from": "orders-api",
+   "to": "app-01",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "orders-api runs_on app-02",
+   "from": "orders-api",
+   "to": "app-02",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": true
+  },
+  {
+   "id": "orders-api talks_to orders-db",
+   "from": "orders-api",
+   "to": "orders-db",
+   "relation": "depends_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "orders-api talks_to cache",
+   "from": "orders-api",
+   "to": "cache",
+   "relation": "depends_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "orders-api talks_to queue",
+   "from": "orders-api",
+   "to": "queue",
+   "relation": "depends_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "orders-api talks_to external:api.payments.example",
+   "from": "orders-api",
+   "to": "external:api.payments.example",
+   "relation": "connects_to",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "identity runs_on app-01",
+   "from": "identity",
+   "to": "app-01",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "identity talks_to orders-db",
+   "from": "identity",
+   "to": "orders-db",
+   "relation": "depends_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "invoicing runs_on app-02",
+   "from": "invoicing",
+   "to": "app-02",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "invoicing talks_to orders-db",
+   "from": "invoicing",
+   "to": "orders-db",
+   "relation": "depends_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "invoicing talks_to queue",
+   "from": "invoicing",
+   "to": "queue",
+   "relation": "depends_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "warehouse runs_on util-01",
+   "from": "warehouse",
+   "to": "util-01",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "warehouse talks_to orders-api",
+   "from": "warehouse",
+   "to": "orders-api",
+   "relation": "depends_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "grafana runs_on util-01",
+   "from": "grafana",
+   "to": "util-01",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "grafana talks_to prometheus",
+   "from": "grafana",
+   "to": "prometheus",
+   "relation": "depends_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "prometheus runs_on util-01",
+   "from": "prometheus",
+   "to": "util-01",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "orders-db runs_on db-01",
+   "from": "orders-db",
+   "to": "db-01",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "cache runs_on app-02",
+   "from": "cache",
+   "to": "app-02",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": false
+  },
+  {
+   "id": "queue runs_on util-01",
+   "from": "queue",
+   "to": "util-01",
+   "relation": "runs_on",
+   "evidence": "declared",
+   "redundant": false
+  }
+ ],
+ "access": {
+  "identities": [
+   {
+    "id": "platform-admins",
+    "kind": "group",
+    "name": "Platform admins",
+    "guest": false,
+    "memberOf": [],
+    "sources": [
+     "example"
+    ]
+   },
+   {
+    "id": "shop-developers",
+    "kind": "group",
+    "name": "Shop developers",
+    "guest": false,
+    "memberOf": [],
+    "sources": [
+     "example"
+    ]
+   },
+   {
+    "id": "finance-team",
+    "kind": "group",
+    "name": "Finance team",
+    "guest": false,
+    "memberOf": [],
+    "sources": [
+     "example"
+    ]
+   },
+   {
+    "id": "anna",
+    "kind": "user",
+    "name": "Anna Berg",
+    "email": "anna.berg@example.com",
+    "guest": false,
+    "memberOf": [
+     "platform-admins"
+    ],
+    "sources": [
+     "example"
+    ]
+   },
+   {
+    "id": "omar",
+    "kind": "user",
+    "name": "Omar Haddad",
+    "email": "omar.haddad@example.com",
+    "guest": false,
+    "memberOf": [
+     "shop-developers"
+    ],
+    "sources": [
+     "example"
+    ]
+   },
+   {
+    "id": "li",
+    "kind": "user",
+    "name": "Li Chen",
+    "email": "li.chen@example.com",
+    "guest": false,
+    "memberOf": [
+     "shop-developers",
+     "platform-admins"
+    ],
+    "sources": [
+     "example"
+    ]
+   },
+   {
+    "id": "sara",
+    "kind": "user",
+    "name": "Sara Lind",
+    "email": "sara.lind@example.com",
+    "guest": false,
+    "memberOf": [
+     "finance-team"
+    ],
+    "sources": [
+     "example"
+    ]
+   },
+   {
+    "id": "consultant",
+    "kind": "user",
+    "name": "Robin Vance",
+    "email": "robin@consultancy.example",
+    "guest": true,
+    "memberOf": [
+     "shop-developers"
+    ],
+    "sources": [
+     "example"
+    ]
+   },
+   {
+    "id": "deploy",
+    "kind": "service",
+    "name": "deploy-pipeline",
+    "guest": false,
+    "memberOf": [],
+    "sources": [
+     "example"
+    ]
+   },
+   {
+    "id": "backup",
+    "kind": "service",
+    "name": "nightly-backup",
+    "guest": false,
+    "memberOf": [],
+    "sources": [
+     "example"
+    ]
+   },
+   {
+    "id": "monitoring",
+    "kind": "service",
+    "name": "metrics-reader",
+    "guest": false,
+    "memberOf": [],
+    "sources": [
+     "example"
+    ]
+   },
+   {
+    "id": "everyone",
+    "kind": "anyone",
+    "name": "Anyone on the internet",
+    "guest": false,
+    "memberOf": [],
+    "sources": [
+     "example"
+    ]
+   }
+  ],
+  "scopes": [
+   {
+    "id": "production",
+    "kind": "Account",
+    "name": "Production account",
+    "wide": true,
+    "contains": [
+     "shop",
+     "finance",
+     "operations",
+     "lb-shop",
+     "web-01",
+     "web-02",
+     "app-01",
+     "app-02",
+     "db-01",
+     "util-01"
+    ]
+   },
+   {
+    "id": "shop",
+    "kind": "Project",
+    "name": "Shop",
+    "wide": false,
+    "contains": [
+     "storefront-1",
+     "storefront-2",
+     "orders-api",
+     "warehouse",
+     "orders-db",
+     "cache",
+     "queue"
+    ]
+   },
+   {
+    "id": "finance",
+    "kind": "Project",
+    "name": "Finance",
+    "wide": false,
+    "contains": [
+     "invoicing",
+     "payroll-files"
+    ]
+   },
+   {
+    "id": "operations",
+    "kind": "Project",
+    "name": "Operations",
+    "wide": false,
+    "contains": [
+     "grafana",
+     "prometheus",
+     "identity"
+    ]
+   },
+   {
+    "id": "payroll-files",
+    "kind": "Storage bucket",
+    "name": "payroll-files",
+    "wide": false,
+    "contains": []
+   }
+  ],
+  "grants": [
+   {
+    "id": "0",
+    "identity": "platform-admins",
+    "on": [
+     "production"
+    ],
+    "role": "Owner",
+    "level": "admin",
+    "secrets": false,
+    "source": "example"
+   },
+   {
+    "id": "1",
+    "identity": "shop-developers",
+    "on": [
+     "shop"
+    ],
+    "role": "Contributor",
+    "level": "full",
+    "secrets": false,
+    "source": "example"
+   },
+   {
+    "id": "2",
+    "identity": "finance-team",
+    "on": [
+     "finance"
+    ],
+    "role": "Contributor",
+    "level": "full",
+    "secrets": false,
+    "source": "example"
+   },
+   {
+    "id": "3",
+    "identity": "omar",
+    "on": [
+     "orders-db"
+    ],
+    "role": "Contributor",
+    "level": "full",
+    "secrets": false,
+    "source": "example"
+   },
+   {
+    "id": "4",
+    "identity": "omar",
+    "on": [
+     "production"
+    ],
+    "role": "Reader",
+    "level": "read",
+    "secrets": false,
+    "source": "example"
+   },
+   {
+    "id": "5",
+    "identity": "sara",
+    "on": [
+     "finance"
+    ],
+    "role": "Owner",
+    "level": "admin",
+    "secrets": false,
+    "source": "example"
+   },
+   {
+    "id": "6",
+    "identity": "deploy",
+    "on": [
+     "production"
+    ],
+    "role": "Contributor",
+    "level": "full",
+    "secrets": true,
+    "source": "example"
+   },
+   {
+    "id": "7",
+    "identity": "backup",
+    "on": [
+     "production"
+    ],
+    "role": "Secret reader",
+    "level": "read",
+    "secrets": true,
+    "limits": "Only from the backup network",
+    "source": "example"
+   },
+   {
+    "id": "8",
+    "identity": "monitoring",
+    "on": [
+     "production"
+    ],
+    "role": "Reader",
+    "level": "read",
+    "secrets": false,
+    "source": "example"
+   },
+   {
+    "id": "9",
+    "identity": "everyone",
+    "on": [
+     "payroll-files"
+    ],
+    "role": "Object viewer",
+    "level": "read",
+    "secrets": false,
+    "source": "example"
+   }
+  ],
+  "sources": [
+   "example"
+  ]
+ }
+}
