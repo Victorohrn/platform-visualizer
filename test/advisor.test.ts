@@ -132,14 +132,20 @@ test('Azure OpenAI encodes deployment and version and authenticates with api-key
 });
 
 test('Anthropic separates the system instruction and combines text blocks', async () => {
-  respond = () => Response.json({ content: [{ type: 'text', text: content.slice(0, 10) }, { type: 'text', text: content.slice(10) }] });
+  respond = () => Response.json({ stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: '', signature: 's' }, { type: 'text', text: content.slice(0, 10) }, { type: 'text', text: content.slice(10) }] });
   const body = await runProvider({ provider: 'anthropic', model: 'claude', apiKey: 'claude-key' }, 'https://api.anthropic.com/v1/messages', {
     'x-api-key': 'claude-key', 'anthropic-version': '2023-06-01',
   });
   assert.equal(body.model, 'claude');
-  assert.equal(body.max_tokens, 4096);
+  assert.equal(body.max_tokens, 16_000);
   assert.deepEqual(body.messages, [{ role: 'user', content: body.messages[0].content }]);
   checkPrompts(body.system, body.messages[0].content);
+});
+
+test('Anthropic says that the model declined instead of blaming the JSON', async () => {
+  respond = () => Response.json({ stop_reason: 'refusal', content: [] });
+  platform.saveAdvisorConfig({ provider: 'anthropic', model: 'claude', apiKey: 'claude-key' });
+  await assert.rejects(platform.analyzeWithAdvisor({}), /declined this request/);
 });
 
 test('Gemini requests JSON, encodes model in URL, and passes API key via x-goog-api-key header', async () => {

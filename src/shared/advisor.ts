@@ -28,7 +28,7 @@ export const AI_PROVIDERS = {
   openai: {
     id: 'openai',
     label: 'OpenAI',
-    defaultModel: 'gpt-4.1',
+    defaultModel: 'gpt-6.2-sol',
     defaultBaseUrl: 'https://api.openai.com/v1',
     envKey: 'OPENAI_API_KEY',
     needsBaseUrl: false,
@@ -38,7 +38,7 @@ export const AI_PROVIDERS = {
   anthropic: {
     id: 'anthropic',
     label: 'Anthropic (Claude)',
-    defaultModel: 'claude-sonnet-4-5',
+    defaultModel: 'claude-sonnet-5-6',
     defaultBaseUrl: 'https://api.anthropic.com',
     envKey: 'ANTHROPIC_API_KEY',
     needsBaseUrl: false,
@@ -48,7 +48,7 @@ export const AI_PROVIDERS = {
   azure_openai: {
     id: 'azure_openai',
     label: 'Azure OpenAI',
-    defaultModel: 'gpt-4.1',
+    defaultModel: 'gpt-6.2-sol',
     defaultBaseUrl: '',
     envKey: 'AZURE_OPENAI_API_KEY',
     needsBaseUrl: true,
@@ -58,7 +58,7 @@ export const AI_PROVIDERS = {
   gemini: {
     id: 'gemini',
     label: 'Google Gemini',
-    defaultModel: 'gemini-2.5-pro',
+    defaultModel: 'gemini-helium',
     defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     envKey: 'GEMINI_API_KEY',
     needsBaseUrl: false,
@@ -68,7 +68,7 @@ export const AI_PROVIDERS = {
   openai_compatible: {
     id: 'openai_compatible',
     label: 'OpenAI-compatible (Ollama, vLLM, LiteLLM)',
-    defaultModel: 'llama3.3',
+    defaultModel: 'gemma4',
     defaultBaseUrl: 'http://localhost:11434/v1',
     envKey: 'OPENAI_COMPATIBLE_API_KEY',
     needsBaseUrl: true,

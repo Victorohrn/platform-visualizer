@@ -718,6 +718,12 @@ function AdvisorConfigDialog({ config, onClose, onSaved }: AdvisorConfigDialogPr
           {meta.defaultBaseUrl && !baseUrlRequired && (
             <small>Leave empty to use {meta.defaultBaseUrl}.</small>
           )}
+          {provider === 'openai_compatible' && (
+            <small>
+              A review needs a longer context than Ollama's usual 4,096 tokens. Start it with{' '}
+              <code>OLLAMA_CONTEXT_LENGTH=32768</code>.
+            </small>
+          )}
         </div>
 
         {meta.needsDeployment && (
@@ -730,7 +736,7 @@ function AdvisorConfigDialog({ config, onClose, onSaved }: AdvisorConfigDialogPr
                 required
                 maxLength={200}
                 spellCheck={false}
-                placeholder="gpt-4.1"
+                placeholder="gpt-6.2-sol"
                 value={deployment}
                 onChange={(e) => setDeployment(e.target.value)}
               />

@@ -24,7 +24,7 @@ interface Adapter {
 
 const chatResponse = z.object({ choices: z.array(z.object({ message: z.object({ content: z.string() }) })).min(1) });
 const textParts = z.array(z.object({ text: z.string().optional() }));
-const anthropicResponse = z.object({ content: textParts });
+const anthropicResponse = z.object({ content: textParts, stop_reason: z.string().nullish() });
 const geminiResponse = z.object({ candidates: z.array(z.object({ content: z.object({ parts: textParts }) })).min(1) });
 
 function chatBody({ system, user }: AiPrompts) {
@@ -64,10 +64,17 @@ const adapters: Record<AiProviderId, Adapter> = {
       return {
         url: `${baseUrl}/v1/messages`,
         headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
-        body: { model, max_tokens: 4096, system, messages: [{ role: 'user', content: user }] },
+        // Current models always think first, and thinking counts toward this limit.
+        body: { model, max_tokens: 16_000, system, messages: [{ role: 'user', content: user }] },
       };
     },
-    extract: (response) => anthropicResponse.parse(response).content.map((part) => part.text).join(''),
+    extract(response) {
+      const { content, stop_reason } = anthropicResponse.parse(response);
+      if (stop_reason === 'refusal') {
+        throw new AiError(`${AI_PROVIDERS.anthropic.label} declined this request. Change the focus or use another model.`);
+      }
+      return content.map((part) => part.text).join('');
+    },
   },
   gemini: {
     request({ baseUrl, apiKey, model }, { system, user }) {
@@ -285,7 +292,7 @@ export async function generateAiJson<T>(
   prompts: AiPrompts,
   schema: z.ZodType<T>,
   fetchImpl: typeof fetch = fetch,
-  timeoutMs = 90_000,
+  timeoutMs = 180_000,
   callerSignal?: AbortSignal,
 ): Promise<T> {
   const { label } = AI_PROVIDERS[config.provider];
