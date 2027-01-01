@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test, type TestContext } from 'node:test';
@@ -75,10 +75,13 @@ test('a process killed while it sends resends the same key after a restart', { t
   const keys = sink.messages.map(({ data }) => data.replace(/=\r\n/g, '').replaceAll('=3D', '=').replaceAll('\r', '')).map(keyFrom);
   assert.deepEqual(keys, [shown.token, shown.token]);
 
+  await assert.rejects(cli('retry', 'polar', 'order-x'), /no such order/);
+  const stored = () => readdirSync(directory).map((file) => readFileSync(join(directory, file), 'latin1')).join('');
+  assert.ok(stored().includes('jane.buyer@acme.test') && stored().includes(shown.token!));
+  assert.match((await cli('delete', 'polar', 'order-1')).stdout, /is deleted/);
+  assert.ok(!stored().includes('jane.buyer') && !stored().includes(shown.token!), 'the files still hold the deleted data');
   second.child.kill('SIGTERM');
   assert.deepEqual(await once(second.child, 'exit'), [0, null]);
-  await assert.rejects(cli('retry', 'polar', 'order-x'), /no such order/);
-  assert.match((await cli('delete', 'polar', 'order-1')).stdout, /is deleted/);
   assert.equal((await cli('list')).stdout, '');
   await assert.rejects(cli('show', listed.licenseId!), /no license/);
   await assert.rejects(cli('delete', 'polar', 'order-1'), /no such order/);

@@ -20,6 +20,7 @@ export interface Order {
   nextAttemptAt: number;
   lastError?: string;
   resends: number;
+  createdAt: string;
   deliveredAt?: string;
 }
 
@@ -40,6 +41,7 @@ const toOrder = (row: Record<string, SQLOutputValue>): Order => ({
   nextAttemptAt: Number(row.next_attempt_at),
   lastError: row.last_error ? String(row.last_error) : undefined,
   resends: Number(row.resends),
+  createdAt: String(row.created_at),
   deliveredAt: row.delivered_at ? String(row.delivered_at) : undefined,
 });
 
@@ -66,6 +68,7 @@ export class Ledger {
       PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = FULL;
+      PRAGMA secure_delete = ON;
       CREATE TABLE IF NOT EXISTS webhook_events (
         provider TEXT NOT NULL,
         event_id TEXT NOT NULL,
@@ -243,10 +246,23 @@ export class Ledger {
 
   /** Keeps the ids of received webhooks, so that a repeat does not bring the order back. */
   delete(provider: string, orderId: string): boolean {
-    return this.transaction(() => {
+    const deleted = this.transaction(() => {
       this.db.prepare('DELETE FROM licenses WHERE provider = ? AND order_id = ?').run(provider, orderId);
-      return this.db.prepare('DELETE FROM orders WHERE provider = ? AND order_id = ?').run(provider, orderId).changes > 0;
+      const row = this.db
+        .prepare(`DELETE FROM orders WHERE provider = ? AND order_id = ? RETURNING paid ->> '$.subscriptionId' AS subscription_id`)
+        .get(provider, orderId);
+      if (!row) return false;
+      this.db
+        .prepare(
+          `DELETE FROM subscriptions WHERE provider = :provider AND subscription_id = :id
+           AND NOT EXISTS (SELECT 1 FROM orders WHERE provider = :provider AND paid ->> '$.subscriptionId' = :id)`,
+        )
+        .run({ provider, id: row.subscription_id ?? null });
+      return true;
     });
+    // The write-ahead log still holds the deleted data until it is copied back and cut to zero.
+    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    return deleted;
   }
 
   order(provider: string, orderId: string): Order | undefined {

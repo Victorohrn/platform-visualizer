@@ -90,8 +90,8 @@ describe('email', () => {
     const outbox = join(service.directory, 'outbox');
     assert.deepEqual(readdirSync(outbox), [`${license.payload.licenseId}.eml`]);
     const file = join(outbox, `${license.payload.licenseId}.eml`);
-    assert.equal(statSync(file).mode & 0o777, 0o600);
     const content = readFileSync(file, 'utf8');
+    assert.equal(statSync(file).mode & 0o777, 0o600);
     assert.match(content, /^To: jane\.buyer@acme\.test$/m);
     assert.equal(keyFrom(content), license.token);
   });

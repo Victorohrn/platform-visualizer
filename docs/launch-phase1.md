@@ -28,7 +28,7 @@ node deploy/production-launch/prove-local.ts
 
 **Check:** every line says `PASS`.
 
-To see the whole stack on `https://localhost:8443` with a throwaway key, run `bash deploy/production-launch/start-local.sh`. Add `stop` to remove it.
+To see the whole stack on `https://localhost:8443` with a throwaway key, run `pnpm install` and then `bash deploy/production-launch/start-local.sh`. Add `stop` to remove it.
 
 ## 1. Fill in the legal pages
 
@@ -180,11 +180,11 @@ Set an alert on `fulfillment_failed`: it means that somebody paid and has no key
 
 - **Renewals:** each paid renewal emails a new key, which the customer installs in place of the old one. A monthly customer does this every month, with 14 days of grace, so steer customers to the annual plan.
 - **Cancellations and refunds:** no further key is issued. A key that was already sent works until it expires, because the server never phones home.
-- **Personal data:** the privacy page promises deletion on request, and 12 months after the last license expires. Delete an order with `docker compose exec fulfillment node src/cli.ts delete <polar|paddle> <orderId>`. Once a month, list what is due, and delete old backups too:
+- **Personal data:** the privacy page promises deletion on request, and 12 months after the last license expires. An order that never got a license counts from the day it arrived. Delete an order with `docker compose exec fulfillment node src/cli.ts delete <polar|paddle> <orderId>`. Once a month, list what is due, and delete old backups too:
 
   ```sh
   docker compose exec -T fulfillment node src/cli.ts list \
-    | jq -r 'select(.expiresAt and (.expiresAt[:19] + "Z" | fromdate) < now - 365 * 86400) | "\(.provider) \(.orderId)"'
+    | jq -r 'select(((.expiresAt // .createdAt)[:19] + "Z" | fromdate) < now - 365 * 86400) | "\(.provider) \(.orderId)"'
   ```
 
 - **Backup:** the ledger holds customer email addresses and every issued key. Stop the service so that the copy is consistent. Both providers retry what they could not deliver. Keep the copy outside the repository, readable only by you.

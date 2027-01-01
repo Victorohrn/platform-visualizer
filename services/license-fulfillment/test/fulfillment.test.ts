@@ -228,6 +228,19 @@ describe('subscriptions', () => {
   });
 });
 
+test('deleting the last order of a subscription deletes its status too', async (t) => {
+  const service = await startService(t);
+  await service.polar(polarPaid({ id: 'first', subscription_id: 'sub-1' }));
+  await service.polar(polarPaid({ id: 'renewal', subscription_id: 'sub-1' }));
+  await service.polar(polarSubscription('subscription.canceled', 1));
+  await service.worker.idle();
+  assert.equal(service.ledger.delete('polar', 'first'), true);
+  assert.equal(service.ledger.subscriptionStatus('polar', 'sub-1'), 'cancelling');
+  assert.equal(service.ledger.delete('polar', 'renewal'), true);
+  assert.equal(service.ledger.subscriptionStatus('polar', 'sub-1'), undefined);
+  assert.equal(service.ledger.delete('polar', 'renewal'), false);
+});
+
 describe('refunds', () => {
   test('before the paid event: the order is never fulfilled', async (t) => {
     const service = await startService(t);

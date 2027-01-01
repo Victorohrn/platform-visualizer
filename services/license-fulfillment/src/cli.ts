@@ -28,6 +28,7 @@ function summary(ledger: Ledger, order: Order) {
     tier: license?.payload.tier,
     expiresAt: license?.payload.expiresAt,
     email: email && maskEmail(email),
+    createdAt: order.createdAt,
     deliveredAt: order.deliveredAt,
     attempts: order.attempts,
     lastError: order.lastError,
