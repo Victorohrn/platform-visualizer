@@ -74,7 +74,7 @@ AI features are **disabled by default** (`AI_DISABLED=true` in reference manifes
 1. **AI Architecture Advisor (`POST /api/advisor/analyze`)** sends a structured `PlatformContext` JSON object plus the optional operator-provided `focus` free-text string:
    - `stats` (`entities`, `links`, `identities`, `grants`, `accessFindings`, `singlePointsOfFailure`) and `detection` (detected cloud/platform names and recommended frameworks).
    - `connectors` (enabled connector names and types, never credentials) and `entitiesByKind`.
-   - `singlePointsOfFailure`, `internetExposed`, `unhealthyEntities`, and `sampleEntities` (entity IDs, names, kinds, groups/namespaces, status, exposure reasons, and blast-radius counts).
+   - `singlePointsOfFailure`, `internetExposed`, `unhealthyEntities`, and `sampleEntities` (entity IDs, names, kinds, groups/namespaces, status, exposure reasons, and blast-radius counts). Each entry in `internetExposed` also has up to 5 addresses and 10 ports.
    - `accessSummary` (`sources`, `identityCount`, `scopeCount`, `grantCount`, `wideScopes`, and `topFindings` containing `identityId`, `identityName`, `identityKind`, `guest`, `role`, `level`, `secrets`, `scopeNames`, `findingTitle`, and `severity`), where `identityId` and `identityName` are replaced with HKDF-derived keyed `HMAC-SHA256` pseudonyms (`<kind>-<10-hex-chars>`) unless `AI_ALLOW_IDENTIFIABLE_PII=true` (blocked in `PV_ENTERPRISE_MODE=true`), then passed through centralized secret redaction.
 2. **Monitoring AI RCA refinement (opt-in `sendTelemetryToAi: true`, default `false`)** sends a bounded, redacted JSON payload containing:
    - `operatorPlaybookInstructions`: matched playbook `name` and `instructions` (up to 2,000 chars).
