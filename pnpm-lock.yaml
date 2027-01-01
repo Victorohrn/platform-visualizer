@@ -220,8 +220,8 @@ importers:
         specifier: ^5.3.1
         version: 5.3.1
       '@fontsource/barlow-semi-condensed':
-        specifier: ^5.3.1
-        version: 5.3.1
+        specifier: ^6.0.0
+        version: 6.0.0
       '@fontsource/ibm-plex-mono':
         specifier: ^5.3.2
         version: 5.3.2
@@ -357,8 +357,8 @@ packages:
     resolution: {integrity: sha512-sl4Bm6yiMNYrZKkqqDFWN0UfnWhlS8ivKxrYl+6t0gCLrqr8y3B2IqZZbFRkfaVVp7C/baApyh71P+LeE1A2sQ==}
     engines: {node: '>=18.0.0'}
 
-  '@fontsource/barlow-semi-condensed@5.3.1':
-    resolution: {integrity: sha512-Yhp9eZeIW1jqcDDjxipJgK6PoVu0yk80TJbQQR45NEdJny9A9EanULALvAQoh3IKKk/67HTUDkFVl63QHZh89A==}
+  '@fontsource/barlow-semi-condensed@6.0.0':
+    resolution: {integrity: sha512-481LKaFJfCjRPzMmyEjkI6U57+WPXe8XtbvDD5oGQ6yDnksvDyKwHwX91u99u128for2M8lU9/Pl2RmXe1WpQg==}
 
   '@fontsource/barlow@5.3.1':
     resolution: {integrity: sha512-DCT5hgbBgsoRyDKOyUfEppybRNfS8VNpyUSt6VhHmkqR1ZcFu4Iq+XJmXY+tnBnnRSDuACs0makE/TT04WMoaA==}
@@ -1295,7 +1295,7 @@ snapshots:
 
   '@aws/lambda-invoke-store@0.3.0': {}
 
-  '@fontsource/barlow-semi-condensed@5.3.1': {}
+  '@fontsource/barlow-semi-condensed@6.0.0': {}
 
   '@fontsource/barlow@5.3.1': {}
 
