@@ -19,6 +19,8 @@ import {
   type LicenseState,
   type LicenseStatus,
 } from '../shared/license.ts';
+import { messageOf } from './connectors/contract.ts';
+import { redactText } from './monitoring/redact.ts';
 
 /**
  * Embedded Ed25519 public key (SPKI PEM) for offline license verification.
@@ -61,6 +63,8 @@ export interface LoadedEeModule {
   readonly features: readonly CommercialFeature[];
   readonly catalog: Readonly<Record<CommercialFeature, CommercialFeatureInfo>>;
   buildComplianceExport?: (input: unknown) => unknown;
+  renderComplianceReportHtml?: (bundle: unknown) => { html: string; csp: string };
+  createDriftAlertService?: (options: unknown) => unknown;
 }
 
 export class LicenseFeatureError extends Error {
@@ -344,6 +348,10 @@ function readRawLicenseFromEnv(env: NodeJS.ProcessEnv): { token?: string; error?
   return {};
 }
 
+function warnEeModuleLoadFailed(path: string, reason: string): void {
+  console.warn(JSON.stringify({ type: 'ee_module_load_failed', path, reason: redactText(reason) }));
+}
+
 export async function loadEeModule(
   eeEntryPath = resolve(import.meta.dirname, '../../ee/index.ts'),
 ): Promise<LoadedEeModule | null> {
@@ -357,10 +365,12 @@ export async function loadEeModule(
     };
     const mod = loaded.eeModule ?? loaded.default;
     if (!mod || !Array.isArray(mod.features)) {
+      warnEeModuleLoadFailed(eeEntryPath, 'The module has no valid eeModule or default export.');
       return null;
     }
     return mod;
-  } catch {
+  } catch (error) {
+    warnEeModuleLoadFailed(eeEntryPath, messageOf(error));
     return null;
   }
 }

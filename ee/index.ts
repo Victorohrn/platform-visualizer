@@ -1,47 +1,35 @@
 // Copyright (c) Platform Visualizer contributors.
 // Licensed under the Platform Visualizer Commercial License (see ee/LICENSE).
 
-import type { Access } from '../src/shared/access.ts';
+import type { DriftServiceLike } from '../src/shared/ee.ts';
 import {
   COMMERCIAL_FEATURES,
   COMMERCIAL_FEATURE_CATALOG,
   type CommercialFeature,
   type CommercialFeatureInfo,
-  type LicenseStatus,
 } from '../src/shared/license.ts';
-import type { Topology } from '../src/shared/model.ts';
+import {
+  buildComplianceExport,
+  type ComplianceExportBundle,
+  type ComplianceExportInput,
+} from './compliance.ts';
+import { COMPLIANCE_HTML_CSP, renderComplianceReportHtml } from './compliance-html.ts';
+import { DriftAlertService, type DriftAlertServiceOptions } from './drift-service.ts';
+import type { DriftChannelCreateInput, DriftChannelUpdateInput } from './drift-types.ts';
 
-export interface ComplianceExportInput {
-  generatedAt: string;
-  license: LicenseStatus;
-  topology: Topology;
-  access: Access;
-  auditIntegrity: {
-    valid: boolean;
-    checked: number;
-    keyed: boolean;
-    denialsValid: boolean;
-    denialsChecked: number;
-  };
+export type { ComplianceExportBundle, ComplianceExportInput } from './compliance.ts';
+export type { DriftAlertServiceOptions } from './drift-service.ts';
+
+export interface RenderedComplianceHtml {
+  html: string;
+  csp: string;
 }
 
-export interface ComplianceExportBundle {
-  schemaVersion: 'pv-compliance-export/v1';
-  generatedAt: string;
-  organization: string;
-  licenseId: string;
-  tier: LicenseStatus['tier'];
-  summary: {
-    entities: number;
-    links: number;
-    identities: number;
-    scopes: number;
-    grants: number;
-    auditIntegrityValid: boolean;
-    auditEntriesChecked: number;
-    auditHmacKeyed: boolean;
-  };
-  auditIntegrity: ComplianceExportInput['auditIntegrity'];
+export interface DriftAlertServiceHandle extends DriftServiceLike {
+  /** Returns the number of scrubbed or deleted rows. */
+  eraseIdentityData(identifier: string): number;
+  /** Returns the number of deleted rows. */
+  pruneRetention(cutoffIso: string): number;
 }
 
 export interface EeModule {
@@ -49,6 +37,27 @@ export interface EeModule {
   readonly features: readonly CommercialFeature[];
   readonly catalog: Readonly<Record<CommercialFeature, CommercialFeatureInfo>>;
   buildComplianceExport(input: ComplianceExportInput): ComplianceExportBundle;
+  renderComplianceReportHtml(bundle: ComplianceExportBundle): RenderedComplianceHtml;
+  createDriftAlertService(options: DriftAlertServiceOptions): DriftAlertServiceHandle;
+}
+
+function adaptDriftService(service: DriftAlertService): DriftAlertServiceHandle {
+  return {
+    listChannels: () => service.listChannels(),
+    createChannel: (input: unknown) => service.createChannel(input as DriftChannelCreateInput),
+    updateChannel: (id: string, input: unknown) => service.updateChannel(id, input as DriftChannelUpdateInput),
+    deleteChannel: (id: string) => service.deleteChannel(id),
+    testChannel: (id: string) => service.testChannel(id),
+    listDeliveries: (limit?: number) => service.listDeliveries(limit),
+    onTopologyUpdated: (topology, access) => service.onTopologyUpdated(topology, access),
+    rotateEncryptionKey: () => service.rotateEncryptionKey().channelsUpdated,
+    reconcileSecretsForPolicy: () => {
+      const { reencrypted, encryptedPlaintext } = service.reconcileSecretsForPolicy();
+      return { reencrypted, encryptedPlaintext };
+    },
+    eraseIdentityData: (identifier) => service.eraseIdentityData(identifier),
+    pruneRetention: (cutoffIso) => service.pruneRetention(cutoffIso),
+  };
 }
 
 export const eeModule: EeModule = {
@@ -56,24 +65,16 @@ export const eeModule: EeModule = {
   features: COMMERCIAL_FEATURES,
   catalog: COMMERCIAL_FEATURE_CATALOG,
   buildComplianceExport(input) {
+    return buildComplianceExport(input);
+  },
+  renderComplianceReportHtml(bundle) {
     return {
-      schemaVersion: 'pv-compliance-export/v1',
-      generatedAt: input.generatedAt,
-      organization: input.license.org ?? 'Unlicensed',
-      licenseId: input.license.licenseId ?? 'none',
-      tier: input.license.tier,
-      summary: {
-        entities: input.topology.entities.length,
-        links: input.topology.links.length,
-        identities: input.access.identities.length,
-        scopes: input.access.scopes.length,
-        grants: input.access.grants.length,
-        auditIntegrityValid: input.auditIntegrity.valid && input.auditIntegrity.denialsValid,
-        auditEntriesChecked: input.auditIntegrity.checked,
-        auditHmacKeyed: input.auditIntegrity.keyed,
-      },
-      auditIntegrity: input.auditIntegrity,
+      html: renderComplianceReportHtml(bundle),
+      csp: COMPLIANCE_HTML_CSP,
     };
+  },
+  createDriftAlertService(options) {
+    return adaptDriftService(new DriftAlertService(options));
   },
 };
 

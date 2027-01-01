@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { advisorReportSchema, storedAdvisorConfigSchema, type AdvisorReport, type StoredAdvisorConfig } from '../shared/advisor.ts';
+import type { EeSecretHooks } from '../shared/ee.ts';
 import {
   DEFAULT_MONITORING_CONFIG,
   auditEventSchema,
@@ -187,6 +188,7 @@ export interface RetentionPruneResult {
   advisorReportsDeleted: number;
   incidentsDeleted: number;
   changesDeleted: number;
+  eeRecordsDeleted: number;
 }
 
 export interface ErasureResult {
@@ -196,6 +198,7 @@ export interface ErasureResult {
   entityChangesUpdated: number;
   entityStatesUpdated: number;
   connectorMetadataUpdated: number;
+  eeRecordsUpdated: number;
   skippedActiveIncidents: number;
 }
 
@@ -203,7 +206,15 @@ export interface SecretReconciliationResult {
   connectorsEncrypted: number;
   pushTokensHashed: number;
   advisorEncrypted: boolean;
+  eeSecretsReencrypted: number;
+  eeSecretsEncryptedPlaintext: number;
 }
+
+export type KeyRotationResult = {
+  connectorsUpdated: number;
+  advisorUpdated: boolean;
+  eeSecretsUpdated: number;
+};
 
 export function hasProtectedRemediation(incident: Pick<Incident, 'plannedRemediations'>): 0 | 1 {
   return incident.plannedRemediations.some(
@@ -237,6 +248,7 @@ export class Store {
   private readonly encryptionKeys?: EncryptionKeyRing;
   private readonly auditHmacKeys?: AuditHmacKeyRing;
   private readonly secretKeysByType = new Map<string, ReadonlySet<string>>();
+  private readonly eeSecretHooks: EeSecretHooks[] = [];
   private snapshotRev = 0;
 
   private get auditHmacKey(): Buffer | undefined {
@@ -658,12 +670,27 @@ export class Store {
     };
   }
 
-  rotateEncryptionKey(): { connectorsUpdated: number; advisorUpdated: boolean } {
+  eeDatabase(): DatabaseSync {
+    return this.db;
+  }
+
+  eeEncryptionKeys(): EncryptionKeyRing | undefined {
+    return this.encryptionKeys;
+  }
+
+  registerEeSecretHooks(hooks: EeSecretHooks): void {
+    if (!this.eeSecretHooks.includes(hooks)) {
+      this.eeSecretHooks.push(hooks);
+    }
+  }
+
+  rotateEncryptionKey(): KeyRotationResult {
     if (!this.encryptionKeys) {
       throw new Error('Cannot rotate encryption keys because PV_ENCRYPTION_KEY is not configured.');
     }
     let connectorsUpdated = 0;
     let advisorUpdated = false;
+    let eeSecretsUpdated = 0;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const rows = this.db.prepare('SELECT id, type, config FROM connectors ORDER BY position').all() as Row[];
@@ -716,13 +743,14 @@ export class Store {
           }
         }
       }
+      for (const hook of this.eeSecretHooks) eeSecretsUpdated += hook.rotateEncryptionKey();
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
     }
     this.hardenDbFiles();
-    return { connectorsUpdated, advisorUpdated };
+    return { connectorsUpdated, advisorUpdated, eeSecretsUpdated };
   }
 
   reconcileSecretsForPolicy(hashPushTokenFn: (plaintext: string) => string): SecretReconciliationResult {
@@ -844,8 +872,21 @@ export class Store {
       this.db.exec('ROLLBACK');
       throw error;
     }
+    let eeSecretsReencrypted = 0;
+    let eeSecretsEncryptedPlaintext = 0;
+    for (const hook of this.eeSecretHooks) {
+      const eeResult = hook.reconcileSecretsForPolicy();
+      eeSecretsReencrypted += eeResult.reencrypted;
+      eeSecretsEncryptedPlaintext += eeResult.encryptedPlaintext;
+    }
     this.hardenDbFiles();
-    return { connectorsEncrypted, pushTokensHashed, advisorEncrypted };
+    return {
+      connectorsEncrypted,
+      pushTokensHashed,
+      advisorEncrypted,
+      eeSecretsReencrypted,
+      eeSecretsEncryptedPlaintext,
+    };
   }
 
   private migrateSchema(deferV9Upgrade = false): void {
@@ -2350,6 +2391,7 @@ export class Store {
     let advisorReportsDeleted = 0;
     let incidentsDeleted = 0;
     let changesDeleted = 0;
+    let eeRecordsDeleted = 0;
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -2433,6 +2475,8 @@ export class Store {
         }
       }
 
+      for (const hook of this.eeSecretHooks) eeRecordsDeleted += hook.pruneRetention?.(changeCutoff) ?? 0;
+
       if (tamperDetectedDuringPrune || auditDeleted > 0 || denialsDeleted > 0) {
         this.finalizeCheckpointAfterWrite(checkpointIntactBeforeWrite);
       }
@@ -2441,7 +2485,7 @@ export class Store {
       this.db.exec('ROLLBACK');
       throw error;
     }
-    return { auditDeleted, advisorReportsDeleted, incidentsDeleted, changesDeleted };
+    return { auditDeleted, advisorReportsDeleted, incidentsDeleted, changesDeleted, eeRecordsDeleted };
   }
 
   eraseIdentityData(identifier: string): ErasureResult {
@@ -2506,6 +2550,7 @@ export class Store {
     let entityChangesUpdated = 0;
     let entityStatesUpdated = 0;
     let connectorMetadataUpdated = 0;
+    let eeRecordsUpdated = 0;
     let skippedActiveIncidents = 0;
 
     const globalEntityIdMap = new Map<string, string>();
@@ -3449,6 +3494,8 @@ export class Store {
         }
       }
 
+      for (const hook of this.eeSecretHooks) eeRecordsUpdated += hook.eraseIdentityData?.(trimmed) ?? 0;
+
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -3463,6 +3510,7 @@ export class Store {
       entityChangesUpdated,
       entityStatesUpdated,
       connectorMetadataUpdated,
+      eeRecordsUpdated,
       skippedActiveIncidents,
     };
   }

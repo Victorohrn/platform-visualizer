@@ -31,6 +31,11 @@ docker build --build-arg INCLUDE_EE=false -t platform-visualizer:community .
 
 The default image (`INCLUDE_EE=true`) runs in Community edition until a signed offline license is supplied via `PV_LICENSE_KEY` or `PV_LICENSE_FILE` (verified locally with Ed25519, zero phone-home). Core security controls (`PV_ENTERPRISE_MODE`, OIDC proxy RBAC, AES-256-GCM encryption, and HMAC audit chaining) are MIT-licensed and always available in both builds. See [ee/README.md](../ee/README.md) for commercial feature keys and grace-period behavior.
 
+| Build | `ee/` code in the image | Evidence Pack and Drift Alerts |
+| --- | --- | --- |
+| `INCLUDE_EE=true` (default) | Yes | Return `403` until a Team+ license is configured |
+| `INCLUDE_EE=false` | No | Always return `403`, even with a license key |
+
 The container listens on `0.0.0.0:4680`, writes data to `/data`, and runs as user `node` (UID `1000`, GID `1000`). Start it with a named volume and a password:
 
 ```sh
@@ -52,6 +57,24 @@ docker run -d \
 ```
 
 The runtime image includes `ca-certificates` and (unless built with `--build-arg INSTALL_SSH_CLIENT=false`) `openssh-client`. Application code under `/app` is owned by `root:root` (read-only to UID `1000`). Pass connector secrets with environment variables referenced as `env:PV_*` in connector settings, or encrypt inline secrets with `PV_ENCRYPTION_KEY`.
+
+### Drift alert secrets and egress
+
+Drift Alerts (`drift_alerts`, Team+) send HTTPS requests to Slack, Microsoft Teams, or your own webhook. The webhook URL and the signing secret can be `env:PV_*` references instead of stored values:
+
+```sh
+PV_DRIFT_SLACK_WEBHOOK=https://hooks.slack.com/services/...
+PV_DRIFT_WEBHOOK=https://alerts.example.com/hook
+PV_DRIFT_SECRET=<openssl rand -hex 32>
+PV_ALLOWED_ENV_REFS=PV_DRIFT_SLACK_WEBHOOK=drift_alert,PV_DRIFT_WEBHOOK=drift_alert,PV_DRIFT_SECRET=host:alerts.example.com
+```
+
+- `VAR=drift_alert` allows the variable in any drift alert channel, for the URL or the signing secret.
+- `VAR=host:<hostname>` allows it only when the webhook URL points at that exact host. Prefer this for signing secrets.
+- `PV_ENTERPRISE_MODE=true` rejects any reference without one of these bindings. Outside enterprise mode, bindings are enforced only when `PV_ALLOWED_ENV_REFS` is set.
+- `PV_REQUIRE_MANAGED_SECRETS=true` rejects stored webhook URLs and signing secrets, so every channel must use `env:PV_*`.
+
+If you set `PV_ALLOWED_EGRESS_HOSTS` or restrict egress with a Kubernetes `NetworkPolicy`, allow the webhook hosts there too. The bindings do not open egress.
 
 ### Native TLS and Mutual TLS (mTLS)
 
@@ -230,6 +253,7 @@ Use `PV_DEMO_MODE=true` to host a public, unauthenticated interactive sandbox pr
 - **Ephemeral in-memory state:** SQLite runs strictly in `:memory:` with zero disk writes (no persistent volume required).
 - **Strict read-only API:** every mutating `/api/*` request (`POST`, `PUT`, `PATCH`, `DELETE`, including `PUT /api/push/:id`) is rejected with HTTP `403` (`code: "demo_read_only"`).
 - **Zero outbound actions:** connector sync schedulers, manual syncs, remediation execution, local host access, and external AI calls are all disabled.
+- **Drift alerts disabled:** every `/api/ee/drift-alerts/*` request, including reads, returns HTTP `403` (`code: "demo_mode_disabled"`), and no alert is sent, even with a license. The Evidence Pack export stays available in a licensed demo because it is read-only.
 - **Sanitized read responses:** `GET /api/connectors` omits connector config fields and errors.
 
 ### Hardened Compose deployment for a public sandbox

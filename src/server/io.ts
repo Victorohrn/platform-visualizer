@@ -21,6 +21,8 @@ export interface RequestOptions {
   maxBytes?: number;
   allowLoopback?: boolean;
   allowPlainHttp?: boolean;
+  /** Leave the upstream response body out of the error message. */
+  redactErrorBody?: boolean;
   tls?: { ca?: string; cert?: string; key?: string; insecure?: boolean };
 }
 
@@ -129,7 +131,7 @@ export async function request(url: string | URL, options: RequestOptions = {}): 
           const body = Buffer.concat(chunks, totalBytes);
           const status = incoming.statusCode ?? 0;
           if (status >= 200 && status < 300) resolve({ status, headers: incoming.headers, body });
-          else reject(new HttpError(status, `${where} answered ${status}${explain(body)}`));
+          else reject(new HttpError(status, `${where} answered ${status}${options.redactErrorBody ? '' : explain(body)}`));
         });
       },
     );
