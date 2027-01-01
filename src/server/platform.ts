@@ -1,7 +1,9 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import type { DatabaseSync } from 'node:sqlite';
 import type { Access } from '../shared/access.ts';
 import type { AdvisorConfigInput, AnalyzeRequest } from '../shared/advisor.ts';
+import type { CompliancePostureSummary, EeSecretHooks } from '../shared/ee.ts';
 import type { ConnectorInfo, ConnectorSuggestion, ConnectorTypeInfo, Topology } from '../shared/model.ts';
 import type {
   ApproveRemediationInput,
@@ -19,11 +21,13 @@ import {
   hashPushToken,
   isDemoMode,
   isEncryptedSecret,
+  isEnterpriseMode,
   isEnvReference,
   isHashedPushToken,
   redactUrlCredentials,
   secretStoragePolicy,
   verifyHashedPushToken,
+  type EncryptionKeyRing,
 } from './crypto.ts';
 import { DEMO_READ_ONLY_ERROR } from './demo.ts';
 import { isLocalHostAccessAllowed } from './egress.ts';
@@ -44,6 +48,7 @@ import {
   type AuditIntegrityStatus,
   type ConnectorSettings,
   type ErasureResult,
+  type KeyRotationResult,
   type RetentionPruneOptions,
   type RetentionPruneResult,
   type SecretReconciliationResult,
@@ -116,7 +121,9 @@ interface Run {
 export class Platform {
   readonly events = new EventEmitter();
   readonly demoMode: boolean;
+  private readonly authMode: AuthConfig['mode'];
   private readonly runs = new Map<string, Run>();
+  private readonly topologySyncedListeners = new Set<(topology: Topology, access: Access) => void | Promise<void>>();
   private readonly store: Store;
   private readonly advisor: Advisor;
   private readonly monitor: MonitorEngine;
@@ -132,6 +139,7 @@ export class Platform {
     this.store = store;
     this.types = types;
     this.demoMode = options.demoMode ?? isDemoMode();
+    this.authMode = options.auth?.mode ?? (this.demoMode ? 'demo' : 'loopback');
     for (const [type, def] of types) {
       this.store.registerSecretKeys(
         type,
@@ -316,7 +324,38 @@ export class Platform {
     return this.store.auditIntegrityStatus();
   }
 
-  rotateEncryptionKey(): { connectorsUpdated: number; advisorUpdated: boolean } {
+  eeStorage(): {
+    db: DatabaseSync;
+    encryptionKeys: EncryptionKeyRing | undefined;
+    registerSecretHooks: (hooks: EeSecretHooks) => void;
+  } {
+    return {
+      db: this.store.eeDatabase(),
+      encryptionKeys: this.store.eeEncryptionKeys(),
+      registerSecretHooks: (hooks) => this.store.registerEeSecretHooks(hooks),
+    };
+  }
+
+  onTopologySynced(listener: (topology: Topology, access: Access) => void | Promise<void>): () => void {
+    this.topologySyncedListeners.add(listener);
+    return () => {
+      this.topologySyncedListeners.delete(listener);
+    };
+  }
+
+  securityPosture(): CompliancePostureSummary {
+    return {
+      enterpriseMode: isEnterpriseMode(),
+      authMode: this.authMode,
+      encryptionAtRest: Boolean(this.store.eeEncryptionKeys()),
+      auditHmacKeyed: this.store.auditIntegrityStatus().keyed,
+      demoMode: this.demoMode,
+      connectorCount: this.store.list().length,
+      accessCoverageCount: this.access().sources.length,
+    };
+  }
+
+  rotateEncryptionKey(): KeyRotationResult {
     return this.store.rotateEncryptionKey();
   }
 
@@ -645,6 +684,7 @@ export class Platform {
         this.store.recordSuccess(connector.id, snapshot, [...warnings]);
         this.cached = undefined;
         void this.monitor.onTopologyChanged();
+        this.notifyTopologySynced();
       }
     } catch (error) {
       if (cancelled.aborted || this.stopping) return;
@@ -658,6 +698,24 @@ export class Platform {
     this.changed();
     if (!this.stopping) {
       void this.monitor.onTopologyChanged();
+      this.notifyTopologySynced();
+    }
+  }
+
+  private notifyTopologySynced(): void {
+    if (this.stopping || this.demoMode || this.topologySyncedListeners.size === 0) return;
+    const resolved = this.resolved();
+    for (const listener of [...this.topologySyncedListeners]) {
+      try {
+        const result = listener(resolved.topology, resolved.access);
+        if (result && typeof result.then === 'function') {
+          void result.catch((error) => {
+            console.error(`[platform] Topology sync listener failed: ${redactText(messageOf(error))}`);
+          });
+        }
+      } catch (error) {
+        console.error(`[platform] Topology sync listener failed: ${redactText(messageOf(error))}`);
+      }
     }
   }
 

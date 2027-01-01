@@ -86,35 +86,6 @@ try {
 }
 
 const platform = new Platform(store, await loadConnectors(dataDirectory), { auth, demoMode });
-if (demoMode) {
-  const seeded = seedDemoState(store, platform);
-  console.log(
-    JSON.stringify({
-      type: 'demo_mode',
-      readOnly: true,
-      storage: 'memory',
-      ...seeded,
-    }),
-  );
-} else {
-  try {
-    const reconciled = platform.reconcileSecretsForPolicy();
-    if (reconciled.connectorsEncrypted > 0 || reconciled.pushTokensHashed > 0 || reconciled.advisorEncrypted) {
-      console.log(
-        JSON.stringify({
-          type: 'security_preflight',
-          event: 'secrets_reconciled',
-          ...reconciled,
-        }),
-      );
-    }
-  } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
-    store.close();
-    process.exit(1);
-  }
-}
-
 const eeModule = await loadEeModule();
 const license = new LicenseManager({ env: process.env, eeModule, demoMode });
 const initialLicense = license.status();
@@ -133,6 +104,41 @@ if (initialLicense.state !== 'community') {
   );
 }
 const app = createApp(platform, { auth, license, demoMode, webRoot: existsSync(webRoot) ? webRoot : undefined });
+
+if (demoMode) {
+  const seeded = seedDemoState(store, platform);
+  console.log(
+    JSON.stringify({
+      type: 'demo_mode',
+      readOnly: true,
+      storage: 'memory',
+      ...seeded,
+    }),
+  );
+} else {
+  try {
+    const reconciled = platform.reconcileSecretsForPolicy();
+    if (
+      reconciled.connectorsEncrypted > 0 ||
+      reconciled.pushTokensHashed > 0 ||
+      reconciled.advisorEncrypted ||
+      reconciled.eeSecretsReencrypted > 0 ||
+      reconciled.eeSecretsEncryptedPlaintext > 0
+    ) {
+      console.log(
+        JSON.stringify({
+          type: 'security_preflight',
+          event: 'secrets_reconciled',
+          ...reconciled,
+        }),
+      );
+    }
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    store.close();
+    process.exit(1);
+  }
+}
 
 const scheme = tlsOptions ? 'https' : 'http';
 const server = serve(

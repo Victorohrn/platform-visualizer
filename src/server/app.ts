@@ -7,6 +7,13 @@ import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import { advisorConfigInputSchema, analyzeRequestSchema } from '../shared/advisor.ts';
 import {
+  COMPLIANCE_FORMATS,
+  COMPLIANCE_FRAMEWORKS,
+  isComplianceFormat,
+  isComplianceFramework,
+  type DriftServiceLike,
+} from '../shared/ee.ts';
+import {
   AUDIT_OUTCOMES,
   approveRemediationSchema,
   auditOutcomeSchema,
@@ -20,6 +27,7 @@ import {
 import { actorHasRole, resolveActor, type ActorContext, type AuthConfig } from './auth.ts';
 import { messageOf } from './connectors/contract.ts';
 import { inventorySnapshot } from './connectors/inventory.ts';
+import { assertAllowedEnvSecretRef } from './crypto.ts';
 import { DEMO_READ_ONLY_ERROR } from './demo.ts';
 import {
   LicenseFeatureError,
@@ -34,6 +42,7 @@ export interface AppOptions {
   auth?: AuthConfig;
   webRoot?: string;
   license?: LicenseManager;
+  driftService?: DriftServiceLike;
   demoMode?: boolean;
   authRateLimit?: {
     maxFailures?: number;
@@ -147,7 +156,9 @@ class AuthRateLimiter {
 }
 
 function applySecurityHeaders(c: Context): void {
-  c.header('content-security-policy', CONTENT_SECURITY_POLICY);
+  if (!c.res.headers.has('content-security-policy')) {
+    c.header('content-security-policy', CONTENT_SECURITY_POLICY);
+  }
   c.header('x-content-type-options', 'nosniff');
   c.header('x-frame-options', 'DENY');
   c.header('referrer-policy', 'no-referrer');
@@ -259,13 +270,117 @@ function sanitizeIncidentForViewer(incident: Incident): Incident {
   };
 }
 
+function rethrowDriftError(error: unknown): never {
+  if (
+    error instanceof InputError ||
+    error instanceof NotFoundError ||
+    error instanceof ForbiddenError ||
+    error instanceof ConflictError ||
+    error instanceof LicenseFeatureError
+  ) {
+    throw error;
+  }
+  if (error instanceof z.ZodError) {
+    throw new InputError(redactText(error.issues[0]?.message ?? 'Invalid drift alert payload.'));
+  }
+  const errObj =
+    typeof error === 'object' && error !== null
+      ? (error as { name?: unknown; code?: unknown; statusCode?: unknown; message?: unknown; issues?: unknown })
+      : undefined;
+  const name = typeof errObj?.name === 'string' ? errObj.name : '';
+  const code = typeof errObj?.code === 'string' ? errObj.code : '';
+  const statusCode = typeof errObj?.statusCode === 'number' ? errObj.statusCode : undefined;
+  const rawMessage =
+    name === 'ZodError' && Array.isArray(errObj?.issues) && typeof errObj.issues[0]?.message === 'string'
+      ? errObj.issues[0].message
+      : messageOf(error);
+  const safeMessage = redactText(rawMessage);
+
+  if (statusCode === 400) throw new InputError(safeMessage);
+  if (statusCode === 403) throw new ForbiddenError(safeMessage);
+  if (statusCode === 404) throw new NotFoundError(safeMessage);
+  if (statusCode === 409) throw new ConflictError(safeMessage);
+
+  if (name === 'DriftNotFoundError' || code === 'NOT_FOUND') {
+    throw new NotFoundError(safeMessage);
+  }
+  if (name === 'DriftForbiddenError' || code === 'FORBIDDEN' || code === 'DEMO_MODE_DISABLED') {
+    throw new ForbiddenError(safeMessage);
+  }
+  if (name === 'DriftConflictError' || code === 'CONFLICT') {
+    throw new ConflictError(safeMessage);
+  }
+  if (
+    name === 'DriftInputError' ||
+    name === 'EgressPolicyError' ||
+    name === 'ZodError' ||
+    code === 'INPUT_ERROR' ||
+    code === 'VALIDATION_ERROR' ||
+    code === 'EGRESS_BLOCKED'
+  ) {
+    throw new InputError(safeMessage);
+  }
+  if (
+    error instanceof Error &&
+    /Destination host|Unsupported outbound URL|not permitted by PV_ALLOWED_|PV_REQUIRE_MANAGED_SECRETS|PV_ENCRYPTION_KEY|PV_ENTERPRISE_MODE|reserved for Platform Visualizer|cannot accept raw|Invalid URL|loopback|link-local|metadata|must be a valid/i.test(
+      rawMessage,
+    )
+  ) {
+    throw new InputError(safeMessage);
+  }
+  throw error;
+}
+
 export function createApp(
   platform: Platform,
-  { auth = { mode: 'loopback' }, webRoot, license, demoMode, authRateLimit }: AppOptions,
+  { auth = { mode: 'loopback' }, webRoot, license, driftService, demoMode, authRateLimit }: AppOptions,
 ) {
   const isDemo = demoMode ?? platform.demoMode ?? auth.mode === 'demo';
   const effectiveAuth: AuthConfig = isDemo ? { mode: 'demo' } : auth;
   const licenseManager = license ?? new LicenseManager({ demoMode: isDemo });
+  const eeStorage = platform.eeStorage();
+  const loadedEe = licenseManager.eeModule();
+  const activeDriftService: DriftServiceLike | undefined =
+    driftService ??
+    (loadedEe?.createDriftAlertService
+      ? (loadedEe.createDriftAlertService({
+          db: eeStorage.db,
+          encryptionKeys: eeStorage.encryptionKeys,
+          demoMode: isDemo,
+          assertEnvRef: (
+            name: string,
+            contextOrHost?:
+              | string
+              | { scope?: 'connector' | 'ai' | 'drift_alert'; connectorType?: string; targetHost?: string },
+            env?: NodeJS.ProcessEnv,
+          ) => {
+            const context =
+              typeof contextOrHost === 'string'
+                ? { scope: 'drift_alert' as const, targetHost: contextOrHost }
+                : {
+                    scope: contextOrHost?.scope ?? ('drift_alert' as const),
+                    ...(contextOrHost?.connectorType ? { connectorType: contextOrHost.connectorType } : {}),
+                    ...(contextOrHost?.targetHost ? { targetHost: contextOrHost.targetHost } : {}),
+                  };
+            assertAllowedEnvSecretRef(name, context, env ?? process.env);
+          },
+          getOrganization: () => licenseManager.status().org ?? 'Platform Visualizer',
+          isFeatureEnabled: () => !isDemo && licenseManager.hasFeature('drift_alerts'),
+        }) as DriftServiceLike)
+      : undefined);
+
+  if (activeDriftService) {
+    eeStorage.registerSecretHooks({
+      rotateEncryptionKey: () => activeDriftService.rotateEncryptionKey(),
+      reconcileSecretsForPolicy: () => activeDriftService.reconcileSecretsForPolicy(),
+    });
+    if (!isDemo) {
+      platform.onTopologySynced(async (topology, access) => {
+        await activeDriftService.onTopologyUpdated(topology, access);
+      });
+    }
+  }
+
   const app = new Hono<{
     Variables: { actor: ActorContext; requestId: string; clientIp: string; socketIp: string; userAgent?: string };
   }>();
@@ -417,6 +532,16 @@ export function createApp(
   app.get('/healthz', (c) => c.json({ ok: true, ...(isDemo ? { demoMode: true } : {}) }));
 
   if (isDemo) {
+    app.use('/api/ee/drift-alerts/*', async (c) =>
+      c.json(
+        {
+          error: DEMO_READ_ONLY_ERROR,
+          code: 'demo_mode_disabled',
+          demoMode: true,
+        },
+        403,
+      ),
+    );
     app.use('/api/*', async (c, next) => {
       if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {
         return c.json(
@@ -649,32 +774,240 @@ export function createApp(
     const status = licenseManager.status();
     return c.json(isDemo ? { ...status, demoMode: true } : status);
   });
+  const requireDriftService = (): DriftServiceLike => {
+    requireLicenseFeature(licenseManager, 'drift_alerts');
+    if (!activeDriftService) {
+      throw new ForbiddenError('Commercial drift_alerts module is not available in this build.');
+    }
+    return activeDriftService;
+  };
+
   app.get('/api/ee/compliance-export', (c) => {
-    const actor = requireRole(c, 'auditor', 'ee.compliance_export.read', 'compliance_export', 'bundle');
+    const rawFormat = (c.req.query('format') ?? 'json').trim().toLowerCase() || 'json';
+    const rawFramework = (c.req.query('framework') ?? 'all').trim().toLowerCase() || 'all';
+    const auditTarget = isComplianceFramework(rawFramework) ? rawFramework : 'invalid';
+    const actor = requireRole(c, 'auditor', 'ee.compliance.export', 'compliance_export', auditTarget);
+    if (!isComplianceFormat(rawFormat)) {
+      throw new InputError(`format must be one of: ${COMPLIANCE_FORMATS.join(', ')}`);
+    }
+    if (!isComplianceFramework(rawFramework)) {
+      throw new InputError(`framework must be one of: ${COMPLIANCE_FRAMEWORKS.join(', ')}`);
+    }
     const licenseStatus = requireLicenseFeature(licenseManager, 'compliance_export');
     const ee = licenseManager.eeModule();
     if (!ee?.buildComplianceExport) {
       throw new ForbiddenError('Commercial compliance_export module is not available in this build.');
     }
+    if (rawFormat === 'html' && !ee.renderComplianceReportHtml) {
+      throw new ForbiddenError('Commercial HTML compliance report renderer is not available in this build.');
+    }
+    const generatedAt = new Date().toISOString();
     const bundle = ee.buildComplianceExport({
-      generatedAt: new Date().toISOString(),
+      generatedAt,
+      framework: rawFramework,
       license: licenseStatus,
       topology: platform.topology(),
       access: platform.access(),
       auditIntegrity: platform.auditIntegrityStatus(),
+      posture: platform.securityPosture(),
     });
-    if (actor.authMode !== 'loopback') {
+    if (actor.authMode !== 'demo') {
       platform.auditExternalAction(
         actor,
-        'ee.compliance_export.read',
+        'ee.compliance.export',
         'compliance_export',
-        'bundle',
+        rawFramework,
         'allowed',
-        'Generated commercial compliance export bundle',
-        { licenseId: licenseStatus.licenseId, tier: licenseStatus.tier },
+        `Generated commercial compliance export (${rawFramework}, ${rawFormat})`,
+        {
+          format: rawFormat,
+          framework: rawFramework,
+          licenseId: licenseStatus.licenseId,
+          tier: licenseStatus.tier,
+        },
       );
     }
-    return c.json(bundle);
+    const dateSlug = generatedAt.slice(0, 10);
+    const filename = `platform-visualizer-compliance-${rawFramework}-${dateSlug}.${rawFormat}`;
+    switch (rawFormat) {
+      case 'html': {
+        const rendered = ee.renderComplianceReportHtml!(bundle);
+        c.header('content-security-policy', rendered.csp);
+        c.header('content-disposition', `attachment; filename="${filename}"`);
+        c.header('content-type', 'text/html; charset=utf-8');
+        return c.body(rendered.html, 200);
+      }
+      case 'json': {
+        c.header('content-disposition', `attachment; filename="${filename}"`);
+        return c.json(bundle);
+      }
+      default: {
+        const _exhaustive: never = rawFormat;
+        throw new InputError(`Unsupported compliance export format: ${String(_exhaustive)}`);
+      }
+    }
+  });
+
+  app.get('/api/ee/drift-alerts/channels', (c) => {
+    if (isDemo) {
+      return c.json({ error: DEMO_READ_ONLY_ERROR, code: 'demo_mode_disabled', demoMode: true }, 403);
+    }
+    requireRole(c, 'viewer', 'ee.drift_alerts.read', 'drift_channel', 'list');
+    const service = requireDriftService();
+    try {
+      return c.json({ channels: service.listChannels() });
+    } catch (error) {
+      rethrowDriftError(error);
+    }
+  });
+
+  app.post('/api/ee/drift-alerts/channels', async (c) => {
+    if (isDemo) {
+      return c.json({ error: DEMO_READ_ONLY_ERROR, code: 'demo_mode_disabled', demoMode: true }, 403);
+    }
+    const actor = requireRole(c, 'admin', 'ee.drift_alerts.channel.create', 'drift_channel', 'new');
+    const service = requireDriftService();
+    const body = await readBody(c, z.unknown());
+    let created;
+    try {
+      created = service.createChannel(body);
+    } catch (error) {
+      rethrowDriftError(error);
+    }
+    platform.auditExternalAction(
+      actor,
+      'ee.drift_alerts.channel.create',
+      'drift_channel',
+      created.id,
+      'succeeded',
+      `Created ${created.type} drift alert channel "${created.name}" (${created.id})`,
+      {
+        type: created.type,
+        enabled: created.enabled,
+        rules: created.rules,
+        cooldownMinutes: created.cooldownMinutes,
+        hmacSigned: created.signingSecretConfigured,
+      },
+    );
+    return c.json(created, 201);
+  });
+
+  app.patch('/api/ee/drift-alerts/channels/:id', async (c) => {
+    if (isDemo) {
+      return c.json({ error: DEMO_READ_ONLY_ERROR, code: 'demo_mode_disabled', demoMode: true }, 403);
+    }
+    const id = c.req.param('id');
+    const actor = requireRole(c, 'admin', 'ee.drift_alerts.channel.update', 'drift_channel', id);
+    const service = requireDriftService();
+    const body = await readBody(c, z.unknown());
+    let updated;
+    try {
+      updated = service.updateChannel(id, body);
+    } catch (error) {
+      rethrowDriftError(error);
+    }
+    if (!updated) {
+      throw new NotFoundError('That drift alert channel does not exist.');
+    }
+    platform.auditExternalAction(
+      actor,
+      'ee.drift_alerts.channel.update',
+      'drift_channel',
+      id,
+      'succeeded',
+      `Updated ${updated.type} drift alert channel "${updated.name}" (${id})`,
+      {
+        type: updated.type,
+        enabled: updated.enabled,
+        rules: updated.rules,
+        cooldownMinutes: updated.cooldownMinutes,
+        hmacSigned: updated.signingSecretConfigured,
+      },
+    );
+    return c.json(updated);
+  });
+
+  app.delete('/api/ee/drift-alerts/channels/:id', (c) => {
+    if (isDemo) {
+      return c.json({ error: DEMO_READ_ONLY_ERROR, code: 'demo_mode_disabled', demoMode: true }, 403);
+    }
+    const id = c.req.param('id');
+    const actor = requireRole(c, 'admin', 'ee.drift_alerts.channel.delete', 'drift_channel', id);
+    const service = requireDriftService();
+    let deleted: boolean | void;
+    try {
+      deleted = service.deleteChannel(id);
+    } catch (error) {
+      rethrowDriftError(error);
+    }
+    if (deleted === false) {
+      throw new NotFoundError('That drift alert channel does not exist.');
+    }
+    platform.auditExternalAction(
+      actor,
+      'ee.drift_alerts.channel.delete',
+      'drift_channel',
+      id,
+      'succeeded',
+      `Deleted drift alert channel ${id}`,
+    );
+    return c.json({ deleted: true, id });
+  });
+
+  app.post('/api/ee/drift-alerts/channels/:id/test', async (c) => {
+    if (isDemo) {
+      return c.json({ error: DEMO_READ_ONLY_ERROR, code: 'demo_mode_disabled', demoMode: true }, 403);
+    }
+    const id = c.req.param('id');
+    const actor = requireRole(c, 'admin', 'ee.drift_alerts.channel.test', 'drift_channel', id);
+    const service = requireDriftService();
+    let delivery;
+    try {
+      delivery = await service.testChannel(id);
+    } catch (error) {
+      rethrowDriftError(error);
+    }
+    platform.auditExternalAction(
+      actor,
+      'ee.drift_alerts.channel.test',
+      'drift_channel',
+      id,
+      delivery.status === 'succeeded' ? 'succeeded' : 'failed',
+      `Tested ${delivery.channelType} drift alert channel "${delivery.channelName}" (${delivery.status})`,
+      {
+        deliveryId: delivery.id,
+        channelType: delivery.channelType,
+        status: delivery.status,
+        ...(delivery.httpStatus !== undefined ? { httpStatus: delivery.httpStatus } : {}),
+      },
+    );
+    return c.json({ delivery });
+  });
+
+  app.get('/api/ee/drift-alerts/deliveries', (c) => {
+    if (isDemo) {
+      return c.json({ error: DEMO_READ_ONLY_ERROR, code: 'demo_mode_disabled', demoMode: true }, 403);
+    }
+    requireRole(c, 'viewer', 'ee.drift_alerts.deliveries.read', 'drift_delivery', 'list');
+    const service = requireDriftService();
+    const rawLimit = c.req.query('limit');
+    let limit = 50;
+    if (rawLimit !== undefined && rawLimit !== '') {
+      const trimmed = rawLimit.trim();
+      if (!/^\d+$/.test(trimmed)) {
+        throw new InputError('limit must be an integer between 1 and 200');
+      }
+      const parsed = Number.parseInt(trimmed, 10);
+      if (!Number.isFinite(parsed) || parsed < 1 || parsed > 200) {
+        throw new InputError('limit must be an integer between 1 and 200');
+      }
+      limit = parsed;
+    }
+    try {
+      return c.json({ deliveries: service.listDeliveries(limit) });
+    } catch (error) {
+      rethrowDriftError(error);
+    }
   });
   app.get('/api/access', (c) => {
     const actor = requireAnyRole(c, ['auditor', 'operator'], 'access.read', 'access', 'default');
@@ -885,7 +1218,7 @@ export function createApp(
       'encryption',
       'master_key',
       'succeeded',
-      `Rotated encryption key (${result.connectorsUpdated} connector(s), advisor=${result.advisorUpdated})`,
+      `Rotated encryption key (${result.connectorsUpdated} connector(s), advisor=${result.advisorUpdated}, eeSecrets=${result.eeSecretsUpdated})`,
       result,
     );
     return c.json(result);

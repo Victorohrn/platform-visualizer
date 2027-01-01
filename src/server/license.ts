@@ -61,6 +61,8 @@ export interface LoadedEeModule {
   readonly features: readonly CommercialFeature[];
   readonly catalog: Readonly<Record<CommercialFeature, CommercialFeatureInfo>>;
   buildComplianceExport?: (input: unknown) => unknown;
+  renderComplianceReportHtml?: (bundle: unknown) => { html: string; csp: string };
+  createDriftAlertService?: (options: unknown) => unknown;
 }
 
 export class LicenseFeatureError extends Error {

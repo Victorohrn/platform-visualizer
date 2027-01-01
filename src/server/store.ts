@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { advisorReportSchema, storedAdvisorConfigSchema, type AdvisorReport, type StoredAdvisorConfig } from '../shared/advisor.ts';
+import type { EeSecretHooks } from '../shared/ee.ts';
 import {
   DEFAULT_MONITORING_CONFIG,
   auditEventSchema,
@@ -203,7 +204,15 @@ export interface SecretReconciliationResult {
   connectorsEncrypted: number;
   pushTokensHashed: number;
   advisorEncrypted: boolean;
+  eeSecretsReencrypted: number;
+  eeSecretsEncryptedPlaintext: number;
 }
+
+export type KeyRotationResult = {
+  connectorsUpdated: number;
+  advisorUpdated: boolean;
+  eeSecretsUpdated: number;
+};
 
 export function hasProtectedRemediation(incident: Pick<Incident, 'plannedRemediations'>): 0 | 1 {
   return incident.plannedRemediations.some(
@@ -237,6 +246,7 @@ export class Store {
   private readonly encryptionKeys?: EncryptionKeyRing;
   private readonly auditHmacKeys?: AuditHmacKeyRing;
   private readonly secretKeysByType = new Map<string, ReadonlySet<string>>();
+  private readonly eeSecretHooks: EeSecretHooks[] = [];
   private snapshotRev = 0;
 
   private get auditHmacKey(): Buffer | undefined {
@@ -658,7 +668,21 @@ export class Store {
     };
   }
 
-  rotateEncryptionKey(): { connectorsUpdated: number; advisorUpdated: boolean } {
+  eeDatabase(): DatabaseSync {
+    return this.db;
+  }
+
+  eeEncryptionKeys(): EncryptionKeyRing | undefined {
+    return this.encryptionKeys;
+  }
+
+  registerEeSecretHooks(hooks: EeSecretHooks): void {
+    if (!this.eeSecretHooks.includes(hooks)) {
+      this.eeSecretHooks.push(hooks);
+    }
+  }
+
+  rotateEncryptionKey(): KeyRotationResult {
     if (!this.encryptionKeys) {
       throw new Error('Cannot rotate encryption keys because PV_ENCRYPTION_KEY is not configured.');
     }
@@ -721,8 +745,12 @@ export class Store {
       this.db.exec('ROLLBACK');
       throw error;
     }
+    let eeSecretsUpdated = 0;
+    for (const hook of this.eeSecretHooks) {
+      eeSecretsUpdated += hook.rotateEncryptionKey();
+    }
     this.hardenDbFiles();
-    return { connectorsUpdated, advisorUpdated };
+    return { connectorsUpdated, advisorUpdated, eeSecretsUpdated };
   }
 
   reconcileSecretsForPolicy(hashPushTokenFn: (plaintext: string) => string): SecretReconciliationResult {
@@ -844,8 +872,21 @@ export class Store {
       this.db.exec('ROLLBACK');
       throw error;
     }
+    let eeSecretsReencrypted = 0;
+    let eeSecretsEncryptedPlaintext = 0;
+    for (const hook of this.eeSecretHooks) {
+      const eeResult = hook.reconcileSecretsForPolicy();
+      eeSecretsReencrypted += eeResult.reencrypted;
+      eeSecretsEncryptedPlaintext += eeResult.encryptedPlaintext;
+    }
     this.hardenDbFiles();
-    return { connectorsEncrypted, pushTokensHashed, advisorEncrypted };
+    return {
+      connectorsEncrypted,
+      pushTokensHashed,
+      advisorEncrypted,
+      eeSecretsReencrypted,
+      eeSecretsEncryptedPlaintext,
+    };
   }
 
   private migrateSchema(deferV9Upgrade = false): void {

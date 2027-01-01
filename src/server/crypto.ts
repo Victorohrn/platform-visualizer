@@ -162,7 +162,7 @@ export function assertStartupCryptoPolicy(env: NodeJS.ProcessEnv = process.env):
 
 export function assertAllowedEnvSecretRef(
   name: string,
-  context: { scope: 'connector' | 'ai'; connectorType?: string; targetHost?: string },
+  context: { scope: 'connector' | 'ai' | 'drift_alert'; connectorType?: string; targetHost?: string },
   env: NodeJS.ProcessEnv = process.env,
 ): void {
   if (RESERVED_INTERNAL_ENV_PREFIXES.some((prefix) => name === prefix || name.startsWith(prefix))) {
@@ -203,6 +203,10 @@ export function assertAllowedEnvSecretRef(
         matched = true;
         break;
       }
+      if ((binding === 'drift_alert' || binding === 'drift') && context.scope === 'drift_alert') {
+        matched = true;
+        break;
+      }
     }
     if (!matched) {
       throw new Error(
@@ -213,8 +217,12 @@ export function assertAllowedEnvSecretRef(
   }
 
   if (enterprise) {
+    const exampleBinding =
+      context.scope === 'drift_alert'
+        ? `${name}=drift_alert or ${name}=host:hooks.slack.com`
+        : `${name}=type:${context.connectorType ?? 'kubernetes'} or ${name}=host:api.corp.example or ${name}=ai`;
     throw new Error(
-      `In PV_ENTERPRISE_MODE=true, env: references require an explicit target binding in PV_ALLOWED_ENV_REFS (for example ${name}=type:${context.connectorType ?? 'kubernetes'} or ${name}=host:api.corp.example or ${name}=ai).`,
+      `In PV_ENTERPRISE_MODE=true, env: references require an explicit target binding in PV_ALLOWED_ENV_REFS (for example ${exampleBinding}).`,
     );
   }
 }
