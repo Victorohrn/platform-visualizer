@@ -22,6 +22,11 @@ import {
 
 export { OUTSIDE_KINDS, PERIMETER_KINDS };
 
+/** `auditAccess` lists place names in grant order in this title, so only the fixed part is stable. */
+function findingKey(title: string): string {
+  return title.replace(/^(Full control of all) of .+$/s, '$1');
+}
+
 function recordHighFindings(
   holding: Holding,
   findings: readonly Finding[],
@@ -29,9 +34,10 @@ function recordHighFindings(
   out: Record<string, DriftAccessFindingSnapshot>,
 ): void {
   if (worst([...findings]) !== 'high') return;
+  const targetIds = [...holding.grant.on].sort();
   for (const finding of findings) {
     if (finding.severity !== 'high') continue;
-    const fingerprint = `new_excessive_access:${holding.holder.id}:${holding.grant.role}:${holding.grant.level}:${finding.title}`;
+    const fingerprint = `new_excessive_access:${holding.holder.id}:${holding.grant.role}:${holding.grant.level}:${targetIds.join(',')}:${findingKey(finding.title)}`;
     if (out[fingerprint]) continue;
     out[fingerprint] = {
       fingerprint,
@@ -42,13 +48,24 @@ function recordHighFindings(
       role: holding.grant.role,
       level: holding.grant.level,
       secrets: holding.grant.secrets,
+      targetIds,
       scopeNames: [...scopeNames],
       findingTitle: finding.title,
     };
   }
 }
 
-export function captureDriftSnapshot(topology: Topology, access: Access): DriftSnapshot {
+function definiteStatus(snapshot: DriftSnapshot | undefined, entityId: string): 'up' | 'down' | undefined {
+  const status = snapshot?.entityStatuses[entityId]?.status;
+  return status === 'up' || status === 'down' ? status : snapshot?.lastDefiniteStatus[entityId];
+}
+
+/** `previous` carries the last up or down status of an entity across syncs that report it as unknown. */
+export function captureDriftSnapshot(
+  topology: Topology,
+  access: Access,
+  previous?: DriftSnapshot,
+): DriftSnapshot {
   const entityById = new Map(topology.entities.map((entity) => [entity.id, entity]));
 
   // 1. Internet-exposed entities (shared with compliance analysis)
@@ -98,6 +115,7 @@ export function captureDriftSnapshot(topology: Topology, access: Access): DriftS
 
   // 4. Entity statuses
   const entityStatuses: Record<string, DriftEntityStatusSnapshot> = {};
+  const lastDefiniteStatus: DriftSnapshot['lastDefiniteStatus'] = {};
   for (const entity of topology.entities) {
     entityStatuses[entity.id] = {
       id: entity.id,
@@ -105,6 +123,8 @@ export function captureDriftSnapshot(topology: Topology, access: Access): DriftS
       kind: entity.kind,
       status: entity.status,
     };
+    const definite = entity.status === 'unknown' ? definiteStatus(previous, entity.id) : entity.status;
+    if (definite) lastDefiniteStatus[entity.id] = definite;
   }
 
   return {
@@ -112,6 +132,7 @@ export function captureDriftSnapshot(topology: Topology, access: Access): DriftS
     spofs,
     excessiveAccess,
     entityStatuses,
+    lastDefiniteStatus,
   };
 }
 
@@ -128,6 +149,26 @@ function describeExposureReason(reason: DriftExposedEntitySnapshot['exposureReas
       throw new Error(`Unhandled exposure reason: ${String(exhaustive)}`);
     }
   }
+}
+
+/** Losing some targets of a grant changes its fingerprint but gives no new access. */
+function isNarrowedAccess(finding: DriftAccessFindingSnapshot, previous: DriftSnapshot): boolean {
+  return Object.values(previous.excessiveAccess).some(
+    (known) =>
+      known.identityId === finding.identityId &&
+      known.role === finding.role &&
+      known.level === finding.level &&
+      findingKey(known.findingTitle) === findingKey(finding.findingTitle) &&
+      finding.targetIds.every((id) => known.targetIds.includes(id)),
+  );
+}
+
+export function compareDriftEvents(a: DriftEvent, b: DriftEvent): number {
+  const sevDiff = (a.severity === 'high' ? 0 : 1) - (b.severity === 'high' ? 0 : 1);
+  if (sevDiff !== 0) return sevDiff;
+  const ruleDiff = DRIFT_RULE_TYPES.indexOf(a.rule) - DRIFT_RULE_TYPES.indexOf(b.rule);
+  if (ruleDiff !== 0) return ruleDiff;
+  return a.fingerprint.localeCompare(b.fingerprint);
 }
 
 export function detectTopologyDrift(previous: DriftSnapshot, current: DriftSnapshot): DriftEvent[] {
@@ -178,7 +219,7 @@ export function detectTopologyDrift(previous: DriftSnapshot, current: DriftSnaps
 
   // 3. New excessive IAM access
   for (const [fingerprint, finding] of Object.entries(current.excessiveAccess)) {
-    if (previous.excessiveAccess[fingerprint]) continue;
+    if (previous.excessiveAccess[fingerprint] || isNarrowedAccess(finding, previous)) continue;
     const scopeText =
       finding.scopeNames.length > 0 ? ` on ${finding.scopeNames.slice(0, 3).join(', ')}` : '';
     events.push({
@@ -200,11 +241,10 @@ export function detectTopologyDrift(previous: DriftSnapshot, current: DriftSnaps
     });
   }
 
-  // 4. Entity status regression (up -> down)
+  // 4. Entity status regression (up -> down, also through unknown)
   for (const [entityId, currentEntity] of Object.entries(current.entityStatuses)) {
-    const previousEntity = previous.entityStatuses[entityId];
-    if (!previousEntity) continue;
-    if (previousEntity.status === 'up' && currentEntity.status === 'down') {
+    const previousStatus = definiteStatus(previous, entityId);
+    if (previousStatus === 'up' && currentEntity.status === 'down') {
       events.push({
         id: randomUUID(),
         rule: 'entity_status_regression',
@@ -216,22 +256,14 @@ export function detectTopologyDrift(previous: DriftSnapshot, current: DriftSnaps
         entityName: currentEntity.name,
         entityKind: currentEntity.kind,
         metadata: {
-          previousStatus: previousEntity.status,
+          previousStatus,
           currentStatus: currentEntity.status,
         },
       });
     }
   }
 
-  events.sort((a, b) => {
-    const sevDiff = (a.severity === 'high' ? 0 : 1) - (b.severity === 'high' ? 0 : 1);
-    if (sevDiff !== 0) return sevDiff;
-    const ruleDiff = DRIFT_RULE_TYPES.indexOf(a.rule) - DRIFT_RULE_TYPES.indexOf(b.rule);
-    if (ruleDiff !== 0) return ruleDiff;
-    return a.fingerprint.localeCompare(b.fingerprint);
-  });
-
-  return events;
+  return events.sort(compareDriftEvents);
 }
 
 export function filterByCooldown(

@@ -25,16 +25,23 @@ export interface RenderedComplianceHtml {
   csp: string;
 }
 
+export interface DriftAlertServiceHandle extends DriftServiceLike {
+  /** Returns the number of scrubbed rows. */
+  eraseIdentityData(identifier: string): number;
+  /** Returns the number of deleted rows. */
+  pruneRetention(cutoffIso: string): number;
+}
+
 export interface EeModule {
   readonly version: string;
   readonly features: readonly CommercialFeature[];
   readonly catalog: Readonly<Record<CommercialFeature, CommercialFeatureInfo>>;
   buildComplianceExport(input: ComplianceExportInput): ComplianceExportBundle;
   renderComplianceReportHtml(bundle: ComplianceExportBundle): RenderedComplianceHtml;
-  createDriftAlertService(options: DriftAlertServiceOptions): DriftServiceLike;
+  createDriftAlertService(options: DriftAlertServiceOptions): DriftAlertServiceHandle;
 }
 
-function adaptDriftService(service: DriftAlertService): DriftServiceLike {
+function adaptDriftService(service: DriftAlertService): DriftAlertServiceHandle {
   return {
     listChannels: () => service.listChannels(),
     createChannel: (input: unknown) => service.createChannel(input as DriftChannelCreateInput),
@@ -48,6 +55,8 @@ function adaptDriftService(service: DriftAlertService): DriftServiceLike {
       const { reencrypted, encryptedPlaintext } = service.reconcileSecretsForPolicy();
       return { reencrypted, encryptedPlaintext };
     },
+    eraseIdentityData: (identifier) => service.eraseIdentityData(identifier),
+    pruneRetention: (cutoffIso) => service.pruneRetention(cutoffIso),
   };
 }
 

@@ -3,6 +3,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import type { z } from 'zod';
 import {
   decryptSecret,
   encryptSecret,
@@ -16,10 +17,12 @@ import { assertSafeEgressUrl } from '../src/server/egress.ts';
 import {
   DriftInputError,
   DriftNotFoundError,
+  MIN_INLINE_SIGNING_SECRET_LENGTH,
   driftChannelCreateSchema,
   driftChannelTypeSchema,
   driftChannelUpdateSchema,
   driftDeliveryStatusSchema,
+  driftEventSchema,
   driftRuleTypeSchema,
   driftSnapshotSchema,
   type DriftChannelCreateInput,
@@ -28,11 +31,15 @@ import {
   type DriftChannelUpdateInput,
   type DriftDelivery,
   type DriftDeliveryStatus,
+  type DriftEvent,
   type DriftRuleType,
   type DriftSnapshot,
 } from './drift-types.ts';
 
 const MAX_DELIVERY_HISTORY = 200;
+const MAX_PENDING_EVENTS_PER_CHANNEL = 50;
+const MIN_ERASURE_IDENTIFIER_LENGTH = 4;
+const MASK = '•••';
 
 const RESERVED_INTERNAL_ENV_PREFIXES = [
   'PV_ENCRYPTION_KEY',
@@ -143,10 +150,99 @@ export function maskWebhookUrl(value: string): string {
   }
   try {
     const parsed = new URL(trimmed);
-    return `${parsed.protocol}//${parsed.host}/•••`;
+    return `${parsed.protocol}//${parsed.host}/${MASK}`;
   } catch {
-    return '•••';
+    return MASK;
   }
+}
+
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Masks every secret part of `rawUrl` in `text`. Set `hideHost` for an `env:` reference, because
+ * the channel preview then shows only the variable name.
+ */
+export function maskUrlInText(text: string, rawUrl: string, hideHost: boolean): string {
+  const replacements = new Map<string, string>();
+  const add = (part: string, replacement = MASK): void => {
+    for (const form of [part, safeDecode(part)]) {
+      const key = form.toLowerCase();
+      if (key && !replacements.has(key)) replacements.set(key, replacement);
+    }
+  };
+
+  const maskedUrl = hideHost ? MASK : maskWebhookUrl(rawUrl);
+  add(rawUrl, maskedUrl);
+  if (URL.canParse(rawUrl)) {
+    const url = new URL(rawUrl);
+    add(url.href, maskedUrl);
+    if (url.pathname !== '/') add(url.pathname, `/${MASK}`);
+    add(url.search);
+    add(url.hash);
+    add(url.username);
+    add(url.password);
+    url.pathname.split('/').forEach((segment) => add(segment));
+    for (const [name, value] of url.searchParams) {
+      add(name);
+      add(value);
+    }
+    if (hideHost) {
+      add(url.host);
+      add(url.hostname);
+      add(url.hostname.replace(/^\[|\]$/g, ''));
+    }
+  }
+
+  // A short part such as "v1" must match as a whole word, or it would eat unrelated text.
+  const patterns = [...replacements.keys()]
+    .sort((a, b) => b.length - a.length)
+    .map((part) => {
+      const escaped = part.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+      if (part.length >= 8) return escaped;
+      const before = /^[a-z0-9]/.test(part) ? '(?<![a-z0-9])' : '';
+      const after = /[a-z0-9]$/.test(part) ? '(?![a-z0-9])' : '';
+      return `${before}${escaped}${after}`;
+    });
+  return text.replace(
+    new RegExp(patterns.join('|'), 'gi'),
+    (match) => replacements.get(match.toLowerCase()) ?? MASK,
+  );
+}
+
+function parseStoredJson<T extends z.ZodType>(schema: T, json: string): z.output<T> | undefined {
+  try {
+    return schema.parse(JSON.parse(json));
+  } catch {
+    return undefined;
+  }
+}
+
+/** Uses the same word boundaries as `Store.eraseIdentityData`. */
+function createScrubber(identifier: string): (text: string) => string {
+  const escaped = identifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(
+    `(?<![A-Za-z0-9._%+-])${escaped}(?![A-Za-z0-9_%+-]|\\.[A-Za-z0-9_%+-])`,
+    'gi',
+  );
+  return (text) =>
+    text.trim().toLowerCase() === identifier.toLowerCase() ? '[ERASED]' : text.replace(pattern, '[ERASED]');
+}
+
+function scrubStrings(value: unknown, scrub: (text: string) => string): unknown {
+  if (typeof value === 'string') return scrub(value);
+  if (Array.isArray(value)) return value.map((item) => scrubStrings(item, scrub));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [scrub(key), scrubStrings(item, scrub)]),
+    );
+  }
+  return value;
 }
 
 function tryExtractHostname(rawUrl: string): string | undefined {
@@ -186,7 +282,8 @@ export class DriftStore {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         last_delivery_at TEXT,
-        last_delivery_status TEXT
+        last_delivery_status TEXT,
+        webhook_preview TEXT
       );
 
       CREATE TABLE IF NOT EXISTS ee_drift_deliveries (
@@ -214,13 +311,58 @@ export class DriftStore {
         PRIMARY KEY (channel_id, fingerprint)
       );
 
+      CREATE TABLE IF NOT EXISTS ee_drift_pending_events (
+        channel_id TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        event_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (channel_id, fingerprint)
+      );
+
       CREATE TABLE IF NOT EXISTS ee_drift_baseline (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         snapshot_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
     `);
-    this.tablesInitialized = true;
+    this.migrateWebhookPreview();
+    // The caller can still roll back the tables while its transaction is open.
+    this.tablesInitialized = !this.db.isTransaction;
+  }
+
+  private migrateWebhookPreview(): void {
+    const columns = this.db.prepare('PRAGMA table_info(ee_drift_channels)').all() as Row[];
+    if (!columns.some((column) => column.name === 'webhook_preview')) {
+      this.db.exec('ALTER TABLE ee_drift_channels ADD COLUMN webhook_preview TEXT');
+    }
+    const rows = this.db
+      .prepare('SELECT id, webhook_url FROM ee_drift_channels WHERE webhook_preview IS NULL')
+      .all() as Row[];
+    for (const row of rows) {
+      const id = String(row.id);
+      let preview: string;
+      try {
+        preview = maskWebhookUrl(this.unprotectSecretField(id, 'webhookUrl', String(row.webhook_url)));
+      } catch {
+        console.warn(`[ee/drift] Cannot decrypt the webhook URL of channel ${id} to build its preview.`);
+        continue;
+      }
+      this.db.prepare('UPDATE ee_drift_channels SET webhook_preview = ? WHERE id = ?').run(preview, id);
+    }
+  }
+
+  /** A savepoint also works inside a transaction that `Store` already opened, where BEGIN fails. */
+  private atomically<T>(savepoint: string, work: () => T): T {
+    this.db.exec(`SAVEPOINT ${savepoint}`);
+    try {
+      const result = work();
+      this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+      return result;
+    } catch (error) {
+      this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+      this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+      throw error;
+    }
   }
 
   validateEnvRef(rawRef: string, fieldName: string, targetHost?: string): string {
@@ -265,8 +407,14 @@ export class DriftStore {
       );
     }
     if (isDriftEnvReference(value)) {
-      this.validateEnvRef(value, field, targetHost);
+      const varName = this.validateEnvRef(value, field, targetHost);
+      if (field === 'webhookUrl') this.assertEnvWebhookUsable(varName);
       return value.trim();
+    }
+    if (field === 'signingSecret' && value.trim().length < MIN_INLINE_SIGNING_SECRET_LENGTH) {
+      throw new DriftInputError(
+        `The signing secret must have at least ${MIN_INLINE_SIGNING_SECRET_LENGTH} characters.`,
+      );
     }
     if (field === 'webhookUrl') {
       try {
@@ -293,6 +441,22 @@ export class DriftStore {
     return value;
   }
 
+  private assertEnvWebhookUsable(varName: string): void {
+    const resolved = this.env[varName]?.trim();
+    if (!resolved) {
+      throw new DriftInputError(`Environment variable ${varName} for webhookUrl is not set or empty.`);
+    }
+    try {
+      assertSafeEgressUrl(resolved, { env: this.env });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new DriftInputError(
+        `Environment variable ${varName} for webhookUrl: ${maskUrlInText(message, resolved, true)}`,
+        'EGRESS_BLOCKED',
+      );
+    }
+  }
+
   private unprotectSecretField(
     channelId: string,
     field: 'webhookUrl' | 'signingSecret',
@@ -317,8 +481,7 @@ export class DriftStore {
 
   private rowToSummary(row: Row): DriftChannelSummary {
     const id = String(row.id);
-    const storedWebhook = String(row.webhook_url);
-    const unmaskedWebhook = this.unprotectSecretField(id, 'webhookUrl', storedWebhook);
+    const type = driftChannelTypeSchema.parse(String(row.type));
     const rules = (JSON.parse(String(row.rules)) as unknown[]).map((r) => driftRuleTypeSchema.parse(r));
     const lastDeliveryAt = row.last_delivery_at !== null ? String(row.last_delivery_at) : undefined;
     const lastDeliveryStatus =
@@ -329,12 +492,12 @@ export class DriftStore {
     return {
       id,
       name: String(row.name),
-      type: driftChannelTypeSchema.parse(String(row.type)),
+      type,
       enabled: Number(row.enabled) === 1,
       rules,
       cooldownMinutes: Number(row.cooldown_minutes),
-      webhookPreview: maskWebhookUrl(unmaskedWebhook),
-      signingSecretConfigured: Boolean(row.signing_secret && String(row.signing_secret).length > 0),
+      webhookPreview: row.webhook_preview !== null ? String(row.webhook_preview) : MASK,
+      signingSecretConfigured: type === 'webhook' && Boolean(row.signing_secret),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
       ...(lastDeliveryAt !== undefined ? { lastDeliveryAt } : {}),
@@ -345,15 +508,16 @@ export class DriftStore {
   private rowToCredentials(row: Row): DriftChannelCredentials {
     const id = String(row.id);
     const webhookUrl = this.unprotectSecretField(id, 'webhookUrl', String(row.webhook_url));
+    const type = driftChannelTypeSchema.parse(String(row.type));
     const signingSecret =
-      row.signing_secret !== null && String(row.signing_secret).length > 0
+      type === 'webhook' && row.signing_secret
         ? this.unprotectSecretField(id, 'signingSecret', String(row.signing_secret))
         : undefined;
     const rules = (JSON.parse(String(row.rules)) as unknown[]).map((r) => driftRuleTypeSchema.parse(r));
     return {
       id,
       name: String(row.name),
-      type: driftChannelTypeSchema.parse(String(row.type)),
+      type,
       enabled: Number(row.enabled) === 1,
       rules,
       cooldownMinutes: Number(row.cooldown_minutes),
@@ -382,17 +546,16 @@ export class DriftStore {
     return row ? this.rowToCredentials(row) : undefined;
   }
 
-  listEnabledChannelCredentials(): DriftChannelCredentials[] {
-    this.ensureTables();
-    const rows = this.db
-      .prepare('SELECT * FROM ee_drift_channels WHERE enabled = 1 ORDER BY created_at ASC, id ASC')
-      .all() as Row[];
-    return rows.map((row) => this.rowToCredentials(row));
+  private assertSigningSecretAllowed(type: DriftChannelType, signingSecret: string | undefined): void {
+    if (signingSecret && type !== 'webhook') {
+      throw new DriftInputError(`A ${type} channel cannot have a signing secret. Only webhook channels sign.`);
+    }
   }
 
   createChannel(input: DriftChannelCreateInput, nowIso = new Date().toISOString()): DriftChannelSummary {
     this.ensureTables();
     const parsed = driftChannelCreateSchema.parse(input);
+    this.assertSigningSecretAllowed(parsed.type, parsed.signingSecret);
     const id = randomUUID();
     const storedWebhook = this.protectSecretField(id, 'webhookUrl', parsed.webhookUrl);
     const targetHost = this.resolveTargetHostFromStoredWebhook(id, storedWebhook);
@@ -404,14 +567,15 @@ export class DriftStore {
     this.db
       .prepare(
         `INSERT INTO ee_drift_channels (
-          id, name, type, webhook_url, signing_secret, enabled, rules, cooldown_minutes, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, name, type, webhook_url, webhook_preview, signing_secret, enabled, rules, cooldown_minutes, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         parsed.name,
         parsed.type,
         storedWebhook,
+        maskWebhookUrl(parsed.webhookUrl),
         storedSecret,
         parsed.enabled ? 1 : 0,
         JSON.stringify(parsed.rules),
@@ -439,6 +603,7 @@ export class DriftStore {
 
     const nextName = parsed.name ?? String(existing.name);
     const nextType = parsed.type ?? driftChannelTypeSchema.parse(String(existing.type));
+    this.assertSigningSecretAllowed(nextType, parsed.signingSecret);
     const nextEnabled = parsed.enabled !== undefined ? (parsed.enabled ? 1 : 0) : Number(existing.enabled);
     const nextRules = parsed.rules !== undefined ? JSON.stringify(parsed.rules) : String(existing.rules);
     const nextCooldown = parsed.cooldownMinutes ?? Number(existing.cooldown_minutes);
@@ -447,46 +612,54 @@ export class DriftStore {
       parsed.webhookUrl !== undefined
         ? this.protectSecretField(id, 'webhookUrl', parsed.webhookUrl)
         : String(existing.webhook_url);
-    const targetHost = this.resolveTargetHostFromStoredWebhook(id, nextWebhook);
+    const nextPreview =
+      parsed.webhookUrl !== undefined ? maskWebhookUrl(parsed.webhookUrl) : existing.webhook_preview!;
 
     let nextSecret: string | null;
-    if (parsed.signingSecret === undefined) {
-      nextSecret = existing.signing_secret !== null ? String(existing.signing_secret) : null;
-    } else if (parsed.signingSecret === '') {
+    if (nextType !== 'webhook' || parsed.signingSecret === '') {
       nextSecret = null;
+    } else if (parsed.signingSecret === undefined) {
+      nextSecret = existing.signing_secret !== null ? String(existing.signing_secret) : null;
     } else {
+      const targetHost = this.resolveTargetHostFromStoredWebhook(id, nextWebhook);
       nextSecret = this.protectSecretField(id, 'signingSecret', parsed.signingSecret, targetHost);
     }
 
     this.db
       .prepare(
         `UPDATE ee_drift_channels
-         SET name = ?, type = ?, webhook_url = ?, signing_secret = ?, enabled = ?, rules = ?, cooldown_minutes = ?, updated_at = ?
+         SET name = ?, type = ?, webhook_url = ?, webhook_preview = ?, signing_secret = ?, enabled = ?, rules = ?, cooldown_minutes = ?, updated_at = ?
          WHERE id = ?`,
       )
-      .run(nextName, nextType, nextWebhook, nextSecret, nextEnabled, nextRules, nextCooldown, nowIso, id);
+      .run(
+        nextName,
+        nextType,
+        nextWebhook,
+        nextPreview,
+        nextSecret,
+        nextEnabled,
+        nextRules,
+        nextCooldown,
+        nowIso,
+        id,
+      );
 
     return this.getChannelSummary(id)!;
   }
 
   deleteChannel(id: string): boolean {
     this.ensureTables();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    return this.atomically('ee_drift_delete', () => {
       const result = this.db.prepare('DELETE FROM ee_drift_channels WHERE id = ?').run(id);
       this.db.prepare('DELETE FROM ee_drift_cooldowns WHERE channel_id = ?').run(id);
-      this.db.exec('COMMIT');
+      this.db.prepare('DELETE FROM ee_drift_pending_events WHERE channel_id = ?').run(id);
       return Number(result.changes) > 0;
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
   }
 
   recordDelivery(delivery: DriftDelivery): void {
     this.ensureTables();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.atomically('ee_drift_record', () => {
       this.db
         .prepare(
           `INSERT INTO ee_drift_deliveries (
@@ -526,12 +699,7 @@ export class DriftStore {
            )`,
         )
         .run(MAX_DELIVERY_HISTORY);
-
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
   }
 
   listDeliveries(limit = 50): DriftDelivery[] {
@@ -576,23 +744,86 @@ export class DriftStore {
     return Number(row.last_sent_ms);
   }
 
-  setCooldownTimestamps(channelId: string, fingerprints: readonly string[], sentAtMs: number): void {
-    if (fingerprints.length === 0) return;
+  /**
+   * Saves the new baseline and queues its events in one step. The next sync compares with this
+   * baseline, so an event that is not queued here is lost if its delivery fails or the process stops.
+   */
+  commitDrift(
+    snapshot: DriftSnapshot,
+    queued: ReadonlyArray<{ channelId: string; events: readonly DriftEvent[] }>,
+    nowIso: string,
+  ): void {
     this.ensureTables();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const stmt = this.db.prepare(
+    this.atomically('ee_drift_commit', () => {
+      this.saveBaseline(snapshot, nowIso);
+      const insert = this.db.prepare(
+        `INSERT INTO ee_drift_pending_events (channel_id, fingerprint, event_json, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(channel_id, fingerprint) DO UPDATE
+         SET event_json = excluded.event_json, created_at = excluded.created_at`,
+      );
+      for (const { channelId, events } of queued) {
+        for (const event of events) {
+          insert.run(channelId, event.fingerprint, JSON.stringify(event), nowIso);
+        }
+      }
+    });
+  }
+
+  listPendingEvents(channelId: string): DriftEvent[] {
+    this.ensureTables();
+    const rows = this.db
+      .prepare(
+        `SELECT fingerprint, event_json FROM ee_drift_pending_events
+         WHERE channel_id = ? ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(channelId) as Row[];
+    return rows.flatMap((row) => {
+      const event = parseStoredJson(driftEventSchema, String(row.event_json));
+      if (event) return [event];
+      console.warn(`[ee/drift] Deleted an unreadable pending event of channel ${channelId}.`);
+      this.deletePendingEvents(channelId, [String(row.fingerprint)]);
+      return [];
+    });
+  }
+
+  private deletePendingEvents(channelId: string, fingerprints: readonly string[]): void {
+    const remove = this.db.prepare(
+      'DELETE FROM ee_drift_pending_events WHERE channel_id = ? AND fingerprint = ?',
+    );
+    for (const fingerprint of fingerprints) remove.run(channelId, fingerprint);
+  }
+
+  /** Starts the cooldown of delivered events and removes them from the queue. */
+  completePendingEvents(channelId: string, fingerprints: readonly string[], sentAtMs: number): void {
+    this.ensureTables();
+    this.atomically('ee_drift_complete', () => {
+      const startCooldown = this.db.prepare(
         `INSERT INTO ee_drift_cooldowns (channel_id, fingerprint, last_sent_ms)
          VALUES (?, ?, ?)
          ON CONFLICT(channel_id, fingerprint) DO UPDATE SET last_sent_ms = excluded.last_sent_ms`,
       );
-      for (const fingerprint of fingerprints) {
-        stmt.run(channelId, fingerprint, sentAtMs);
-      }
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
+      for (const fingerprint of fingerprints) startCooldown.run(channelId, fingerprint, sentAtMs);
+      this.deletePendingEvents(channelId, fingerprints);
+    });
+  }
+
+  /** Keeps the newest events of a failing channel. Within one sync, high severity comes first. */
+  trimPendingEvents(channelId: string): void {
+    this.ensureTables();
+    const { changes } = this.db
+      .prepare(
+        `DELETE FROM ee_drift_pending_events
+         WHERE channel_id = ? AND rowid NOT IN (
+           SELECT rowid FROM ee_drift_pending_events
+           WHERE channel_id = ? ORDER BY created_at DESC, rowid ASC LIMIT ?
+         )`,
+      )
+      .run(channelId, channelId, MAX_PENDING_EVENTS_PER_CHANNEL);
+    if (Number(changes) > 0) {
+      console.warn(
+        `[ee/drift] Dropped ${changes} undelivered event(s) of channel ${channelId} over the limit of ${MAX_PENDING_EVENTS_PER_CHANNEL}.`,
+      );
     }
   }
 
@@ -602,7 +833,12 @@ export class DriftStore {
       .prepare('SELECT snapshot_json FROM ee_drift_baseline WHERE id = 1')
       .get() as Row | undefined;
     if (!row) return undefined;
-    return driftSnapshotSchema.parse(JSON.parse(String(row.snapshot_json)));
+    const snapshot = parseStoredJson(driftSnapshotSchema, String(row.snapshot_json));
+    if (!snapshot) {
+      console.warn('[ee/drift] Deleted an unreadable drift baseline. The next sync records a new one.');
+      this.db.exec('DELETE FROM ee_drift_baseline WHERE id = 1');
+    }
+    return snapshot;
   }
 
   saveBaseline(snapshot: DriftSnapshot, updatedAtIso = new Date().toISOString()): void {
@@ -616,14 +852,96 @@ export class DriftStore {
       .run(JSON.stringify(snapshot), updatedAtIso);
   }
 
+  /** Returns the number of rows that changed. */
+  eraseIdentityData(identifier: string): number {
+    const trimmed = identifier.trim();
+    if (trimmed.length < MIN_ERASURE_IDENTIFIER_LENGTH) {
+      throw new DriftInputError(
+        `Erasure identifier must be at least ${MIN_ERASURE_IDENTIFIER_LENGTH} characters.`,
+      );
+    }
+    this.ensureTables();
+    const scrub = createScrubber(trimmed);
+    const scrubJson = (json: string): string => JSON.stringify(scrubStrings(JSON.parse(json), scrub));
+
+    return this.atomically('ee_drift_erase', () => {
+      let rowsChanged = 0;
+
+      const baseline = this.getBaseline();
+      if (baseline) {
+        const before = JSON.stringify(baseline);
+        const after = scrubJson(before);
+        if (after !== before) {
+          this.db.prepare('UPDATE ee_drift_baseline SET snapshot_json = ? WHERE id = 1').run(after);
+          rowsChanged += 1;
+        }
+      }
+
+      const deliveries = this.db.prepare('SELECT id, summary FROM ee_drift_deliveries').all() as Row[];
+      const updateDelivery = this.db.prepare('UPDATE ee_drift_deliveries SET summary = ? WHERE id = ?');
+      for (const row of deliveries) {
+        const summary = scrub(String(row.summary));
+        if (summary === row.summary) continue;
+        updateDelivery.run(summary, row.id!);
+        rowsChanged += 1;
+      }
+
+      const cooldowns = this.db.prepare('SELECT rowid, fingerprint FROM ee_drift_cooldowns').all() as Row[];
+      const updateCooldown = this.db.prepare(
+        'UPDATE OR REPLACE ee_drift_cooldowns SET fingerprint = ? WHERE rowid = ?',
+      );
+      for (const row of cooldowns) {
+        const fingerprint = scrub(String(row.fingerprint));
+        if (fingerprint === row.fingerprint) continue;
+        updateCooldown.run(fingerprint, row.rowid!);
+        rowsChanged += 1;
+      }
+
+      const channels = this.db
+        .prepare('SELECT DISTINCT channel_id FROM ee_drift_pending_events')
+        .all() as Row[];
+      const updatePending = this.db.prepare(
+        `UPDATE OR REPLACE ee_drift_pending_events SET fingerprint = ?, event_json = ?
+         WHERE channel_id = ? AND fingerprint = ?`,
+      );
+      for (const { channel_id: channelId } of channels) {
+        for (const event of this.listPendingEvents(String(channelId))) {
+          const before = JSON.stringify(event);
+          const after = scrubJson(before);
+          if (after === before) continue;
+          updatePending.run(scrub(event.fingerprint), after, channelId!, event.fingerprint);
+          rowsChanged += 1;
+        }
+      }
+
+      return rowsChanged;
+    });
+  }
+
+  /** Returns the number of deleted rows. */
+  pruneRetention(cutoffIso: string): number {
+    const cutoffMs = Date.parse(cutoffIso);
+    if (!Number.isFinite(cutoffMs)) {
+      throw new DriftInputError('The retention cutoff must be a valid ISO 8601 date.');
+    }
+    this.ensureTables();
+    return this.atomically('ee_drift_prune', () => {
+      const cooldowns = this.db.prepare('DELETE FROM ee_drift_cooldowns WHERE last_sent_ms < ?').run(cutoffMs);
+      const deliveries = this.db
+        .prepare('DELETE FROM ee_drift_deliveries WHERE timestamp < ?')
+        .run(new Date(cutoffMs).toISOString());
+      return Number(cooldowns.changes) + Number(deliveries.changes);
+    });
+  }
+
   rotateEncryptionKey(): { channelsUpdated: number } {
     this.ensureTables();
-    if (!this.encryptionKeys) {
+    const keys = this.encryptionKeys;
+    if (!keys) {
       throw new Error('Cannot rotate drift encryption keys because PV_ENCRYPTION_KEY is not configured.');
     }
     let channelsUpdated = 0;
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.atomically('ee_drift_rotate', () => {
       const rows = this.db
         .prepare('SELECT id, webhook_url, signing_secret FROM ee_drift_channels')
         .all() as Row[];
@@ -639,18 +957,18 @@ export class DriftStore {
 
         if (nextWebhook && !isDriftEnvReference(nextWebhook)) {
           const aad = `ee_drift_channels:${id}:webhookUrl`;
-          const { plaintext, needsReencrypt } = decryptSecret(nextWebhook, this.encryptionKeys, aad);
+          const { plaintext, needsReencrypt } = decryptSecret(nextWebhook, keys, aad);
           if (needsReencrypt || !isEncryptedSecret(nextWebhook)) {
-            nextWebhook = encryptSecret(plaintext, this.encryptionKeys.primary, aad);
+            nextWebhook = encryptSecret(plaintext, keys.primary, aad);
             changed = true;
           }
         }
 
         if (nextSecret && !isDriftEnvReference(nextSecret)) {
           const aad = `ee_drift_channels:${id}:signingSecret`;
-          const { plaintext, needsReencrypt } = decryptSecret(nextSecret, this.encryptionKeys, aad);
+          const { plaintext, needsReencrypt } = decryptSecret(nextSecret, keys, aad);
           if (needsReencrypt || !isEncryptedSecret(nextSecret)) {
-            nextSecret = encryptSecret(plaintext, this.encryptionKeys.primary, aad);
+            nextSecret = encryptSecret(plaintext, keys.primary, aad);
             changed = true;
           }
         }
@@ -660,11 +978,7 @@ export class DriftStore {
           channelsUpdated += 1;
         }
       }
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
     return { channelsUpdated };
   }
 
@@ -679,8 +993,7 @@ export class DriftStore {
     let reencrypted = 0;
     let encryptedPlaintext = 0;
 
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.atomically('ee_drift_reconcile', () => {
       const rows = this.db
         .prepare('SELECT id, webhook_url, signing_secret FROM ee_drift_channels')
         .all() as Row[];
@@ -740,11 +1053,7 @@ export class DriftStore {
           channelsEncrypted += 1;
         }
       }
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
     return { channelsEncrypted, reencrypted, encryptedPlaintext };
   }
 }

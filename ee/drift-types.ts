@@ -2,27 +2,27 @@
 // Licensed under the Platform Visualizer Commercial License (see ee/LICENSE).
 
 import { z } from 'zod';
+import {
+  DRIFT_CHANNEL_TYPES,
+  DRIFT_DELIVERY_STATUSES,
+  DRIFT_RULE_TYPES,
+  type DriftChannelType,
+  type DriftDeliveryStatus,
+  type DriftRuleType,
+} from '../src/shared/ee.ts';
 
-export const DRIFT_RULE_TYPES = [
-  'new_internet_exposure',
-  'new_spof',
-  'new_excessive_access',
-  'entity_status_regression',
-] as const;
-export type DriftRuleType = (typeof DRIFT_RULE_TYPES)[number];
+export { DRIFT_CHANNEL_TYPES, DRIFT_DELIVERY_STATUSES, DRIFT_RULE_TYPES };
+export type { DriftChannelType, DriftDeliveryStatus, DriftRuleType };
+
 export const driftRuleTypeSchema = z.enum(DRIFT_RULE_TYPES);
-
-export const DRIFT_CHANNEL_TYPES = ['slack', 'teams', 'webhook'] as const;
-export type DriftChannelType = (typeof DRIFT_CHANNEL_TYPES)[number];
 export const driftChannelTypeSchema = z.enum(DRIFT_CHANNEL_TYPES);
+export const driftDeliveryStatusSchema = z.enum(DRIFT_DELIVERY_STATUSES);
+
+export const MIN_INLINE_SIGNING_SECRET_LENGTH = 16;
 
 export const DRIFT_SEVERITIES = ['high', 'medium'] as const;
 export type DriftSeverity = (typeof DRIFT_SEVERITIES)[number];
 export const driftSeveritySchema = z.enum(DRIFT_SEVERITIES);
-
-export const DRIFT_DELIVERY_STATUSES = ['succeeded', 'failed', 'blocked'] as const;
-export type DriftDeliveryStatus = (typeof DRIFT_DELIVERY_STATUSES)[number];
-export const driftDeliveryStatusSchema = z.enum(DRIFT_DELIVERY_STATUSES);
 
 export const driftRulesSchema = z
   .array(driftRuleTypeSchema)
@@ -142,6 +142,7 @@ export const driftAccessFindingSnapshotSchema = z.object({
   role: z.string(),
   level: z.string(),
   secrets: z.boolean(),
+  targetIds: z.array(z.string()).default([]),
   scopeNames: z.array(z.string()),
   findingTitle: z.string(),
 });
@@ -192,5 +193,6 @@ export const driftSnapshotSchema = z.object({
   spofs: z.record(z.string(), driftSpofSnapshotSchema),
   excessiveAccess: z.record(z.string(), driftAccessFindingSnapshotSchema),
   entityStatuses: z.record(z.string(), driftEntityStatusSnapshotSchema),
+  lastDefiniteStatus: z.record(z.string(), z.enum(['up', 'down'])).default({}),
 });
 export type DriftSnapshot = z.infer<typeof driftSnapshotSchema>;

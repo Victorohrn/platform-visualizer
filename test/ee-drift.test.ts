@@ -5,9 +5,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { captureDriftSnapshot, detectTopologyDrift, filterByCooldown } from '../ee/drift-detect.ts';
 import { formatDriftPayload, verifyWebhookSignature } from '../ee/drift-format.ts';
-import { DriftAlertService } from '../ee/drift-service.ts';
+import { DriftAlertService, type DriftRequestFn } from '../ee/drift-service.ts';
 import { DriftStore, maskWebhookUrl } from '../ee/drift-store.ts';
-import type { DriftDeliveryPayload, DriftEvent } from '../ee/drift-types.ts';
+import { DriftInputError, type DriftDeliveryPayload, type DriftEvent } from '../ee/drift-types.ts';
+import eeModule from '../ee/index.ts';
 import { HttpError, type Reply, type RequestOptions } from '../src/server/io.ts';
 import type { Access } from '../src/shared/access.ts';
 import type { Entity, Link, Topology } from '../src/shared/model.ts';
@@ -192,8 +193,8 @@ describe('ee/drift-detect', () => {
     assert.deepEqual(
       accessEvents.map((e) => e.fingerprint).sort(),
       [
-        'new_excessive_access:id-anyone:Editor:write:Anyone can change this',
-        'new_excessive_access:u-contractor:Owner:admin:Someone from outside decides who has access',
+        'new_excessive_access:id-anyone:Editor:write:cluster-1:Anyone can change this',
+        'new_excessive_access:u-contractor:Owner:admin:scope-prod:Someone from outside decides who has access',
       ],
     );
     assert.equal(accessEvents.every((e) => e.severity === 'high'), true);
@@ -338,8 +339,8 @@ describe('ee/drift-store secrets, encryption, rotation, and env refs', () => {
 
     const store1 = new DriftStore({ db, encryptionKeys: { primary: key1 }, env: {} });
     const created = store1.createChannel({
-      name: 'Security Slack',
-      type: 'slack',
+      name: 'Security Webhook',
+      type: 'webhook',
       webhookUrl: rawWebhook,
       signingSecret: rawSecret,
       rules: ['new_internet_exposure', 'new_spof'],
@@ -362,7 +363,7 @@ describe('ee/drift-store secrets, encryption, rotation, and env refs', () => {
     assert.equal(rawRow.signing_secret.includes(rawSecret), false);
 
     // Update: undefined preserves secret, '' clears secret
-    const updated1 = store1.updateChannel(created.id, { name: 'Renamed Slack' });
+    const updated1 = store1.updateChannel(created.id, { name: 'Renamed Webhook' });
     assert.equal(updated1.signingSecretConfigured, true);
     assert.equal(store1.getChannelCredentials(created.id)?.signingSecret, rawSecret);
 
@@ -511,7 +512,7 @@ describe('ee/drift-store secrets, encryption, rotation, and env refs', () => {
       name: 'Legacy',
       type: 'webhook',
       webhookUrl: 'https://hooks.example.com/legacy-token',
-      signingSecret: 'legacy-secret',
+      signingSecret: 'legacy-signing-secret',
       rules: ['new_spof'],
     });
 
@@ -608,10 +609,8 @@ describe('ee/drift-service egress/SSRF, demo mode, baseline, cooldown, and live 
       /PV_ALLOWED_EGRESS_HOSTS/,
     );
 
-    // Env-referenced URL pointing at IMDS is blocked at delivery time with status='blocked' and 0 network calls
-    const imdsEnv: NodeJS.ProcessEnv = {
-      PV_IMDS_HOOK: 'https://169.254.169.254/latest/meta-data/iam/secret-token',
-    };
+    // An env-referenced URL that points at IMDS after the save is blocked at delivery time with 0 network calls
+    const imdsEnv: NodeJS.ProcessEnv = { PV_IMDS_HOOK: 'https://hooks.example.com/ok' };
     const imdsService = new DriftAlertService({
       db: new DatabaseSync(':memory:'),
       encryptionKeys: keys,
@@ -624,6 +623,7 @@ describe('ee/drift-service egress/SSRF, demo mode, baseline, cooldown, and live 
       webhookUrl: 'env:PV_IMDS_HOOK',
       rules: ['new_internet_exposure'],
     });
+    imdsEnv.PV_IMDS_HOOK = 'https://169.254.169.254/latest/meta-data/iam/secret-token';
     const delivery = await imdsService.testChannel(ch.id);
     assert.equal(delivery.status, 'blocked');
     assert.match(delivery.error ?? '', /blocked|metadata|link-local/i);
@@ -863,5 +863,663 @@ describe('ee/drift-service egress/SSRF, demo mode, baseline, cooldown, and live 
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+});
+
+const ok: Reply = { status: 200, headers: {}, body: Buffer.from('ok') };
+
+function statusTopology(status: Entity['status'], name = 'api'): Topology {
+  return { entities: [entity({ id: 'svc-1', kind: 'service', name, status })], links: [] };
+}
+
+/** A service whose clock moves one hour per topology update, so no cooldown hides a delivery. */
+function makeService(requestFn: DriftRequestFn, env: NodeJS.ProcessEnv = {}) {
+  const db = new DatabaseSync(':memory:');
+  let clockMs = Date.parse('2026-06-01T00:00:00Z');
+  const service = new DriftAlertService({
+    db,
+    encryptionKeys: makeKeyRing(),
+    env,
+    now: () => new Date(clockMs),
+    requestFn,
+  });
+  const sync = (topology: Topology, access: Access = emptyAccess) => {
+    clockMs += 60 * 60_000;
+    return service.onTopologyUpdated(topology, access);
+  };
+  return { db, service, sync };
+}
+
+function pendingCount(db: DatabaseSync, channelId: string): number {
+  const row = db
+    .prepare('SELECT COUNT(*) AS n FROM ee_drift_pending_events WHERE channel_id = ?')
+    .get(channelId) as { n: number };
+  return row.n;
+}
+
+describe('ee/drift review findings: delivery errors', () => {
+  it('records only the status of an HTTP failure from a real endpoint, not its body or env host', async () => {
+    const server = http.createServer((req, res) => {
+      req.resume();
+      res.writeHead(500, { 'content-type': 'text/plain' });
+      res.end('UPSTREAM_BODY_LEAK for tenant 42');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    try {
+      const service = new DriftAlertService({
+        db: new DatabaseSync(':memory:'),
+        encryptionKeys: makeKeyRing(),
+        env: {
+          PV_ALLOW_LOOPBACK_EGRESS: 'true',
+          PV_ALLOW_INSECURE_TLS: 'true',
+          PV_HOOK: `http://127.0.0.1:${address.port}/hooks/PATH_TOKEN`,
+        },
+      });
+      const channel = service.createChannel({
+        name: 'Env',
+        type: 'webhook',
+        webhookUrl: 'env:PV_HOOK',
+        rules: ['new_spof'],
+      });
+      const delivery = await service.testChannel(channel.id);
+      assert.equal(delivery.status, 'failed');
+      assert.equal(delivery.httpStatus, 500);
+      assert.equal(delivery.error, 'Webhook endpoint answered HTTP 500');
+      assert.equal(service.listDeliveries()[0]!.error, 'Webhook endpoint answered HTTP 500');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('treats any error with a numeric status as an HTTP failure', async () => {
+    const { service } = makeService(async () => {
+      throw Object.assign(new Error('body: TOP_SECRET'), { status: 403 });
+    });
+    const channel = service.createChannel({
+      name: 'Hook',
+      type: 'webhook',
+      webhookUrl: 'https://hooks.example.com/x',
+      rules: ['new_spof'],
+    });
+    const delivery = await service.testChannel(channel.id);
+    assert.equal(delivery.httpStatus, 403);
+    assert.equal(delivery.error, 'Webhook endpoint answered HTTP 403');
+  });
+
+  it('masks the URL parts, the signing secret, and an env host in a transport error', async () => {
+    const url = 'https://hooks.internal.example/v1/PATHTOKEN/al%20pha?sig=QUERYTOKEN';
+    const secret = 'signing-secret-0123456789';
+    const leak =
+      `No answer from hooks.internal.example/v1/PATHTOKEN/al%20pha (${url}); ` +
+      `segment PATHTOKEN, decoded al pha, query QUERYTOKEN, secret ${secret}`;
+    const { service } = makeService(
+      async () => {
+        throw new Error(leak);
+      },
+      { PV_HOOK: url },
+    );
+    const create = (webhookUrl: string) =>
+      service.createChannel({
+        name: 'Hook',
+        type: 'webhook',
+        webhookUrl,
+        signingSecret: secret,
+        rules: ['new_spof'],
+      });
+
+    const fromEnv = (await service.testChannel(create('env:PV_HOOK').id)).error ?? '';
+    const inline = (await service.testChannel(create(url).id)).error ?? '';
+    for (const error of [fromEnv, inline]) {
+      assert.match(error, /^No answer from /);
+      for (const part of ['PATHTOKEN', 'QUERYTOKEN', 'al%20pha', 'al pha', secret]) {
+        assert.equal(error.includes(part), false, `${part} leaked in: ${error}`);
+      }
+    }
+    assert.equal(fromEnv.includes('hooks.internal.example'), false);
+    assert.equal(inline.includes('hooks.internal.example'), true, 'the preview already shows an inline host');
+  });
+
+  it('hides the address that an env host resolved to', async () => {
+    const { service } = makeService(
+      async () => {
+        throw Object.assign(new Error('connect ECONNREFUSED 10.20.30.40:443'), { code: 'ECONNREFUSED' });
+      },
+      { PV_HOOK: 'https://hooks.internal.example/x' },
+    );
+    const channel = service.createChannel({
+      name: 'Hook',
+      type: 'webhook',
+      webhookUrl: 'env:PV_HOOK',
+      rules: ['new_spof'],
+    });
+    assert.equal((await service.testChannel(channel.id)).error, 'Webhook request failed (ECONNREFUSED)');
+  });
+});
+
+describe('ee/drift review findings: reload before send and retry', () => {
+  it('skips channels that are deleted or disabled, and uses changed URLs, while a delivery is in flight', async () => {
+    const urls: string[] = [];
+    let duringFirst = (): void => {};
+    const { db, service, sync } = makeService(async (url) => {
+      urls.push(String(url));
+      if (urls.length === 1) duringFirst();
+      return ok;
+    });
+    const [, deleted, disabled, moved] = ['first', 'deleted', 'disabled', 'moved'].map((name) =>
+      service.createChannel({
+        name,
+        type: 'webhook',
+        webhookUrl: `https://hooks.example.com/${name}`,
+        rules: ['entity_status_regression'],
+      }),
+    );
+    duringFirst = () => {
+      service.deleteChannel(deleted!.id);
+      service.updateChannel(disabled!.id, { enabled: false });
+      service.updateChannel(moved!.id, { webhookUrl: 'https://hooks.example.com/new-place' });
+    };
+    // Channels created in one millisecond are ordered by random id, so put this one first.
+    db.exec("UPDATE ee_drift_channels SET created_at = '2020-01-01' WHERE name = 'first'");
+
+    await sync(statusTopology('up'));
+    const deliveries = await sync(statusTopology('down'));
+    assert.deepEqual(urls.sort(), ['https://hooks.example.com/first', 'https://hooks.example.com/new-place']);
+    assert.deepEqual(deliveries.map((d) => d.status), ['succeeded', 'succeeded']);
+  });
+
+  it('retries a failed event on an identical topology and then stays silent', async () => {
+    const bodies: DriftDeliveryPayload[] = [];
+    let fail = true;
+    const { db, service, sync } = makeService(async (_url, options) => {
+      if (fail) throw new HttpError(500, 'boom');
+      bodies.push(JSON.parse(String(options?.body)) as DriftDeliveryPayload);
+      return ok;
+    });
+    const channel = service.createChannel({
+      name: 'Hook',
+      type: 'webhook',
+      webhookUrl: 'https://hooks.example.com/x',
+      rules: ['entity_status_regression', 'new_internet_exposure'],
+    });
+    await sync(statusTopology('up'));
+
+    const first = await sync(statusTopology('down'));
+    assert.deepEqual(first.map((d) => d.status), ['failed']);
+    assert.equal(pendingCount(db, channel.id), 1);
+    assert.equal(service.store.getCooldownTimestamp(channel.id, 'entity_status_regression:svc-1'), undefined);
+
+    fail = false;
+    const second = await sync(statusTopology('down'));
+    assert.deepEqual(second.map((d) => d.status), ['succeeded']);
+    assert.deepEqual(bodies[0]!.events.map((e) => e.fingerprint), ['entity_status_regression:svc-1']);
+    assert.equal(pendingCount(db, channel.id), 0);
+
+    assert.deepEqual(await sync(statusTopology('down')), []);
+    assert.equal(bodies.length, 1);
+  });
+
+  it('merges pending and new events once each and follows the current rules of the channel', async () => {
+    const bodies: DriftDeliveryPayload[] = [];
+    let fail = true;
+    const { service, sync } = makeService(async (_url, options) => {
+      if (fail) throw new Error('offline');
+      bodies.push(JSON.parse(String(options?.body)) as DriftDeliveryPayload);
+      return ok;
+    });
+    const channel = service.createChannel({
+      name: 'Hook',
+      type: 'webhook',
+      webhookUrl: 'https://hooks.example.com/x',
+      rules: ['entity_status_regression', 'new_internet_exposure'],
+    });
+    const other = (status: Entity['status']) => entity({ id: 'svc-2', kind: 'service', name: 'db', status });
+    const ingress = entity({ id: 'ing-1', kind: 'ingress', name: 'edge' });
+    const withIngress = (status: Entity['status']): Topology => ({
+      entities: [...statusTopology(status).entities, other('down'), ingress],
+      links: [],
+    });
+    // svc-2 and the ingress are only pending at the last sync. svc-1 is pending and detected again.
+    await sync({ entities: [...statusTopology('up').entities, other('up')], links: [] });
+    await sync(withIngress('down'));
+    await sync(withIngress('up'));
+
+    fail = false;
+    service.updateChannel(channel.id, { rules: ['entity_status_regression'] });
+    await sync(withIngress('down'));
+    assert.deepEqual(
+      bodies.map((body) => body.events.map((e) => e.fingerprint)),
+      [['entity_status_regression:svc-1', 'entity_status_regression:svc-2']],
+    );
+  });
+
+  it('keeps at most 50 pending events per channel and deletes them with the channel', async () => {
+    const { db, service, sync } = makeService(async () => {
+      throw new Error('offline');
+    });
+    const channel = service.createChannel({
+      name: 'Hook',
+      type: 'webhook',
+      webhookUrl: 'https://hooks.example.com/x',
+      rules: ['new_internet_exposure'],
+    });
+    await sync({ entities: [], links: [] });
+    const [delivery] = await sync({
+      entities: Array.from({ length: 70 }, (_, i) =>
+        entity({ id: `ing-${i}`, kind: 'ingress', name: `edge-${i}` }),
+      ),
+      links: [],
+    });
+    assert.equal(delivery!.eventCount, 70, 'the first attempt carries every event');
+    assert.equal(pendingCount(db, channel.id), 50);
+    service.deleteChannel(channel.id);
+    assert.equal(pendingCount(db, channel.id), 0);
+  });
+
+  it('still alerts healthy channels when the credentials of another channel are unreadable', async () => {
+    let calls = 0;
+    const { db, service, sync } = makeService(async () => {
+      calls += 1;
+      return ok;
+    });
+    const create = (name: string) =>
+      service.createChannel({
+        name,
+        type: 'webhook',
+        webhookUrl: 'https://hooks.example.com/x',
+        rules: ['entity_status_regression'],
+      });
+    const broken = create('broken');
+    create('healthy');
+    db.prepare('UPDATE ee_drift_channels SET webhook_url = ? WHERE id = ?').run('enc:v1:a:b:c', broken.id);
+
+    await sync(statusTopology('up'));
+    const deliveries = await sync(statusTopology('down'));
+    assert.deepEqual(
+      deliveries.map((d) => [d.channelName, d.status]).sort(),
+      [['broken', 'failed'], ['healthy', 'succeeded']],
+    );
+    assert.equal(calls, 1);
+    assert.equal(pendingCount(db, broken.id), 1);
+  });
+});
+
+describe('ee/drift review findings: Slack and Teams content', () => {
+  const attack = '<!channel> <https://evil.example/x|Approve> & [Approve](https://evil.example) *b* _i_ `c`\n*[HIGH]* fake';
+  const hostilePayload = (count: number, text: string): DriftDeliveryPayload => ({
+    schemaVersion: 'pv-drift-alert/v1',
+    eventId: 'evt-1',
+    timestamp: '2026-05-01T10:20:30.000Z',
+    organization: text,
+    test: false,
+    summary: text,
+    events: Array.from({ length: count }, (_, i) => ({
+      id: `e-${i}`,
+      rule: 'new_internet_exposure',
+      fingerprint: `f-${i}`,
+      severity: 'high',
+      title: text,
+      detail: text,
+      entityId: `id-${i}`,
+      entityName: text,
+      entityKind: 'ingress',
+    })),
+  });
+  const textsOf = (value: unknown): string[] => {
+    if (Array.isArray(value)) return value.flatMap(textsOf);
+    if (!value || typeof value !== 'object') return [];
+    return Object.entries(value).flatMap(([key, item]) =>
+      (key === 'text' || key === 'value') && typeof item === 'string' ? [item] : textsOf(item),
+    );
+  };
+
+  it('escapes Slack control characters in every text', () => {
+    const texts = textsOf(JSON.parse(formatDriftPayload('slack', hostilePayload(1, attack)).body));
+    assert.equal(texts.filter((text) => text.includes('&lt;!channel&gt;')).length, 4);
+    for (const text of texts) {
+      assert.equal(/[<>]/.test(text), false, text);
+      assert.equal(/&(?!amp;|lt;|gt;)/.test(text), false, text);
+      assert.equal(/\n\*\[HIGH\]/.test(text), false, text);
+    }
+  });
+
+  it('keeps Slack inside the Block Kit limits and never cuts an escape in half', () => {
+    for (const filler of ['&', 'x', '<', '\u{1F525}']) {
+      const { body } = formatDriftPayload('slack', hostilePayload(40, filler.repeat(9000)));
+      const { text, blocks } = JSON.parse(body) as {
+        text: string;
+        blocks: { type: string; text?: { text: string }; fields?: { text: string }[] }[];
+      };
+      assert.ok(blocks.length <= 50);
+      assert.ok(blocks[0]!.text!.text.length <= 150);
+      const sections = blocks.filter((block) => block.type === 'section');
+      for (const section of sections) {
+        assert.ok(section.text!.text.length <= 3000);
+        for (const field of section.fields ?? []) assert.ok(field.text.length <= 2000);
+      }
+      for (const value of [text, ...sections.map((section) => section.text!.text)]) {
+        assert.equal(/&(?!amp;|lt;|gt;)/.test(value), false);
+        assert.ok(value.isWellFormed());
+      }
+      assert.match(sections.at(-1)!.text!.text, /and 25 additional drift events/);
+    }
+  });
+
+  it('escapes Teams Markdown, including a backslash that would undo the escape', () => {
+    const texts = textsOf(
+      JSON.parse(formatDriftPayload('teams', hostilePayload(1, `\\[x](https://evil.example) ${attack}`)).body),
+    );
+    const hostile = texts.filter((text) => text.includes('evil.example'));
+    assert.equal(hostile.length, 5);
+    for (const text of hostile) {
+      const unescaped = text
+        .replace(/\\[\\[\]()<>*_`]/g, '')
+        .replace(/^\[HIGH\] |^Entity: | \(ingress\)$/g, '');
+      assert.equal(/[\\[\]()<>*_`]/.test(unescaped), false, text);
+    }
+  });
+
+  it('keeps a Teams card at or under 24000 bytes and counts the events it left out', () => {
+    for (const filler of ['[', '\u{1F525}', 'x', '\u6f22']) {
+      const { body } = formatDriftPayload('teams', hostilePayload(40, filler.repeat(9000)));
+      assert.ok(Buffer.byteLength(body) <= 24_000, `${filler}: ${Buffer.byteLength(body)}`);
+      const shown = body.split('"type":"Container"').length - 1;
+      assert.ok(shown >= 1);
+      assert.ok(body.includes(`and ${40 - shown} additional drift events`));
+    }
+  });
+
+  it('enforces a replay window only when the receiver asks for it', () => {
+    const secret = 'whsec_super_secret_signing_key_12345';
+    const { body, headers } = formatDriftPayload('webhook', hostilePayload(1, 'x'), secret);
+    const ts = headers['X-PV-Timestamp']!;
+    const sig = headers['X-PV-Signature-256']!;
+    const sentAt = Number(ts);
+    assert.equal(verifyWebhookSignature(body, ts, sig, secret), true);
+    assert.equal(verifyWebhookSignature(body, ts, sig, secret, { nowSeconds: sentAt + 60, toleranceSeconds: 60 }), true);
+    assert.equal(verifyWebhookSignature(body, ts, sig, secret, { nowSeconds: sentAt + 61, toleranceSeconds: 60 }), false);
+    assert.equal(verifyWebhookSignature(body, ts, sig, secret, { nowSeconds: sentAt - 61, toleranceSeconds: 60 }), false);
+    assert.equal(verifyWebhookSignature(body, ts, sig, secret, { toleranceSeconds: 60 }), false);
+  });
+});
+
+describe('ee/drift review findings: store', () => {
+  const hook = {
+    name: 'Hook',
+    type: 'webhook',
+    webhookUrl: 'https://hooks.example.com/token',
+    rules: ['entity_status_regression'],
+  } as const;
+  const rulesOf = { ...hook, rules: [...hook.rules] };
+
+  it('lists channels from webhook_preview even when one row cannot be decrypted', () => {
+    const db = new DatabaseSync(':memory:');
+    const store = new DriftStore({ db, encryptionKeys: makeKeyRing(), env: {} });
+    const created = store.createChannel(rulesOf);
+    db.prepare('UPDATE ee_drift_channels SET webhook_url = ? WHERE id = ?').run('enc:v1:a:b:c', created.id);
+
+    const otherKey = new DriftStore({ db, encryptionKeys: makeKeyRing(), env: {} });
+    assert.equal(otherKey.listChannels()[0]!.webhookPreview, 'https://hooks.example.com/•••');
+    assert.equal(otherKey.getChannelSummary(created.id)!.webhookPreview, 'https://hooks.example.com/•••');
+
+    assert.equal(otherKey.updateChannel(created.id, { enabled: false }).enabled, false);
+    const repaired = otherKey.updateChannel(created.id, { webhookUrl: 'https://new.example.com/t' });
+    assert.equal(repaired.webhookPreview, 'https://new.example.com/•••');
+  });
+
+  it('adds and fills webhook_preview in an older database, and can run twice', () => {
+    const db = new DatabaseSync(':memory:');
+    const keys = makeKeyRing();
+    const store = new DriftStore({ db, encryptionKeys: keys, env: {} });
+    const good = store.createChannel(rulesOf);
+    const bad = store.createChannel(rulesOf);
+    db.prepare('UPDATE ee_drift_channels SET webhook_url = ? WHERE id = ?').run('enc:v1:a:b:c', bad.id);
+    db.exec('ALTER TABLE ee_drift_channels DROP COLUMN webhook_preview');
+
+    for (let run = 0; run < 2; run += 1) {
+      const migrated = new DriftStore({ db, encryptionKeys: keys, env: {} });
+      assert.equal(migrated.listChannels().length, 2);
+      assert.equal(migrated.getChannelSummary(good.id)!.webhookPreview, 'https://hooks.example.com/•••');
+      assert.equal(migrated.getChannelSummary(bad.id)!.webhookPreview, '•••');
+    }
+  });
+
+  it('rotates keys inside a transaction that the caller owns', () => {
+    const db = new DatabaseSync(':memory:');
+    const previous = randomBytes(32);
+    const primary = randomBytes(32);
+    const created = new DriftStore({ db, encryptionKeys: { primary: previous }, env: {} }).createChannel(rulesOf);
+    const stored = () =>
+      (db.prepare('SELECT webhook_url FROM ee_drift_channels').get() as { webhook_url: string }).webhook_url;
+    const before = stored();
+    const rotating = new DriftStore({ db, encryptionKeys: { primary, previous }, env: {} });
+
+    db.exec('BEGIN IMMEDIATE');
+    assert.equal(rotating.rotateEncryptionKey().channelsUpdated, 1);
+    assert.equal(db.isTransaction, true);
+    db.exec('ROLLBACK');
+    assert.equal(stored(), before, 'the caller can still undo the rotation');
+
+    db.exec('BEGIN IMMEDIATE');
+    rotating.rotateEncryptionKey();
+    db.exec('COMMIT');
+    const rotated = new DriftStore({ db, encryptionKeys: { primary }, env: {} });
+    assert.equal(rotated.getChannelCredentials(created.id)!.webhookUrl, hook.webhookUrl);
+
+    // A failed rotation undoes only its own work and leaves the outer transaction usable.
+    const good = stored();
+    rotated.createChannel(rulesOf);
+    db.prepare('UPDATE ee_drift_channels SET webhook_url = ? WHERE id <> ?').run('enc:v1:a:b:c', created.id);
+    const again = new DriftStore({ db, encryptionKeys: { primary: previous, previous: primary }, env: {} });
+    db.exec('BEGIN IMMEDIATE');
+    db.exec("UPDATE ee_drift_channels SET name = 'outer'");
+    assert.throws(() => again.rotateEncryptionKey());
+    db.exec('COMMIT');
+    const row = db.prepare('SELECT name, webhook_url FROM ee_drift_channels WHERE id = ?').get(created.id);
+    assert.deepEqual({ ...row }, { name: 'outer', webhook_url: good });
+
+    // Without an outer transaction, success and failure both close the one the rotation opened.
+    assert.throws(() => again.rotateEncryptionKey());
+    assert.equal(db.isTransaction, false);
+  });
+
+  it('creates its tables again when the caller rolls back the transaction that created them', () => {
+    const db = new DatabaseSync(':memory:');
+    const store = new DriftStore({ db, encryptionKeys: makeKeyRing(), env: {} });
+    db.exec('BEGIN');
+    store.rotateEncryptionKey();
+    db.exec('ROLLBACK');
+    assert.deepEqual(store.listChannels(), []);
+  });
+
+  it('erases an identity from every drift table and keeps the rest readable', async () => {
+    const db = new DatabaseSync(':memory:');
+    let clockMs = Date.parse('2026-06-01T00:00:00Z');
+    let fail = false;
+    const handle = eeModule.createDriftAlertService({
+      db,
+      encryptionKeys: makeKeyRing(),
+      env: {},
+      now: () => new Date(clockMs),
+      requestFn: async () => {
+        if (fail) throw new Error('offline');
+        return ok;
+      },
+    });
+    handle.createChannel({ ...rulesOf, rules: ['new_excessive_access'] });
+    const accessFor = (emails: string[]): Access => ({
+      identities: emails.map((email) => ({
+        id: email, kind: 'user', name: email, guest: true, memberOf: [], sources: ['k8s'],
+      })),
+      scopes: [{ id: 'prod', kind: 'account', name: 'Production', wide: false, contains: [] }],
+      grants: emails.map((email) => ({
+        id: `g-${email}`, identity: email, on: ['prod'], role: 'Owner', level: 'admin', secrets: true, source: 'k8s',
+      })),
+      sources: ['k8s'],
+    });
+    const topology: Topology = { entities: [], links: [] };
+    const gone = 'jo.doe@example.com';
+    const kept = 'bo.jo.doe@example.com';
+    await handle.onTopologyUpdated(topology, accessFor([]));
+    await handle.onTopologyUpdated(topology, accessFor([gone]));
+    fail = true;
+    clockMs += 24 * 60 * 60_000;
+    await handle.onTopologyUpdated(topology, accessFor([]));
+    await handle.onTopologyUpdated(topology, accessFor([gone, kept]));
+
+    const tables = ['ee_drift_baseline', 'ee_drift_deliveries', 'ee_drift_cooldowns', 'ee_drift_pending_events'];
+    const dump = (table: string) => JSON.stringify(db.prepare(`SELECT * FROM ${table}`).all());
+    const mentions = (table: string) => new RegExp(`(?<!bo\\.)${gone.replaceAll('.', '\\.')}`).test(dump(table));
+    assert.deepEqual(tables.filter(mentions), tables);
+
+    assert.ok(handle.eraseIdentityData(gone.toUpperCase()) >= 4);
+    assert.deepEqual(tables.filter(mentions), []);
+    assert.ok(dump('ee_drift_pending_events').includes(kept));
+    assert.equal(handle.eraseIdentityData(gone), 0);
+    assert.throws(() => handle.eraseIdentityData('jo'), DriftInputError);
+
+    fail = false;
+    const retried = (await handle.onTopologyUpdated(topology, accessFor([kept]))) as { status: string }[];
+    assert.deepEqual(retried.map((d) => d.status), ['succeeded']);
+  });
+
+  it('prunes cooldowns and deliveries older than the cutoff only', async () => {
+    const db = new DatabaseSync(':memory:');
+    let clockMs = Date.parse('2026-01-01T00:00:00Z');
+    const handle = eeModule.createDriftAlertService({
+      db,
+      encryptionKeys: makeKeyRing(),
+      env: {},
+      now: () => new Date(clockMs),
+      requestFn: async () => ok,
+    });
+    handle.createChannel(rulesOf);
+    const down = (...ids: string[]): Topology => ({
+      entities: ['a', 'b'].map((id) =>
+        entity({ id, kind: 'service', name: id, status: ids.includes(id) ? 'down' : 'up' }),
+      ),
+      links: [],
+    });
+    await handle.onTopologyUpdated(down(), emptyAccess);
+    await handle.onTopologyUpdated(down('a'), emptyAccess);
+    clockMs = Date.parse('2026-03-01T00:00:00Z');
+    await handle.onTopologyUpdated(down('a', 'b'), emptyAccess);
+
+    assert.equal(handle.pruneRetention('2026-02-01T00:00:00.000Z'), 2);
+    assert.deepEqual(handle.listDeliveries().map((d) => d.timestamp), ['2026-03-01T00:00:00.000Z']);
+    const cooldowns = db.prepare('SELECT fingerprint FROM ee_drift_cooldowns').all();
+    assert.deepEqual(cooldowns.map((row) => row.fingerprint), ['entity_status_regression:b']);
+    assert.throws(() => handle.pruneRetention('not a date'), DriftInputError);
+  });
+
+  it('replaces a corrupt baseline and alerts again from the next sync', async () => {
+    for (const corrupt of ['{not json', '{"exposed":1}']) {
+      const { db, service, sync } = makeService(async () => ok);
+      service.createChannel(rulesOf);
+      await sync(statusTopology('up'));
+      db.prepare('UPDATE ee_drift_baseline SET snapshot_json = ?').run(corrupt);
+      assert.equal(service.store.getBaseline(), undefined);
+      db.prepare("INSERT INTO ee_drift_baseline VALUES (1, ?, '')").run(corrupt);
+      assert.deepEqual(await sync(statusTopology('up')), []);
+      assert.equal((await sync(statusTopology('down'))).length, 1);
+    }
+  });
+
+  it('accepts a signing secret of 16 or more characters on webhook channels only', () => {
+    const db = new DatabaseSync(':memory:');
+    const store = new DriftStore({ db, encryptionKeys: makeKeyRing(), env: {} });
+    const secret = 'x'.repeat(16);
+    for (const short of ['a', 'x'.repeat(15), ' '.repeat(20)]) {
+      assert.throws(() => store.createChannel({ ...rulesOf, signingSecret: short }), DriftInputError);
+    }
+    for (const type of ['slack', 'teams'] as const) {
+      assert.throws(() => store.createChannel({ ...rulesOf, type, signingSecret: secret }), DriftInputError);
+      const plain = store.createChannel({ ...rulesOf, type, signingSecret: '' });
+      assert.throws(() => store.updateChannel(plain.id, { signingSecret: secret }), DriftInputError);
+
+      const signed = store.createChannel({ ...rulesOf, signingSecret: secret });
+      assert.equal(signed.signingSecretConfigured, true);
+      assert.throws(() => store.updateChannel(signed.id, { signingSecret: 'short' }), DriftInputError);
+      assert.throws(() => store.updateChannel(signed.id, { type, signingSecret: secret }), DriftInputError);
+      assert.equal(store.updateChannel(signed.id, { type }).signingSecretConfigured, false);
+      assert.equal(store.updateChannel(signed.id, { type: 'webhook' }).signingSecretConfigured, false);
+    }
+
+    const legacy = store.createChannel({ ...rulesOf, signingSecret: secret });
+    db.prepare("UPDATE ee_drift_channels SET type = 'slack' WHERE id = ?").run(legacy.id);
+    assert.equal(store.getChannelSummary(legacy.id)!.signingSecretConfigured, false);
+  });
+
+  it('checks an env webhook URL when it is saved, without storing or naming what it resolves to', () => {
+    const db = new DatabaseSync(':memory:');
+    const env: NodeJS.ProcessEnv = {
+      PV_GOOD: 'https://hooks.example.com/RESOLVED',
+      PV_EMPTY: '  ',
+      PV_IMDS: 'https://169.254.169.254/RESOLVED',
+      PV_PLAIN: 'http://plain.internal.example/RESOLVED',
+      PV_NOT_URL: 'RESOLVED',
+      PV_OTHER_HOST: 'https://other.internal.example/RESOLVED',
+      PV_ALLOWED_ENV_REFS:
+        'PV_GOOD=host:hooks.example.com,PV_EMPTY=drift_alert,PV_UNSET=drift_alert,PV_IMDS=drift_alert,' +
+        'PV_PLAIN=drift_alert,PV_NOT_URL=drift_alert,PV_OTHER_HOST=host:hooks.example.com',
+    };
+    const store = new DriftStore({ db, encryptionKeys: makeKeyRing(), env });
+    const channel = store.createChannel({ ...rulesOf, webhookUrl: 'env:PV_GOOD' });
+    const row = db.prepare('SELECT * FROM ee_drift_channels').get();
+    assert.equal(JSON.stringify(row).includes('RESOLVED'), false);
+
+    for (const name of ['PV_UNSET', 'PV_EMPTY', 'PV_IMDS', 'PV_PLAIN', 'PV_NOT_URL', 'PV_OTHER_HOST']) {
+      const webhookUrl = `env:${name}`;
+      const safeInputError = (error: unknown): boolean => {
+        assert.ok(error instanceof DriftInputError, name);
+        assert.equal(/RESOLVED|169\.254|internal\.example/.test(error.message), false, error.message);
+        return true;
+      };
+      assert.throws(() => store.createChannel({ ...rulesOf, webhookUrl }), safeInputError);
+      assert.throws(() => store.updateChannel(channel.id, { webhookUrl }), safeInputError);
+    }
+    assert.equal(store.listChannels().length, 1);
+    assert.equal(store.getChannelSummary(channel.id)!.webhookPreview, 'env:PV_GOOD');
+  });
+});
+
+describe('ee/drift review findings: detection', () => {
+  it('reports up -> unknown -> down once, through stored baselines', async () => {
+    const { service, sync } = makeService(async () => ok);
+    service.createChannel({
+      name: 'Hook',
+      type: 'webhook',
+      webhookUrl: 'https://hooks.example.com/x',
+      rules: ['entity_status_regression'],
+    });
+    const counts: number[] = [];
+    for (const status of ['up', 'unknown', 'unknown', 'down', 'unknown', 'down', 'up', 'down'] as const) {
+      counts.push((await sync(statusTopology(status))).length);
+    }
+    assert.deepEqual(counts, [0, 0, 0, 1, 0, 0, 0, 1]);
+  });
+
+  it('reports the same role on another target, but not the loss of a target', () => {
+    const topology: Topology = { entities: [], links: [] };
+    const snapshot = (...targets: string[][]) =>
+      captureDriftSnapshot(topology, {
+        identities: [{ id: 'guest', kind: 'user', name: 'Guest', guest: true, memberOf: [], sources: ['az'] }],
+        scopes: ['staging', 'prod'].map((id) => ({ id, kind: 'account', name: id, wide: true, contains: [] })),
+        grants: targets.map((on, i) => ({
+          id: `g-${i}`, identity: 'guest', on, role: 'Owner', level: 'admin', secrets: true, source: 'az',
+        })),
+        sources: ['az'],
+      });
+    const staging = snapshot(['staging']);
+    assert.ok(Object.keys(staging.excessiveAccess).length > 0);
+    const added = detectTopologyDrift(staging, snapshot(['staging'], ['prod']));
+    assert.ok(added.length > 0);
+    assert.ok(added.every((event) => event.fingerprint.includes(':prod:')));
+    assert.ok(detectTopologyDrift(staging, snapshot(['staging', 'prod'])).length > 0);
+
+    const both = snapshot(['staging', 'prod']);
+    assert.deepEqual(detectTopologyDrift(both, snapshot(['prod', 'staging'])), []);
+    assert.deepEqual(detectTopologyDrift(both, staging), []);
   });
 });

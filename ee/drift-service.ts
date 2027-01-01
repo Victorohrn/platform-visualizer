@@ -13,16 +13,21 @@ import {
   isInsecureTlsAllowed,
   isLoopbackEgressAllowed,
 } from '../src/server/egress.ts';
-import { HttpError, request, type Reply, type RequestOptions } from '../src/server/io.ts';
+import { request, type Reply, type RequestOptions } from '../src/server/io.ts';
 import { redactText } from '../src/server/monitoring/redact.ts';
 import type { Access } from '../src/shared/access.ts';
 import type { Topology } from '../src/shared/model.ts';
-import { captureDriftSnapshot, detectTopologyDrift, filterByCooldown } from './drift-detect.ts';
+import {
+  captureDriftSnapshot,
+  compareDriftEvents,
+  detectTopologyDrift,
+  filterByCooldown,
+} from './drift-detect.ts';
 import { formatDriftPayload } from './drift-format.ts';
 import {
   DriftStore,
   isDriftEnvReference,
-  maskWebhookUrl,
+  maskUrlInText,
   type DriftChannelCredentials,
   type EnvRefValidator,
 } from './drift-store.ts';
@@ -71,29 +76,36 @@ function buildDeliverySummary(events: readonly DriftEvent[], test: boolean): str
   return `${events.length} topology drift events detected${highSuffix}`;
 }
 
-function sanitizeDeliveryError(
-  error: unknown,
-  resolvedUrl: string | undefined,
-  signingSecret: string | undefined,
-): string {
-  let text = error instanceof Error ? error.message : String(error);
-  if (resolvedUrl && resolvedUrl.length > 0) {
-    const masked = maskWebhookUrl(resolvedUrl);
-    text = text.split(resolvedUrl).join(masked);
-    try {
-      const parsed = new URL(resolvedUrl);
-      if (parsed.pathname && parsed.pathname !== '/') {
-        text = text.split(parsed.pathname).join('/•••');
-      }
-      if (parsed.search) {
-        text = text.split(parsed.search).join('');
-      }
-    } catch {
-      // Ignore unparseable URL when sanitizing error text.
-    }
+/** `HttpError` and other HTTP clients carry the response status in a numeric `status`. */
+function upstreamStatus(error: unknown): number | undefined {
+  const status = (error as { status?: unknown } | null | undefined)?.status;
+  return typeof status === 'number' ? status : undefined;
+}
+
+interface ResolvedSecrets {
+  webhookUrl?: string;
+  webhookFromEnv?: boolean;
+  signingSecret?: string;
+}
+
+function describeDeliveryError(error: unknown, secrets: ResolvedSecrets): string {
+  const status = upstreamStatus(error);
+  if (status !== undefined) {
+    // The message of an HTTP error can hold the response body and the resolved host.
+    return `Webhook endpoint answered HTTP ${status}`;
   }
-  if (signingSecret && signingSecret.length > 0) {
-    text = text.split(signingSecret).join('[REDACTED]');
+
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  let text = error instanceof Error ? error.message : String(error);
+  if (typeof code === 'string' && (secrets.webhookFromEnv || !text)) {
+    // Node puts the resolved address or the names in the certificate in the message.
+    text = `Webhook request failed (${code})`;
+  }
+  if (secrets.signingSecret) {
+    text = text.split(secrets.signingSecret).join('[REDACTED]');
+  }
+  if (secrets.webhookUrl) {
+    text = maskUrlInText(text, secrets.webhookUrl, Boolean(secrets.webhookFromEnv));
   }
   text = redactText(redactUrlCredentials(text));
   return text.length > 500 ? `${text.slice(0, 499)}…` : text;
@@ -183,9 +195,17 @@ export class DriftAlertService {
     return this.store.reconcileSecretsForPolicy();
   }
 
+  eraseIdentityData(identifier: string): number {
+    return this.isDemo() ? 0 : this.store.eraseIdentityData(identifier);
+  }
+
+  pruneRetention(cutoffIso: string): number {
+    return this.isDemo() ? 0 : this.store.pruneRetention(cutoffIso);
+  }
+
   private resolveChannelSecrets(
     channel: DriftChannelCredentials,
-    captured: { webhookUrl?: string; signingSecret?: string },
+    captured: ResolvedSecrets,
   ): {
     webhookUrl: string;
     signingSecret?: string;
@@ -203,6 +223,7 @@ export class DriftAlertService {
         throw new Error(`Environment variable ${varName} for webhookUrl is not set or empty.`);
       }
       resolvedUrl = envVal;
+      captured.webhookFromEnv = true;
     }
     captured.webhookUrl = resolvedUrl;
 
@@ -241,19 +262,19 @@ export class DriftAlertService {
     };
   }
 
+  /** Loads the credentials itself, so they are never older than the delivery they are used for. */
   private async deliverToChannel(
-    channel: DriftChannelCredentials,
+    channel: DriftChannelSummary,
     payload: DriftDeliveryPayload,
-    nowIso: string,
-    nowMs: number,
   ): Promise<DriftDelivery> {
-    const uniqueRules: DriftRuleType[] = [...new Set(payload.events.map((event) => event.rule))];
-    const captured: { webhookUrl?: string; signingSecret?: string } = {};
+    const captured: ResolvedSecrets = {};
+    let outcome: Pick<DriftDelivery, 'status' | 'httpStatus' | 'error'>;
 
     try {
-      const secrets = this.resolveChannelSecrets(channel, captured);
-
-      const formatted = formatDriftPayload(channel.type, payload, secrets.signingSecret);
+      const credentials = this.store.getChannelCredentials(channel.id);
+      if (!credentials) throw new DriftNotFoundError(`Drift alert channel "${channel.id}" not found.`);
+      const secrets = this.resolveChannelSecrets(credentials, captured);
+      const formatted = formatDriftPayload(credentials.type, payload, secrets.signingSecret);
       const reply = await this.requestFn(secrets.webhookUrl, {
         method: 'POST',
         headers: formatted.headers,
@@ -261,50 +282,30 @@ export class DriftAlertService {
         allowLoopback: isLoopbackEgressAllowed(this.env),
         allowPlainHttp: isInsecureTlsAllowed(this.env),
       });
-
-      const delivery: DriftDelivery = {
-        id: payload.eventId,
-        channelId: channel.id,
-        channelName: channel.name,
-        channelType: channel.type,
-        timestamp: nowIso,
-        test: payload.test,
-        status: 'succeeded',
-        httpStatus: reply.status,
-        eventCount: payload.events.length,
-        rules: uniqueRules,
-        summary: payload.summary,
-      };
-      this.store.recordDelivery(delivery);
-      if (!payload.test) {
-        this.store.setCooldownTimestamps(
-          channel.id,
-          payload.events.map((event) => event.fingerprint),
-          nowMs,
-        );
-      }
-      return delivery;
+      outcome = { status: 'succeeded', httpStatus: reply.status };
     } catch (error) {
-      const isBlocked = error instanceof BlockedDeliveryError;
-      const httpStatus = error instanceof HttpError ? error.status : undefined;
-      const sanitizedError = sanitizeDeliveryError(error, captured.webhookUrl, captured.signingSecret);
-      const delivery: DriftDelivery = {
-        id: payload.eventId,
-        channelId: channel.id,
-        channelName: channel.name,
-        channelType: channel.type,
-        timestamp: nowIso,
-        test: payload.test,
-        status: isBlocked ? 'blocked' : 'failed',
+      const httpStatus = upstreamStatus(error);
+      outcome = {
+        status: error instanceof BlockedDeliveryError ? 'blocked' : 'failed',
         ...(httpStatus !== undefined ? { httpStatus } : {}),
-        eventCount: payload.events.length,
-        rules: uniqueRules,
-        summary: payload.summary,
-        error: sanitizedError,
+        error: describeDeliveryError(error, captured),
       };
-      this.store.recordDelivery(delivery);
-      return delivery;
     }
+
+    const delivery: DriftDelivery = {
+      id: payload.eventId,
+      channelId: channel.id,
+      channelName: channel.name,
+      channelType: channel.type,
+      timestamp: payload.timestamp,
+      test: payload.test,
+      eventCount: payload.events.length,
+      rules: [...new Set(payload.events.map((event) => event.rule))],
+      summary: payload.summary,
+      ...outcome,
+    };
+    this.store.recordDelivery(delivery);
+    return delivery;
   }
 
   async onTopologyUpdated(topology: Topology, access: Access): Promise<DriftDelivery[]> {
@@ -315,38 +316,38 @@ export class DriftAlertService {
     const nowDate = this.now();
     const nowIso = nowDate.toISOString();
     const nowMs = nowDate.getTime();
-    const current = captureDriftSnapshot(topology, access);
     const previous = this.store.getBaseline();
+    const current = captureDriftSnapshot(topology, access, previous);
+    const events = previous ? detectTopologyDrift(previous, current) : [];
 
-    if (!previous) {
-      this.store.saveBaseline(current, nowIso);
-      return [];
-    }
+    const candidates = this.store.listChannels().filter((channel) => channel.enabled);
+    const queued = candidates.map((channel) => ({
+      channelId: channel.id,
+      events: filterByCooldown(
+        events.filter((event) => channel.rules.includes(event.rule)),
+        channel.id,
+        channel.cooldownMinutes,
+        (channelId, fingerprint) => this.store.getCooldownTimestamp(channelId, fingerprint),
+        nowMs,
+      ),
+    }));
+    this.store.commitDrift(current, queued, nowIso);
 
-    const events = detectTopologyDrift(previous, current);
-    this.store.saveBaseline(current, nowIso);
-    if (events.length === 0) {
-      return [];
-    }
-
-    const channels = this.store.listEnabledChannelCredentials();
     const deliveries: DriftDelivery[] = [];
     const organization = this.getOrganization();
 
-    for (const channel of channels) {
-      const ruleMatched = events.filter((event) => channel.rules.includes(event.rule));
-      if (ruleMatched.length === 0) continue;
+    for (const { id } of candidates) {
+      // An admin can change, disable, or delete the channel while an earlier delivery is in flight.
+      const channel = this.store.getChannelSummary(id);
+      if (!channel?.enabled) continue;
 
-      const due = filterByCooldown(
-        ruleMatched,
-        channel.id,
-        channel.cooldownMinutes,
-        (chId, fingerprint) => this.store.getCooldownTimestamp(chId, fingerprint),
-        nowMs,
-      );
+      const due = this.store
+        .listPendingEvents(id)
+        .filter((event) => channel.rules.includes(event.rule))
+        .sort(compareDriftEvents);
       if (due.length === 0) continue;
 
-      const payload: DriftDeliveryPayload = {
+      const delivery = await this.deliverToChannel(channel, {
         schemaVersion: 'pv-drift-alert/v1',
         eventId: randomUUID(),
         timestamp: nowIso,
@@ -354,9 +355,16 @@ export class DriftAlertService {
         test: false,
         summary: buildDeliverySummary(due, false),
         events: due,
-      };
-
-      const delivery = await this.deliverToChannel(channel, payload, nowIso, nowMs);
+      });
+      if (delivery.status === 'succeeded') {
+        this.store.completePendingEvents(
+          id,
+          due.map((event) => event.fingerprint),
+          nowMs,
+        );
+      } else {
+        this.store.trimPendingEvents(id);
+      }
       deliveries.push(delivery);
     }
 
@@ -367,14 +375,11 @@ export class DriftAlertService {
     this.assertNotDemo();
     this.assertEnabled();
 
-    const channel = this.store.getChannelCredentials(id);
+    const channel = this.store.getChannelSummary(id);
     if (!channel) {
       throw new DriftNotFoundError(`Drift alert channel "${id}" not found.`);
     }
 
-    const nowDate = this.now();
-    const nowIso = nowDate.toISOString();
-    const nowMs = nowDate.getTime();
     const sampleRule: DriftRuleType = channel.rules[0] ?? 'new_internet_exposure';
     const sampleEvent: DriftEvent = {
       id: randomUUID(),
@@ -394,13 +399,13 @@ export class DriftAlertService {
     const payload: DriftDeliveryPayload = {
       schemaVersion: 'pv-drift-alert/v1',
       eventId: randomUUID(),
-      timestamp: nowIso,
+      timestamp: this.now().toISOString(),
       organization: this.getOrganization(),
       test: true,
       summary: buildDeliverySummary([sampleEvent], true),
       events: [sampleEvent],
     };
 
-    return this.deliverToChannel(channel, payload, nowIso, nowMs);
+    return this.deliverToChannel(channel, payload);
   }
 }
