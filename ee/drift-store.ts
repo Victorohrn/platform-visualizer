@@ -240,6 +240,7 @@ function createScrubber(identifier: string): (text: string) => string {
 export interface ErasureFilter {
   scrub(text: string): string;
   matchesFingerprint(fingerprint: string): boolean;
+  matchesEvent(event: DriftEvent): boolean;
 }
 
 function tryExtractHostname(rawUrl: string): string | undefined {
@@ -308,6 +309,7 @@ export class DriftStore {
         channel_id TEXT NOT NULL,
         fingerprint TEXT NOT NULL,
         last_sent_ms INTEGER NOT NULL,
+        subject TEXT,
         PRIMARY KEY (channel_id, fingerprint)
       );
 
@@ -326,8 +328,16 @@ export class DriftStore {
       );
     `);
     this.migrateWebhookPreview();
+    this.migrateCooldownSubject();
     // The caller can still roll back the tables while its transaction is open.
     this.tablesInitialized = !this.db.isTransaction;
+  }
+
+  private migrateCooldownSubject(): void {
+    const columns = this.db.prepare('PRAGMA table_info(ee_drift_cooldowns)').all() as Row[];
+    if (!columns.some((column) => column.name === 'subject')) {
+      this.db.exec('ALTER TABLE ee_drift_cooldowns ADD COLUMN subject TEXT');
+    }
   }
 
   private migrateWebhookPreview(): void {
@@ -826,15 +836,16 @@ export class DriftStore {
   /** Starts cooldowns (unless skipped after erasure) and removes only the exact delivered event instances. */
   completePendingEvents(
     channelId: string,
-    delivered: ReadonlyArray<{ fingerprint: string; eventId: string; recordCooldown: boolean }>,
+    delivered: ReadonlyArray<{ fingerprint: string; eventId: string; subjects: readonly string[]; recordCooldown: boolean }>,
     sentAtMs: number,
   ): void {
     this.ensureTables();
     this.atomically('ee_drift_complete', () => {
       const startCooldown = this.db.prepare(
-        `INSERT INTO ee_drift_cooldowns (channel_id, fingerprint, last_sent_ms)
-         VALUES (?, ?, ?)
-         ON CONFLICT(channel_id, fingerprint) DO UPDATE SET last_sent_ms = excluded.last_sent_ms`,
+        `INSERT INTO ee_drift_cooldowns (channel_id, fingerprint, last_sent_ms, subject)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(channel_id, fingerprint) DO UPDATE
+         SET last_sent_ms = excluded.last_sent_ms, subject = excluded.subject`,
       );
       const removeDelivered = this.db.prepare(
         `DELETE FROM ee_drift_pending_events
@@ -842,7 +853,7 @@ export class DriftStore {
       );
       for (const item of delivered) {
         if (item.recordCooldown) {
-          startCooldown.run(channelId, item.fingerprint, sentAtMs);
+          startCooldown.run(channelId, item.fingerprint, sentAtMs, item.subjects.join('\n'));
         }
         removeDelivered.run(channelId, item.fingerprint, item.eventId);
       }
@@ -927,10 +938,14 @@ export class DriftStore {
         rowsChanged += 1;
       }
 
-      const cooldowns = this.db.prepare('SELECT rowid, fingerprint FROM ee_drift_cooldowns').all() as Row[];
+      const cooldowns = this.db.prepare('SELECT rowid, fingerprint, subject FROM ee_drift_cooldowns').all() as Row[];
       const deleteCooldown = this.db.prepare('DELETE FROM ee_drift_cooldowns WHERE rowid = ?');
       for (const row of cooldowns) {
-        if (!mentions(fingerprintSubject(String(row.fingerprint)))) continue;
+        const text =
+          row.subject !== null && row.subject !== undefined
+            ? String(row.subject)
+            : fingerprintSubject(String(row.fingerprint));
+        if (!mentions(text)) continue;
         deleteCooldown.run(row.rowid!);
         rowsChanged += 1;
       }
@@ -962,7 +977,7 @@ export class DriftStore {
     const missed = this.erasureLog.filter((entry) => entry.epoch > startEpoch);
     if (missed.length < this.epoch - startEpoch) {
       // The log dropped some of these erasures, so anything could name an erased identity.
-      return { scrub: () => '[ERASED]', matchesFingerprint: () => true };
+      return { scrub: () => '[ERASED]', matchesFingerprint: () => true, matchesEvent: () => true };
     }
     const scrubbers = missed.map((entry) => createScrubber(entry.needle));
     const scrub = (text: string): string => scrubbers.reduce((current, apply) => apply(current), text);
@@ -972,6 +987,7 @@ export class DriftStore {
         const subject = fingerprintSubject(fingerprint);
         return scrub(subject) !== subject;
       },
+      matchesEvent: (event) => driftEventSubjects(event).some((subject) => scrub(subject) !== subject),
     };
   }
 

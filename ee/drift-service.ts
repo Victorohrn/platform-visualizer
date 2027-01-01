@@ -21,6 +21,7 @@ import {
   captureDriftSnapshot,
   compareDriftEvents,
   detectTopologyDrift,
+  driftEventSubjects,
   filterByCooldown,
 } from './drift-detect.ts';
 import { formatDriftPayload } from './drift-format.ts';
@@ -387,7 +388,8 @@ export class DriftAlertService {
           due.map((event) => ({
             fingerprint: event.fingerprint,
             eventId: event.id,
-            recordCooldown: !erasures.matchesFingerprint(event.fingerprint),
+            subjects: driftEventSubjects(event),
+            recordCooldown: !erasures.matchesEvent(event),
           })),
           sentAt.getTime(),
         );

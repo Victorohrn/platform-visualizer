@@ -244,17 +244,21 @@ const DETAIL_WORDING: Record<DriftRuleType, RegExp> = {
 /** Metadata that holds one of our own fixed values, never a name. */
 const FIXED_METADATA = new Set(['exposureReason', 'previousStatus', 'currentStatus', 'identityKind', 'level']);
 
-const ACCESS_LEVEL_SEGMENT = new RegExp(`:(?:${LEVELS.join('|')}):`);
+const LAST_ACCESS_LEVEL_SEGMENT = new RegExp(`^(.*):(?:${LEVELS.join('|')}):(.*)$`);
 
-/** The part of a fingerprint that comes from the source, without the rule, level enum, and finding wording. */
-export function fingerprintSubject(fingerprint: string): string {
+function stripFingerprintBoilerplate(fingerprint: string): string {
   const rule = DRIFT_RULE_TYPES.find((name) => fingerprint.startsWith(`${name}:`));
-  let body = (rule ? fingerprint.slice(rule.length + 1) : fingerprint).replace(
+  return (rule ? fingerprint.slice(rule.length + 1) : fingerprint).replace(
     new RegExp(`:(?:${FINDING_WORDING})$`),
     '',
   );
-  if (rule === 'new_excessive_access') {
-    body = body.replace(ACCESS_LEVEL_SEGMENT, ':');
+}
+
+/** Fallback subject extractor for legacy cooldown rows without stored subjects. */
+export function fingerprintSubject(fingerprint: string): string {
+  let body = stripFingerprintBoilerplate(fingerprint);
+  if (fingerprint.startsWith('new_excessive_access:')) {
+    body = body.replace(LAST_ACCESS_LEVEL_SEGMENT, '$1:$2');
   }
   return body;
 }
@@ -266,14 +270,16 @@ export function fingerprintSubject(fingerprint: string): string {
 export function driftEventSubjects(event: DriftEvent): string[] {
   const metadata = event.metadata ?? {};
   const kind = event.entityKind ?? metadata.identityKind;
+  const fingerprintWithoutLevel =
+    event.rule === 'new_excessive_access' && typeof metadata.role === 'string' && typeof metadata.level === 'string'
+      ? event.fingerprint.replace(`:${metadata.role}:${metadata.level}:`, () => `:${metadata.role}:`)
+      : event.fingerprint;
   return [
     event.title.replace(/^(?:New [a-z ]+|Entity went down): /, ''),
     event.detail.replace(` (${kind})`, '').replace(DETAIL_WORDING[event.rule], '\n'),
     event.entityId ?? '',
     event.entityName ?? '',
-    fingerprintSubject(
-      event.fingerprint.replace(`:${metadata.role}:${metadata.level}:`, () => `:${metadata.role}:`),
-    ),
+    stripFingerprintBoilerplate(fingerprintWithoutLevel),
     ...Object.entries(metadata).flatMap(([key, value]) =>
       typeof value === 'string' && !FIXED_METADATA.has(key) ? [value] : [],
     ),

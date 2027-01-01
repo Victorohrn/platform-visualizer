@@ -1789,11 +1789,19 @@ describe('ee/drift re-review findings', () => {
     await sync(statusTopology('up'), aliceAccess);
     assert.equal(requests, 1);
 
-    // Erasing the level word "admin" must not clear Alice's IAM cooldown.
+    // Erasing the level word "admin" must not clear Alice's IAM cooldown, even when a grant's role is named "write".
+    const writeRoleAccess: Access = {
+      identities: [{ id: 'carol@corp.example', kind: 'user', name: 'Carol', guest: true, memberOf: [], sources: ['aws'] }],
+      scopes: [{ id: 'scope-3', kind: 'account', name: 'Staging', wide: true, contains: [] }],
+      grants: [{ id: 'g-carol', identity: 'carol@corp.example', on: ['scope-3'], role: 'write', level: 'admin', secrets: true, source: 'aws' }],
+      sources: ['aws'],
+    };
+    await sync(statusTopology('up'), writeRoleAccess);
+    assert.equal(requests, 2);
     const cooldownBefore = db.prepare('SELECT fingerprint FROM ee_drift_cooldowns').all();
-    assert.equal(cooldownBefore.length, 1);
+    assert.ok(cooldownBefore.length >= 2);
     service.eraseIdentityData('admin');
-    assert.equal(db.prepare('SELECT fingerprint FROM ee_drift_cooldowns').all().length, 1);
+    assert.equal(db.prepare('SELECT fingerprint FROM ee_drift_cooldowns').all().length, cooldownBefore.length);
 
     // Overflowing the in-flight erasure log (101 unrelated erasures) still deletes the delivered pending row.
     const bobAccess: Access = {
@@ -1811,7 +1819,7 @@ describe('ee/drift re-review findings', () => {
     assert.equal(pendingCount(db, channel.id), 0);
     // Next identical sync must not resend Bob's already-delivered event.
     assert.deepEqual(await sync(statusTopology('up'), bobAccess), []);
-    assert.equal(requests, 2);
+    assert.equal(requests, 3);
   });
 
   it('does not let an older in-flight delivery delete a newer same-fingerprint event queued after disable and re-enable', async () => {
