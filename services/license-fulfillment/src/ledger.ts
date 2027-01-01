@@ -261,7 +261,8 @@ export class Ledger {
       return true;
     });
     // The write-ahead log still holds the deleted data until it is copied back and cut to zero.
-    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    const checkpoint = this.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+    if (checkpoint?.busy) throw new Error('The order is deleted, but its data is still in the database files, which are in use. Restart the service to clear them.');
     return deleted;
   }
 
