@@ -241,6 +241,14 @@ export class Ledger {
     return row?.status as OrderStatus | undefined;
   }
 
+  /** Keeps the ids of received webhooks, so that a repeat does not bring the order back. */
+  delete(provider: string, orderId: string): boolean {
+    return this.transaction(() => {
+      this.db.prepare('DELETE FROM licenses WHERE provider = ? AND order_id = ?').run(provider, orderId);
+      return this.db.prepare('DELETE FROM orders WHERE provider = ? AND order_id = ?').run(provider, orderId).changes > 0;
+    });
+  }
+
   order(provider: string, orderId: string): Order | undefined {
     const row = this.db.prepare('SELECT * FROM orders WHERE provider = ? AND order_id = ?').get(provider, orderId);
     return row && toOrder(row);

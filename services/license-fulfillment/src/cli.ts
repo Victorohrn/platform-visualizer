@@ -6,7 +6,8 @@ import { Ledger, ORDER_STATUSES, ledgerFile, type Order } from './ledger.ts';
 const USAGE = `Usage:
   node src/cli.ts list [--status ${ORDER_STATUSES.join('|')}]
   node src/cli.ts show <licenseId>            prints the key and the full email address
-  node src/cli.ts retry <provider> <orderId>  retries now, or sends a delivered key again`;
+  node src/cli.ts retry <provider> <orderId>  retries now, or sends a delivered key again
+  node src/cli.ts delete <provider> <orderId> deletes the order, its license, and the personal data in them`;
 
 function stop(message: string): never {
   console.error(message);
@@ -61,6 +62,13 @@ switch (command) {
     const status = ledger.retry(provider, orderId, Date.now());
     if (!status) stop('There is no such order, or it was refunded.');
     console.log(`${provider} ${orderId} is ${status}. The service picks it up within seconds.`);
+    break;
+  }
+  case 'delete': {
+    const [provider, orderId] = args;
+    if (!provider || !orderId) stop(USAGE);
+    if (!ledger.delete(provider, orderId)) stop('There is no such order.');
+    console.log(`${provider} ${orderId} is deleted. A key that was sent keeps working until it expires.`);
     break;
   }
   default:

@@ -78,6 +78,10 @@ test('a process killed while it sends resends the same key after a restart', { t
   second.child.kill('SIGTERM');
   assert.deepEqual(await once(second.child, 'exit'), [0, null]);
   await assert.rejects(cli('retry', 'polar', 'order-x'), /no such order/);
+  assert.match((await cli('delete', 'polar', 'order-1')).stdout, /is deleted/);
+  assert.equal((await cli('list')).stdout, '');
+  await assert.rejects(cli('show', listed.licenseId!), /no license/);
+  await assert.rejects(cli('delete', 'polar', 'order-1'), /no such order/);
   await assert.rejects(run(process.execPath, ['src/cli.ts', 'list'], { cwd: serviceRoot, env: { DATA_DIR: join(directory, 'x') } }), /There is no ledger/);
 });
 

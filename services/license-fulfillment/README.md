@@ -76,6 +76,7 @@ Each paid order gets one license, so every renewal sends a new key. An order tha
 docker exec <container> node src/cli.ts list --status failed
 docker exec <container> node src/cli.ts show <licenseId>            # prints the key and the full address
 docker exec <container> node src/cli.ts retry <provider> <orderId>  # retries now, or sends a delivered key again
+docker exec <container> node src/cli.ts delete <provider> <orderId> # for a request to erase personal data
 ```
 
 - **Alert on `"type":"fulfillment_failed"` in the log.** An unmapped product, a missing address, and a provider or email error are retried for about 21 hours. After that the order is `failed` and waits for `retry`. Each attempt before that logs `fulfillment_retry` with the reason.
